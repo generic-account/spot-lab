@@ -1119,6 +1119,9 @@ pub enum PassEntryEnd {
     Cancelled,
     /// Async V2: its request finished (EOS) before this decode, formed past the stop, retired.
     Wasted,
+    /// Its replica was killed while the pass computed: the pass is cut at the kill and rolled
+    /// back (reported in the step that reports the kill).
+    Killed,
 }
 
 /// What kind of event drove this step. Useful for drivers that want to filter
@@ -1407,6 +1410,9 @@ pub struct Engine {
     pass_stats: PassEventStats,
     /// Report `IterationInfo::stages` for P = 1 passes too.
     record_pass_stages: bool,
+    /// Passes cut by a kill, each reported (as the step's `iteration`) by the next step without
+    /// a retired pass: the kill's own report.
+    cut_passes: std::collections::VecDeque<IterationInfo>,
     /// SPOTLAB: PP. Opt-in stage-event trace ([`Engine::enable_pp_trace`]).
     pp_trace: Option<PpTrace>,
     /// Per worker: the time of its armed `PrefetchDue` event, if any.
@@ -1480,6 +1486,7 @@ impl Engine {
             external_fence: None,
             pass_stats: PassEventStats::default(),
             record_pass_stages: false,
+            cut_passes: Default::default(),
             pp_trace: None,
             prefetch_armed,
             handoff_stats: HandoffStats::default(),
@@ -3541,6 +3548,9 @@ impl Engine {
         // finished promotions, and re-arm the drain event.
         self.pump_flows()?;
         self.check_draining();
+        if outcome.iteration.is_none() {
+            outcome.iteration = self.cut_passes.pop_front();
+        }
         outcome.failed = std::mem::take(&mut self.failed);
         outcome.completions.append(&mut self.completed);
         outcome.committed = std::mem::take(&mut self.committed);

@@ -439,7 +439,9 @@ fn kill_rolls_back_in_flight_batches_and_keeps_committed_tokens() {
     let mut failed = Vec::new();
     while !e.is_idle() {
         let o = e.step().unwrap();
-        assert!(o.committed.is_empty() && o.iteration.is_none());
+        // The decode computing at the kill is reported cut, with no progress.
+        assert!(o.committed.is_empty());
+        assert!(o.iteration.as_ref().is_none_or(|it| it.progress.is_empty() && it.end_time == 5.0));
         failed.extend(o.failed);
     }
     assert_eq!(failed.len(), 1);
@@ -975,4 +977,58 @@ fn freeze_worker_quiesces_at_p1_and_p2() {
         assert!(retired >= 1 && retired <= stages, "P={stages}: {retired}");
         assert!(!e.has_batches_in_flight() && !e.has_pending_starts(), "P={stages}");
     }
+}
+
+/// A kill reports the busy time cut short: the pass computing at the kill becomes a cut
+/// `IterationInfo` [compute start, kill] in the kill's own step, no progress, its entries
+/// dropped as `Killed`; a retired pass is not counted. P = 1 (`kill_worker`) and P = 2
+/// (`kill_worker_deferred`, stage 0 computing, stage 1 not started).
+#[test]
+fn a_kill_reports_the_computing_pass_cut_at_the_kill() {
+    // P = 1, 1 s passes: prefill [0, 1], decodes [1, 2], [2, 3]; kill at 2.5.
+    let mut e = p1(1.0);
+    e.set_record_pass_stages(true);
+    e.submit(Request::new("a".into(), 0, 0.0, 64, 10));
+    while e.next_event_time().is_some_and(|t| t < 2.5) {
+        e.step().unwrap();
+    }
+    assert!(e.has_batches_in_flight());
+    let before = e.pass_event_stats();
+    e.advance_to(2.5);
+    e.kill_worker(0, WorkerId(0)).unwrap();
+    let o = e.step().unwrap();
+    assert_eq!(o.kind, StepKind::WorkerRemoved);
+    let it = o.iteration.expect("the cut pass");
+    assert_eq!((it.start_time, it.end_time, it.iteration_time), (2.0, 2.5, 0.5));
+    assert!(it.progress.is_empty());
+    assert_eq!(it.dropped.len(), 1);
+    assert_eq!((it.dropped[0].0.request_id.as_str(), it.dropped[0].0.num_output), ("a", 0));
+    assert_eq!(it.dropped[0].1, PassEntryEnd::Killed);
+    assert_eq!(it.stages.as_ref().unwrap().compute, vec![(2.0, 2.5)]);
+    assert_eq!(e.pass_event_stats(), before);
+    while !e.is_idle() {
+        assert!(e.step().unwrap().iteration.is_none());
+    }
+
+    // P = 2, tau = 1 per stage: prefill retires at 2, the decode's stage 0 computes [2, 3]; a
+    // deferred kill at 2.5 reports it cut, stage 1 (not started) absent.
+    let mut e = Fx::new(2, 1.0, 0.0, 64).engine();
+    e.submit(Request::new("d".into(), 0, 0.0, 64, 10));
+    while e.next_event_time().is_some_and(|t| t < 2.5) {
+        e.step().unwrap();
+    }
+    assert!(e.has_batches_in_flight());
+    let before = e.pass_event_stats();
+    e.advance_to(2.5);
+    e.kill_worker_deferred(0, WorkerId(0)).unwrap();
+    let o = e.step().unwrap();
+    assert_eq!(o.kind, StepKind::Report);
+    let it = o.iteration.expect("the cut pass");
+    assert_eq!((it.start_time, it.end_time), (2.0, 2.5));
+    assert!(it.progress.is_empty());
+    assert_eq!(it.dropped.iter().map(|d| d.1).collect::<Vec<_>>(), vec![PassEntryEnd::Killed]);
+    let st = it.stages.as_ref().unwrap();
+    assert_eq!(st.compute, vec![(2.0, 2.5)]);
+    assert!(st.hops.is_empty());
+    assert_eq!(e.pass_event_stats(), before);
 }

@@ -176,7 +176,7 @@ ENUMS = {
     ("actions", "kind"): ACTION_KINDS,
     ("actions", "action"): POLICY_ACTIONS,
     ("actions", "reason"): ABORT_REASONS + ("notice",),
-    ("pass_entries", "outcome"): ("live", "stale", "cancelled", "wasted"),
+    ("pass_entries", "outcome"): ("live", "stale", "cancelled", "wasted", "killed"),
 }
 
 # slo_fail_<L> bits. Requests: TTFT > bound, TPOT > TPOT_max, max gap > g, not completed (then

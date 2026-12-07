@@ -1603,6 +1603,9 @@ impl Engine {
     /// A kill of the replica (stepping rule 6): every deferred first token, produced by a
     /// batch that retired, commits at the kill; the batches in flight are dropped.
     pub(super) fn pipe_on_kill(&mut self, pool: PoolId, leader: usize) {
+        if let Some(cut) = self.cut_pass_at_kill(pool, leader) {
+            self.cut_passes.push_back(cut);
+        }
         let Some(pipe) = self.pipe_mut(pool, leader) else {
             return;
         };
@@ -1612,6 +1615,93 @@ impl Engine {
         for (_, id, n) in deferred {
             self.committed.push(CommittedTokens { request_id: id, tokens: n, t_end: now });
         }
+    }
+
+    /// The replica's busy time cut short by a kill now: the batches in flight that started
+    /// computing (`Pass`: the executing pass; `Stages`: every batch past its stage-0 compute
+    /// start) as one `IterationInfo` from the earliest compute start to the kill, with no
+    /// progress and every entry dropped as [`PassEntryEnd::Killed`]. Batches queued but not
+    /// computing report nothing. Not a retired pass: `pass_event_stats` is unaffected.
+    fn cut_pass_at_kill(&mut self, pool: PoolId, leader: usize) -> Option<IterationInfo> {
+        let now = self.current_time;
+        let record = self.record_pass_stages;
+        let pipe = self.pipe(pool, leader)?;
+        let is_stages = pipe.is_stages();
+        let started: Vec<&Batch> = pipe
+            .batches
+            .iter()
+            .filter(|b| {
+                if is_stages {
+                    b.compute_log.first().is_some_and(|c| c.0 <= now)
+                } else {
+                    b.start < now
+                }
+            })
+            .collect();
+        let head = *started.first()?;
+        let start = if is_stages {
+            started.iter().map(|b| b.compute_log[0].0).fold(f64::INFINITY, f64::min)
+        } else {
+            head.start
+        };
+        let cut = |log: &[(f64, f64)]| -> Vec<(f64, f64)> {
+            log.iter()
+                .filter(|c| c.0 <= now)
+                .map(|&(a, e)| (a, if e.is_nan() { now } else { e.min(now) }))
+                .collect()
+        };
+        let stages = (is_stages || record).then(|| {
+            let (compute, hops) = if is_stages {
+                (cut(&head.compute_log), cut(&head.hop_log))
+            } else {
+                (vec![(start, now)], Vec::new())
+            };
+            Box::new(PassStageTimes {
+                seq: head.seq,
+                step: (head.step > 0).then_some(head.step),
+                taus: head.taus.clone(),
+                compute,
+                hops,
+                wire_bytes: head.wire_bytes,
+            })
+        });
+        let dropped: Vec<(RequestProgress, PassEntryEnd)> = started
+            .iter()
+            .flat_map(|b| b.entries.iter())
+            .map(|e| {
+                (
+                    RequestProgress {
+                        request_id: e.request_id.to_string(),
+                        was_prefill: e.prefill,
+                        context_tokens: e.start,
+                        num_tokens: e.tokens,
+                        num_output: 0,
+                    },
+                    PassEntryEnd::Killed,
+                )
+            })
+            .collect();
+        let batch_size = head.entries.len();
+        let (bandwidth_util, flops_util) = (head.bandwidth_util, head.flops_util);
+        let dt = (now - start).max(0.0);
+        let acc = &mut self.pool_batch_acc[pool];
+        acc.0 += batch_size as f64 * dt;
+        acc.1 += dt;
+        let worker_id = self.topology.pools[pool].worker(leader).id();
+        Some(IterationInfo {
+            pool,
+            worker: leader,
+            worker_id,
+            start_time: start,
+            end_time: now,
+            iteration_time: dt,
+            batch_size,
+            bandwidth_util,
+            flops_util,
+            progress: Vec::new(),
+            dropped,
+            stages,
+        })
     }
 
     /// `id` left `(pool, slot)`'s replica (cancelled, evicted): its deferred first token never
