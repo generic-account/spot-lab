@@ -7,35 +7,37 @@
           "candidate_id": "0e9d804cb8320fcf",
           "run_id": "c0686aae1b24a517",
           "sha256": {
-            "actions.parquet": "c434cebebc21ec14897408c31f1673fd06ff319ef7b0893f4d9e5da9aa4d7a81",
-            "flows.jsonl.zst": "c7e32da246b280ec887fb10f28e5e71044f072eca19c0770f40d6d4323bd1113",
-            "flows.parquet": "cc403c26bec9de389f442aff63df3cc9714a92a3e2aa68590f55f705dc77fcf9",
+            "actions.parquet": "a876f667d4970edcf0169205a0c4b635f7dc3e9d97492f0f577a0a8d74e5b54a",
+            "flows.jsonl.zst": "3a3dffd3fdd8972a3ec24c976fa8136aa6c65fcc10a8c5b667d741f283c386c5",
+            "flows.parquet": "a04ab7489c21e484927644b143e5e8ff0adbd371787c3ddee365f58964ea6543",
             "instance_events.jsonl": "6e69a3af856da733a1ca77ebc372948e36a9a4f3bf3a955bbfed06899f508669",
             "instances.jsonl": "fafbe999ecdcb91b101b99a86599653bfb46be6a3e51bdaa84c0aad3c56a1789",
-            "manifest.json": "7b69bbda7c1989c9f593ddaf64c92fc429b30d1765d121ba6d18c8a3bf516f60",
-            "outputs.json": "1c43d4b7aab4447199f30778cdfeb892503774796dbc2b6eb704d0f734edb140",
+            "manifest.json": "48bef89eff1a663100027dc1abbc82c5f280c20ea55321bd8ff2d9cb9cd9b17e",
+            "outputs.json": "e92c60b46c3ce6b0309ba68cea93081ea632ccd1289d5e358b53c991e3032dee",
+            "replica_events.parquet": "2db3e0c612a22b6421eb601efa76d8e3a6a5afac7e0ac0deeaf2fe7ecb987de1",
             "requests.jsonl.zst": "202c2caa6d88ee31c0c1fd626be90d3c2a9f2f778468eb8dd2597dae9a595077",
             "requests.parquet": "1cea1c227e1e1da88f3a6bd3d1f9c0d54af8ddbd7502c245f33d8072fa634440",
             "run.toml": "a927f93285248d969a1722f7d9786e8d0c7501f4d9980f80a2dc6dd268d6e6b3",
-            "summary.json": "bb76528a4271c0cf13bf82f79ee2d36c36fd3aaed8dadc16702d3157ef2d9b83",
-            "ts_fleet.parquet": "2721e49de1dc6f2f59a93591fb0c063ccb9360fbc552da34533df8a87bb7e5bf",
-            "ts_replica.parquet": "d27c2f1ba08b9191750b8b24397eaca0dbdf9dfd7a451deb913d9be9abc43cce",
-            "ts_role.parquet": "f0d39f1b9d1dfde6f32d86ad93021774bb2519f58cb16a3ab185abf21c1eea36"
+            "summary.json": "de5f902b75f0b4d6706cb40ba114d15d9d40a46fd3efec9a46f1627b439b7aa8",
+            "ts_fleet.parquet": "6e6c89943724c9a3fa205c954ebcbe4dbe74d84a356850afc31b74f8ed74016e",
+            "ts_replica.parquet": "db1b7b363b64d15fc8c921c71d24e07062d7131c9dbbca9ab8294ad1b8ea82c5",
+            "ts_role.parquet": "2194d449b9ee901b62c8b77bcf07490fd8d462a4ca3f112da8b08f66e2e98f72"
           }
         },
         "minimal": {
           "candidate_id": "0e9d804cb8320fcf",
           "run_id": "c0686aae1b24a517",
           "sha256": {
-            "actions.parquet": "c434cebebc21ec14897408c31f1673fd06ff319ef7b0893f4d9e5da9aa4d7a81",
-            "flows.jsonl.zst": "c7e32da246b280ec887fb10f28e5e71044f072eca19c0770f40d6d4323bd1113",
+            "actions.parquet": "a876f667d4970edcf0169205a0c4b635f7dc3e9d97492f0f577a0a8d74e5b54a",
+            "flows.jsonl.zst": "3a3dffd3fdd8972a3ec24c976fa8136aa6c65fcc10a8c5b667d741f283c386c5",
             "instance_events.jsonl": "6e69a3af856da733a1ca77ebc372948e36a9a4f3bf3a955bbfed06899f508669",
             "instances.jsonl": "fafbe999ecdcb91b101b99a86599653bfb46be6a3e51bdaa84c0aad3c56a1789",
-            "manifest.json": "7b69bbda7c1989c9f593ddaf64c92fc429b30d1765d121ba6d18c8a3bf516f60",
-            "outputs.json": "a710ebe25c3398cb060790a0393cc87f153098b9f295730d62f56e3c8d68f24a",
+            "manifest.json": "48bef89eff1a663100027dc1abbc82c5f280c20ea55321bd8ff2d9cb9cd9b17e",
+            "outputs.json": "a19b0b967c925d80fe26bec44f8771490304e2437dcb96e3462c024634cdae63",
+            "replica_events.parquet": "2db3e0c612a22b6421eb601efa76d8e3a6a5afac7e0ac0deeaf2fe7ecb987de1",
             "requests.jsonl.zst": "202c2caa6d88ee31c0c1fd626be90d3c2a9f2f778468eb8dd2597dae9a595077",
             "run.toml": "a927f93285248d969a1722f7d9786e8d0c7501f4d9980f80a2dc6dd268d6e6b3",
-            "summary.json": "bb76528a4271c0cf13bf82f79ee2d36c36fd3aaed8dadc16702d3157ef2d9b83",
+            "summary.json": "de5f902b75f0b4d6706cb40ba114d15d9d40a46fd3efec9a46f1627b439b7aa8",
             "ts_fleet.parquet": "559aee8f397a2f206b3b0d8327ea256ee260439558f25005356cb09c4f10cd24",
             "ts_role.parquet": "3e3cf7f5d84169b2b609adcda45117505adc6414660ce8bea22941882ce2be9e"
           }
@@ -44,19 +46,20 @@
           "candidate_id": "0e9d804cb8320fcf",
           "run_id": "c0686aae1b24a517",
           "sha256": {
-            "actions.parquet": "c434cebebc21ec14897408c31f1673fd06ff319ef7b0893f4d9e5da9aa4d7a81",
-            "flows.jsonl.zst": "c7e32da246b280ec887fb10f28e5e71044f072eca19c0770f40d6d4323bd1113",
+            "actions.parquet": "a876f667d4970edcf0169205a0c4b635f7dc3e9d97492f0f577a0a8d74e5b54a",
+            "flows.jsonl.zst": "3a3dffd3fdd8972a3ec24c976fa8136aa6c65fcc10a8c5b667d741f283c386c5",
             "instance_events.jsonl": "6e69a3af856da733a1ca77ebc372948e36a9a4f3bf3a955bbfed06899f508669",
             "instances.jsonl": "fafbe999ecdcb91b101b99a86599653bfb46be6a3e51bdaa84c0aad3c56a1789",
-            "manifest.json": "7b69bbda7c1989c9f593ddaf64c92fc429b30d1765d121ba6d18c8a3bf516f60",
-            "outputs.json": "de824cce265dbc712f252a118ef09630454d163533b323d8b1110682acd822e5",
+            "manifest.json": "48bef89eff1a663100027dc1abbc82c5f280c20ea55321bd8ff2d9cb9cd9b17e",
+            "outputs.json": "15d59b753408684f55d43b1b976c9c9787ffbcfefd2b3128b5c688c3ff906e40",
+            "replica_events.parquet": "2db3e0c612a22b6421eb601efa76d8e3a6a5afac7e0ac0deeaf2fe7ecb987de1",
             "requests.jsonl.zst": "202c2caa6d88ee31c0c1fd626be90d3c2a9f2f778468eb8dd2597dae9a595077",
             "requests.parquet": "1cea1c227e1e1da88f3a6bd3d1f9c0d54af8ddbd7502c245f33d8072fa634440",
             "run.toml": "a927f93285248d969a1722f7d9786e8d0c7501f4d9980f80a2dc6dd268d6e6b3",
-            "summary.json": "bb76528a4271c0cf13bf82f79ee2d36c36fd3aaed8dadc16702d3157ef2d9b83",
-            "ts_fleet.parquet": "3c6c1e1ac7f754ae34c3c1f88c912c6f33c0c94623cfddb3574153df62b1108f",
-            "ts_replica.parquet": "d27c2f1ba08b9191750b8b24397eaca0dbdf9dfd7a451deb913d9be9abc43cce",
-            "ts_role.parquet": "2b3a52057ceefbc4abd653ec1dbf6ca6161437a696f55310ca0781a463538923"
+            "summary.json": "de5f902b75f0b4d6706cb40ba114d15d9d40a46fd3efec9a46f1627b439b7aa8",
+            "ts_fleet.parquet": "f11c9d0bc9c86643be59feafc88b8297e9259cafa0b605469c4887edffe31e5e",
+            "ts_replica.parquet": "db1b7b363b64d15fc8c921c71d24e07062d7131c9dbbca9ab8294ad1b8ea82c5",
+            "ts_role.parquet": "5932fb8185716c7b8dbdf0213c3f3e939c5c1baf5e6e62c7f4593c044f644bca"
           }
         }
       }
@@ -68,56 +71,59 @@
           "candidate_id": "5acd8b0c535cb366",
           "run_id": "4359a2a481c72edb",
           "sha256": {
-            "actions.parquet": "91d8be4288ed5cea58484dbb87e1b042b37d1f3d8ea26777be2b05d4bcf97212",
-            "flows.jsonl.zst": "dd7c594e34f6ce022c2764c3324ad82055e6638232a4f8483461ec19f5f909c7",
-            "flows.parquet": "03c3660ad49f8e76b89f348b942748955664bce625c28992a45ac867ff0b2ff5",
+            "actions.parquet": "0218afb612ec6daa678caa8e5f9dced74e9aee6a00b99aa307521d79c39a9b49",
+            "flows.jsonl.zst": "97922941b4e8498866a005537573cc0cd7e0b67f865994d15ca58ba1174ea4e3",
+            "flows.parquet": "c7a96d77c4bc83f66b89effc956657190708b5e1d4f62e6066275bb5a36d5350",
             "instance_events.jsonl": "a64223ae01fbfaa7c36d024a119cfd691d92c51f90337f7b2b4de0c26d24a0fd",
-            "instances.jsonl": "b4e700756066d6a48a4ff005bcfcfa54834ae759cd823882378705541ae78916",
-            "manifest.json": "3dd8979c53e693a9ac5f8fb871e9dba3e55ec263c7913a2a487410d6227d2c21",
-            "outputs.json": "201b3e39e99aeb3cceee364e1b20999f7e10dac2f175bee1ad0f2ae4f868f476",
+            "instances.jsonl": "ff585b2921f4c3532405013d5197df8de5909aa047312153d766a8e39b2dbe0a",
+            "manifest.json": "2cf573316ad915ba88f61c12f06c9715ff12c30905204be1bf59342ab10ef737",
+            "outputs.json": "eb8d38d4ce3f984534eb38fc808688031aa2a39385a750c25bf784a55e4c2af3",
+            "replica_events.parquet": "b3b27ede6d0c19069d0c7b537d15aa10cd189e9212713be7753d2844e7ec9185",
             "requests.jsonl.zst": "cea3b13dbf3c788538ddad9354ee71159a6dc1aced656c029fdccb783aca5e9c",
             "requests.parquet": "07911b90cbc83498b0dae867c3f750bd3dadf6fc61a4bb8e0bda669f2bcf6dfd",
             "run.toml": "fd4f80bc7600068d9d4b043b403e011613a73de4928dab1615030bfc034b0759",
-            "summary.json": "bdd6e9f84002205069de18d09952ed1c7f58b218037a85ed090e60762e2806a1",
+            "summary.json": "14d48bbb1b84006f7ad883600363c057f3a16196a90ee69b87d236d082d375d9",
             "ts_fleet.parquet": "26ab27d454558e6c3ce82dcb0bcab61f13ac50ad0a0049ec08e9cabb1a394dfc",
-            "ts_replica.parquet": "43dc8c9e7e9cf16f2d235745aba3315d73ebe0e40d7d2ffa68ac70e9cc28a724",
-            "ts_role.parquet": "9785489663403b417caacc52f993b225ce007add1ab81add4e2170314300471e"
+            "ts_replica.parquet": "7f92471ffa48a193ef90ce962868bb4753985945366c9bd2c31f75444d69e8de",
+            "ts_role.parquet": "154e9313f95213c80db553da0a3cf32be184a11588ec5cd378ce561e656c06d4"
           }
         },
         "minimal": {
           "candidate_id": "5acd8b0c535cb366",
           "run_id": "4359a2a481c72edb",
           "sha256": {
-            "actions.parquet": "91d8be4288ed5cea58484dbb87e1b042b37d1f3d8ea26777be2b05d4bcf97212",
-            "flows.jsonl.zst": "dd7c594e34f6ce022c2764c3324ad82055e6638232a4f8483461ec19f5f909c7",
+            "actions.parquet": "0218afb612ec6daa678caa8e5f9dced74e9aee6a00b99aa307521d79c39a9b49",
+            "flows.jsonl.zst": "97922941b4e8498866a005537573cc0cd7e0b67f865994d15ca58ba1174ea4e3",
             "instance_events.jsonl": "a64223ae01fbfaa7c36d024a119cfd691d92c51f90337f7b2b4de0c26d24a0fd",
-            "instances.jsonl": "b4e700756066d6a48a4ff005bcfcfa54834ae759cd823882378705541ae78916",
-            "manifest.json": "3dd8979c53e693a9ac5f8fb871e9dba3e55ec263c7913a2a487410d6227d2c21",
-            "outputs.json": "bd62ef18b0e639a94fe9f6ec8ca26cf9cb1e5a708d5a5589c223390da00f1587",
+            "instances.jsonl": "ff585b2921f4c3532405013d5197df8de5909aa047312153d766a8e39b2dbe0a",
+            "manifest.json": "2cf573316ad915ba88f61c12f06c9715ff12c30905204be1bf59342ab10ef737",
+            "outputs.json": "525fc2e552b29305ca44b6ac13ba4dc46c6ea59aa768d95abc474e0cecb451d6",
+            "replica_events.parquet": "b3b27ede6d0c19069d0c7b537d15aa10cd189e9212713be7753d2844e7ec9185",
             "requests.jsonl.zst": "cea3b13dbf3c788538ddad9354ee71159a6dc1aced656c029fdccb783aca5e9c",
             "run.toml": "fd4f80bc7600068d9d4b043b403e011613a73de4928dab1615030bfc034b0759",
-            "summary.json": "bdd6e9f84002205069de18d09952ed1c7f58b218037a85ed090e60762e2806a1",
+            "summary.json": "14d48bbb1b84006f7ad883600363c057f3a16196a90ee69b87d236d082d375d9",
             "ts_fleet.parquet": "9916074e700de9e4345677154b00cf3bdfccf58480245541d501805dd15b4b3e",
-            "ts_role.parquet": "26db7c2577dc9ad6a9af9c20e8edd0a951fdf49654253e3b3a0a8cdb5d5919b9"
+            "ts_role.parquet": "07d98dab83dbcbf274a672c8cb07a1dc37da1470c82873d18befddd4df1a504c"
           }
         },
         "standard": {
           "candidate_id": "5acd8b0c535cb366",
           "run_id": "4359a2a481c72edb",
           "sha256": {
-            "actions.parquet": "91d8be4288ed5cea58484dbb87e1b042b37d1f3d8ea26777be2b05d4bcf97212",
-            "flows.jsonl.zst": "dd7c594e34f6ce022c2764c3324ad82055e6638232a4f8483461ec19f5f909c7",
+            "actions.parquet": "0218afb612ec6daa678caa8e5f9dced74e9aee6a00b99aa307521d79c39a9b49",
+            "flows.jsonl.zst": "97922941b4e8498866a005537573cc0cd7e0b67f865994d15ca58ba1174ea4e3",
             "instance_events.jsonl": "a64223ae01fbfaa7c36d024a119cfd691d92c51f90337f7b2b4de0c26d24a0fd",
-            "instances.jsonl": "b4e700756066d6a48a4ff005bcfcfa54834ae759cd823882378705541ae78916",
-            "manifest.json": "3dd8979c53e693a9ac5f8fb871e9dba3e55ec263c7913a2a487410d6227d2c21",
-            "outputs.json": "5440595d6b191d016d2e3adba5e84f7f854d8e02da240c7c716c23c3c486ba99",
+            "instances.jsonl": "ff585b2921f4c3532405013d5197df8de5909aa047312153d766a8e39b2dbe0a",
+            "manifest.json": "2cf573316ad915ba88f61c12f06c9715ff12c30905204be1bf59342ab10ef737",
+            "outputs.json": "4f97f072f98016e447eaa72eb425fe68827ca5f1826ad48cbc2eabe68d080ebc",
+            "replica_events.parquet": "b3b27ede6d0c19069d0c7b537d15aa10cd189e9212713be7753d2844e7ec9185",
             "requests.jsonl.zst": "cea3b13dbf3c788538ddad9354ee71159a6dc1aced656c029fdccb783aca5e9c",
             "requests.parquet": "07911b90cbc83498b0dae867c3f750bd3dadf6fc61a4bb8e0bda669f2bcf6dfd",
             "run.toml": "fd4f80bc7600068d9d4b043b403e011613a73de4928dab1615030bfc034b0759",
-            "summary.json": "bdd6e9f84002205069de18d09952ed1c7f58b218037a85ed090e60762e2806a1",
+            "summary.json": "14d48bbb1b84006f7ad883600363c057f3a16196a90ee69b87d236d082d375d9",
             "ts_fleet.parquet": "67913837fdcbedb9062920b50f2608caf779ca29af19302469e73343ad864dd0",
-            "ts_replica.parquet": "43dc8c9e7e9cf16f2d235745aba3315d73ebe0e40d7d2ffa68ac70e9cc28a724",
-            "ts_role.parquet": "b014c41b48340985f793c1f5e3a11bee840b76334d1001464d61718bdcfe03a9"
+            "ts_replica.parquet": "7f92471ffa48a193ef90ce962868bb4753985945366c9bd2c31f75444d69e8de",
+            "ts_role.parquet": "70123804b780966e5b33dde6a25aeef8a681eceb3ff30bae377b363f9a54dbdc"
           }
         }
       }
@@ -129,56 +135,59 @@
           "candidate_id": "74f9f1bf2bbf9c9d",
           "run_id": "83b8b513047fa8d6",
           "sha256": {
-            "actions.parquet": "d590d52da6783823c337c4e840f9465723cdcdb66cbda96b7f88fec778330b05",
-            "flows.jsonl.zst": "e7c74f3ba72c1a1e5983a08b43500ca5ad07ed4bb5db99bee440529bc71c8968",
-            "flows.parquet": "1510cae397150c85a4addc5ff5c9a81190ff84fb32e2ee4fe31ba247507decdd",
+            "actions.parquet": "292b3698d4af944264369222baadc1ff9c7e15d4ec27067907c38933a7a48b81",
+            "flows.jsonl.zst": "aec258bef978c93e427ef59a0ccd195a6a7b8caf0c9e4ea43e648d67985bd07a",
+            "flows.parquet": "d867a6dcba25353cebec6e986ff50dd0cbd2520bf827a591ebcf8a6c3e9229ba",
             "instance_events.jsonl": "969386a54905acf3f97971c12c8940df899c4de49511535d007e00d0fe8ce947",
             "instances.jsonl": "22194ee73ae6c5cbaa08e4f46f25237f55210ca9f1084e91fbb779742cd4bc8d",
-            "manifest.json": "e5f1f06b2b4370492cd0c399c7be67e60a5ba2db0bf278b235ca2c63886119f5",
-            "outputs.json": "d2bfe7ded34604a7cd5baa6f185faad27f5d18da0c712e190db9cfcce78c52b5",
+            "manifest.json": "06455be2b565688cb6a8f8387bfdd1c8f2b1ae20469f6f1d3e15569a1100306c",
+            "outputs.json": "5ceb317806c2a39fb83a76163f10d5199f55759b85d44a64cf6b47cf39b9e0ad",
+            "replica_events.parquet": "b10d38fa9ecc552df0f01d9b411c42c812cdc4784eeee2ede8ad8b1d82c7d729",
             "requests.jsonl.zst": "f8ae582c95298fb7e4bd3ba8ce9ab6f3eb5cbc6c978eedcd05a1424587eb0e7b",
             "requests.parquet": "1af16bfa9e6b5159659a27b5089ee3b99b11b39a260bd233a73acfef18f19afd",
             "run.toml": "751673c2795010986008b07de3d89ee2651facedc7b27e8633b024a255d2e8d0",
-            "summary.json": "18186df462e75fb7b6ed68f7075edfd6d79ad0ebf78d5930c9ad917790a04ba3",
-            "ts_fleet.parquet": "4a59af8f65d3a45946538fd76af961b9499ff1b8fe62d4e1aec565f7973bce15",
-            "ts_replica.parquet": "5d6eeaff601f9bac0a048ed7d07239e54ba0db74d093b1d42bc65b1b689b3c8b",
-            "ts_role.parquet": "67fd9eab4d43f2dffdda5a0a14b7dc5c4c39d01c5aeba7cad390fb771f4c818c"
+            "summary.json": "77a12cc56eb3ca0bcc6283beb9d88d4dd3ddf72d15981e53785dc462163a40d0",
+            "ts_fleet.parquet": "c2a237d15d7e84df48945df81b734bd26636e49a023d605da697894685ab1797",
+            "ts_replica.parquet": "b548551790ae26e5f40a3b475e2e140727adcc036514fb8bc1bed8a1ea5caefd",
+            "ts_role.parquet": "968ee175638e78204398f594a866efc26a940b24d37aa40e71e97cbe5757ae0d"
           }
         },
         "minimal": {
           "candidate_id": "74f9f1bf2bbf9c9d",
           "run_id": "83b8b513047fa8d6",
           "sha256": {
-            "actions.parquet": "d590d52da6783823c337c4e840f9465723cdcdb66cbda96b7f88fec778330b05",
-            "flows.jsonl.zst": "e7c74f3ba72c1a1e5983a08b43500ca5ad07ed4bb5db99bee440529bc71c8968",
+            "actions.parquet": "292b3698d4af944264369222baadc1ff9c7e15d4ec27067907c38933a7a48b81",
+            "flows.jsonl.zst": "aec258bef978c93e427ef59a0ccd195a6a7b8caf0c9e4ea43e648d67985bd07a",
             "instance_events.jsonl": "969386a54905acf3f97971c12c8940df899c4de49511535d007e00d0fe8ce947",
             "instances.jsonl": "22194ee73ae6c5cbaa08e4f46f25237f55210ca9f1084e91fbb779742cd4bc8d",
-            "manifest.json": "e5f1f06b2b4370492cd0c399c7be67e60a5ba2db0bf278b235ca2c63886119f5",
-            "outputs.json": "95604893b49e92dcd9badd31ac442108486e9d1ff5d1747a28907f0536161d64",
+            "manifest.json": "06455be2b565688cb6a8f8387bfdd1c8f2b1ae20469f6f1d3e15569a1100306c",
+            "outputs.json": "f9770003b115aadc347b224460869331ff9e9659a434e961d4dda266ab49b2d8",
+            "replica_events.parquet": "b10d38fa9ecc552df0f01d9b411c42c812cdc4784eeee2ede8ad8b1d82c7d729",
             "requests.jsonl.zst": "f8ae582c95298fb7e4bd3ba8ce9ab6f3eb5cbc6c978eedcd05a1424587eb0e7b",
             "run.toml": "751673c2795010986008b07de3d89ee2651facedc7b27e8633b024a255d2e8d0",
-            "summary.json": "18186df462e75fb7b6ed68f7075edfd6d79ad0ebf78d5930c9ad917790a04ba3",
+            "summary.json": "77a12cc56eb3ca0bcc6283beb9d88d4dd3ddf72d15981e53785dc462163a40d0",
             "ts_fleet.parquet": "e010111535a03da777a6042c22b3f3f5f468c87d762b9b0f8d1a4ba8111ece81",
-            "ts_role.parquet": "fed5653c1547a31b97a63a6341425091eb11e7bc374819f6c7dad6500d6caae9"
+            "ts_role.parquet": "c1e5b9b13bc02b69ab3226fa3ba57ce445607f4e36f395472795f278fd86e78f"
           }
         },
         "standard": {
           "candidate_id": "74f9f1bf2bbf9c9d",
           "run_id": "83b8b513047fa8d6",
           "sha256": {
-            "actions.parquet": "d590d52da6783823c337c4e840f9465723cdcdb66cbda96b7f88fec778330b05",
-            "flows.jsonl.zst": "e7c74f3ba72c1a1e5983a08b43500ca5ad07ed4bb5db99bee440529bc71c8968",
+            "actions.parquet": "292b3698d4af944264369222baadc1ff9c7e15d4ec27067907c38933a7a48b81",
+            "flows.jsonl.zst": "aec258bef978c93e427ef59a0ccd195a6a7b8caf0c9e4ea43e648d67985bd07a",
             "instance_events.jsonl": "969386a54905acf3f97971c12c8940df899c4de49511535d007e00d0fe8ce947",
             "instances.jsonl": "22194ee73ae6c5cbaa08e4f46f25237f55210ca9f1084e91fbb779742cd4bc8d",
-            "manifest.json": "e5f1f06b2b4370492cd0c399c7be67e60a5ba2db0bf278b235ca2c63886119f5",
-            "outputs.json": "54a0625448345549eec37a685dd6d79e9a330d5a0ef320ea40059db8ec695b17",
+            "manifest.json": "06455be2b565688cb6a8f8387bfdd1c8f2b1ae20469f6f1d3e15569a1100306c",
+            "outputs.json": "336ab0f82c366d43e909cd3fb07161cfc0967e5740c3e74ff70200a0772cdfbf",
+            "replica_events.parquet": "b10d38fa9ecc552df0f01d9b411c42c812cdc4784eeee2ede8ad8b1d82c7d729",
             "requests.jsonl.zst": "f8ae582c95298fb7e4bd3ba8ce9ab6f3eb5cbc6c978eedcd05a1424587eb0e7b",
             "requests.parquet": "1af16bfa9e6b5159659a27b5089ee3b99b11b39a260bd233a73acfef18f19afd",
             "run.toml": "751673c2795010986008b07de3d89ee2651facedc7b27e8633b024a255d2e8d0",
-            "summary.json": "18186df462e75fb7b6ed68f7075edfd6d79ad0ebf78d5930c9ad917790a04ba3",
-            "ts_fleet.parquet": "352e415914707688940e54d9c13fd56c9e6e67119d78d059da6dbb82c29e836a",
-            "ts_replica.parquet": "5d6eeaff601f9bac0a048ed7d07239e54ba0db74d093b1d42bc65b1b689b3c8b",
-            "ts_role.parquet": "58beb27b3939907566b6c5c502646f789f3f2f44bbfc0a5f51520fd820666dab"
+            "summary.json": "77a12cc56eb3ca0bcc6283beb9d88d4dd3ddf72d15981e53785dc462163a40d0",
+            "ts_fleet.parquet": "9b1aadd89cba13e4327d17f356eb01b513e882284eec300bd38a8cd8e114119d",
+            "ts_replica.parquet": "b548551790ae26e5f40a3b475e2e140727adcc036514fb8bc1bed8a1ea5caefd",
+            "ts_role.parquet": "778c8387dc87eef10b3eda783f09074d20b1188599e0c294ffbd3dc29a7b7281"
           }
         }
       }
@@ -190,35 +199,37 @@
           "candidate_id": "cd4a817cae273dc9",
           "run_id": "690153d217062ccf",
           "sha256": {
-            "actions.parquet": "c6e44fffce90c0dc4c5e324716d68843e3e0d098e5010d8438ca2cd9c64ae509",
-            "flows.jsonl.zst": "c7e32da246b280ec887fb10f28e5e71044f072eca19c0770f40d6d4323bd1113",
-            "flows.parquet": "cc403c26bec9de389f442aff63df3cc9714a92a3e2aa68590f55f705dc77fcf9",
+            "actions.parquet": "6c3fb0666fb1876720214903d9591c2eeac1b12d67c2c1d7af7224406046ac5d",
+            "flows.jsonl.zst": "3a3dffd3fdd8972a3ec24c976fa8136aa6c65fcc10a8c5b667d741f283c386c5",
+            "flows.parquet": "a04ab7489c21e484927644b143e5e8ff0adbd371787c3ddee365f58964ea6543",
             "instance_events.jsonl": "a6a90fa78a138fe538819d9c903efd350b016788a910cb54ba7701cae3b27d98",
             "instances.jsonl": "ad8227231b1f03d2654af2c70a26cfc289c7de5f6a11a4c72dbd933c8b873aac",
-            "manifest.json": "6e57fe23f98a48d97014623992466bc0ef8704ad0fe41f18d561db1673eb033a",
-            "outputs.json": "f93df67ac08ba823d64319b45a107b35aa78201f50c83bfba61604887ca56867",
+            "manifest.json": "03b0012e72f6cf6a9d4d5a318bb07ef4c1ee5458c589cab95402581418145354",
+            "outputs.json": "409728fa34ad4e36decb88ac01603ab2f86cbfd0c52ee6aff09f034d23fdf02e",
+            "replica_events.parquet": "2db3e0c612a22b6421eb601efa76d8e3a6a5afac7e0ac0deeaf2fe7ecb987de1",
             "requests.jsonl.zst": "202c2caa6d88ee31c0c1fd626be90d3c2a9f2f778468eb8dd2597dae9a595077",
             "requests.parquet": "1cea1c227e1e1da88f3a6bd3d1f9c0d54af8ddbd7502c245f33d8072fa634440",
             "run.toml": "a14bac87a16f05aabd5f27d2cad400e0bb92a7b7926914aa9755c39d6b888674",
-            "summary.json": "9e96ed9f4e8aa3e1d16097da6d10ea78e647b95dc92ed8833c26167b07b935f1",
-            "ts_fleet.parquet": "2721e49de1dc6f2f59a93591fb0c063ccb9360fbc552da34533df8a87bb7e5bf",
-            "ts_replica.parquet": "d27c2f1ba08b9191750b8b24397eaca0dbdf9dfd7a451deb913d9be9abc43cce",
-            "ts_role.parquet": "59fed5031509e3ef3fba67facc5aebd7e3f25b1abb790b8b0b71d2bfc6b5fa9e"
+            "summary.json": "6e4e323d900e58cd3f07adff8d8bf7d0da9b964c0d1bf81f20d669e9534368c1",
+            "ts_fleet.parquet": "6e6c89943724c9a3fa205c954ebcbe4dbe74d84a356850afc31b74f8ed74016e",
+            "ts_replica.parquet": "db1b7b363b64d15fc8c921c71d24e07062d7131c9dbbca9ab8294ad1b8ea82c5",
+            "ts_role.parquet": "e84ab9f7dff261f8872b5fa27655c22df96d34c607dccfab40b5df5e9938ff5e"
           }
         },
         "minimal": {
           "candidate_id": "cd4a817cae273dc9",
           "run_id": "690153d217062ccf",
           "sha256": {
-            "actions.parquet": "c6e44fffce90c0dc4c5e324716d68843e3e0d098e5010d8438ca2cd9c64ae509",
-            "flows.jsonl.zst": "c7e32da246b280ec887fb10f28e5e71044f072eca19c0770f40d6d4323bd1113",
+            "actions.parquet": "6c3fb0666fb1876720214903d9591c2eeac1b12d67c2c1d7af7224406046ac5d",
+            "flows.jsonl.zst": "3a3dffd3fdd8972a3ec24c976fa8136aa6c65fcc10a8c5b667d741f283c386c5",
             "instance_events.jsonl": "a6a90fa78a138fe538819d9c903efd350b016788a910cb54ba7701cae3b27d98",
             "instances.jsonl": "ad8227231b1f03d2654af2c70a26cfc289c7de5f6a11a4c72dbd933c8b873aac",
-            "manifest.json": "6e57fe23f98a48d97014623992466bc0ef8704ad0fe41f18d561db1673eb033a",
-            "outputs.json": "6fc10fb812766ad15554723b2c7e6e4912198c77c853b52e59d86efa1a60ca17",
+            "manifest.json": "03b0012e72f6cf6a9d4d5a318bb07ef4c1ee5458c589cab95402581418145354",
+            "outputs.json": "7301e064b077dfabc8aefdf8cda16940500fe4e3ad558c725fa01b18a1672023",
+            "replica_events.parquet": "2db3e0c612a22b6421eb601efa76d8e3a6a5afac7e0ac0deeaf2fe7ecb987de1",
             "requests.jsonl.zst": "202c2caa6d88ee31c0c1fd626be90d3c2a9f2f778468eb8dd2597dae9a595077",
             "run.toml": "a14bac87a16f05aabd5f27d2cad400e0bb92a7b7926914aa9755c39d6b888674",
-            "summary.json": "9e96ed9f4e8aa3e1d16097da6d10ea78e647b95dc92ed8833c26167b07b935f1",
+            "summary.json": "6e4e323d900e58cd3f07adff8d8bf7d0da9b964c0d1bf81f20d669e9534368c1",
             "ts_fleet.parquet": "559aee8f397a2f206b3b0d8327ea256ee260439558f25005356cb09c4f10cd24",
             "ts_role.parquet": "7ffe9ed414019607db072807c7c7b7ce9c2b211a4f7d5ad9a4c29dee2c2c5a18"
           }
@@ -227,19 +238,20 @@
           "candidate_id": "cd4a817cae273dc9",
           "run_id": "690153d217062ccf",
           "sha256": {
-            "actions.parquet": "c6e44fffce90c0dc4c5e324716d68843e3e0d098e5010d8438ca2cd9c64ae509",
-            "flows.jsonl.zst": "c7e32da246b280ec887fb10f28e5e71044f072eca19c0770f40d6d4323bd1113",
+            "actions.parquet": "6c3fb0666fb1876720214903d9591c2eeac1b12d67c2c1d7af7224406046ac5d",
+            "flows.jsonl.zst": "3a3dffd3fdd8972a3ec24c976fa8136aa6c65fcc10a8c5b667d741f283c386c5",
             "instance_events.jsonl": "a6a90fa78a138fe538819d9c903efd350b016788a910cb54ba7701cae3b27d98",
             "instances.jsonl": "ad8227231b1f03d2654af2c70a26cfc289c7de5f6a11a4c72dbd933c8b873aac",
-            "manifest.json": "6e57fe23f98a48d97014623992466bc0ef8704ad0fe41f18d561db1673eb033a",
-            "outputs.json": "a18af1493b5683231e4a9acb3d8cfcd7cfc0d2b2e210228a3a778ef5565d7908",
+            "manifest.json": "03b0012e72f6cf6a9d4d5a318bb07ef4c1ee5458c589cab95402581418145354",
+            "outputs.json": "7fd45e535d49498ddf383c655d260e76c5236498329d262ace4ded54fa326072",
+            "replica_events.parquet": "2db3e0c612a22b6421eb601efa76d8e3a6a5afac7e0ac0deeaf2fe7ecb987de1",
             "requests.jsonl.zst": "202c2caa6d88ee31c0c1fd626be90d3c2a9f2f778468eb8dd2597dae9a595077",
             "requests.parquet": "1cea1c227e1e1da88f3a6bd3d1f9c0d54af8ddbd7502c245f33d8072fa634440",
             "run.toml": "a14bac87a16f05aabd5f27d2cad400e0bb92a7b7926914aa9755c39d6b888674",
-            "summary.json": "9e96ed9f4e8aa3e1d16097da6d10ea78e647b95dc92ed8833c26167b07b935f1",
-            "ts_fleet.parquet": "3c6c1e1ac7f754ae34c3c1f88c912c6f33c0c94623cfddb3574153df62b1108f",
-            "ts_replica.parquet": "d27c2f1ba08b9191750b8b24397eaca0dbdf9dfd7a451deb913d9be9abc43cce",
-            "ts_role.parquet": "5486f29ad3db21c10fd9279e89024e0c389df68ce3bc3e439e08bc46de3dc4db"
+            "summary.json": "6e4e323d900e58cd3f07adff8d8bf7d0da9b964c0d1bf81f20d669e9534368c1",
+            "ts_fleet.parquet": "f11c9d0bc9c86643be59feafc88b8297e9259cafa0b605469c4887edffe31e5e",
+            "ts_replica.parquet": "db1b7b363b64d15fc8c921c71d24e07062d7131c9dbbca9ab8294ad1b8ea82c5",
+            "ts_role.parquet": "a8edcd1c0cd17275798dbf5d2af8628f29fc3a557630764f761b2f6eec921dbf"
           }
         }
       }
@@ -251,35 +263,37 @@
           "candidate_id": "74f9f1bf2bbf9c9d",
           "run_id": "667d62250fa3b3d9",
           "sha256": {
-            "actions.parquet": "237422fdd9a1bdd3543a2517436cf88c671b0368a144b8ed800538c76165c7bc",
-            "flows.jsonl.zst": "b60039adbdb402ad8bd19cea0c4a28802e94f26eed2615621cbb6ea3b013e166",
-            "flows.parquet": "79dc96b384674d6f2bb7a86d046c53e952305ec6d1b35af5b1e55a7d7ccff278",
+            "actions.parquet": "3fbab1f964a68148470b124f0c6a4e23997aac6f0da229872b78b4ae23e25f7a",
+            "flows.jsonl.zst": "bcb216360f9155963183e4dc1dba3c7b3f25385de9629895e9b30f9f6d140fdb",
+            "flows.parquet": "7ce1722334b0e674ef1a9251b0a98f2bf12989e3717f07d3443905bd374e6d4c",
             "instance_events.jsonl": "f80bfe8a456ae0f2d141a41f7c788803e663c69987363d73ed6b9b327473c4fb",
             "instances.jsonl": "7709b96df3c512d07587c1ad2b102105902900df224ef726ac29e300eac24847",
-            "manifest.json": "6d095e1832156846203c0390c441e53abd5d6a5d7016c38bab0d4e4c015dcca6",
-            "outputs.json": "cdc5049b483f5922ffb771d76a5452bee267ed2cbcf9233395ebee380cddada2",
+            "manifest.json": "5bfb3817ee85df5153ec8cbbd3afb7da189592070f2d8a27f04eb206ad8d3699",
+            "outputs.json": "52cb7607a1657025ea22ae24c038c42b9add04e4b8e7246834c0a867e87ca88b",
+            "replica_events.parquet": "dfb8410e42df8d4804c580faa9c8987d015669a099594cfdb90f70af5abaef17",
             "requests.jsonl.zst": "eeb3c4ba360cff50c424a94b3f6467d9af5f5ed4a1141c7bec6c39a5aedb8cca",
             "requests.parquet": "b315407edf1a20fc56cac003dc48a093fa3f2c51e49594ed7ee2c2feee9cfcc0",
             "run.toml": "283c808cd33457c13e88dcc9bab5941cdac4306c90a9cd0f605e41ccf34a9a70",
-            "summary.json": "acbce50c1ee6752f694cbfeefa41c30733a93a88432daa8243db65b3983d8574",
-            "ts_fleet.parquet": "5b4a66ad16ff20f1e4a7db3efb7887fb357ee91ec9393d06dffec532dd86d964",
-            "ts_replica.parquet": "db4b6fa66df5b42c0b73f8de3583edeb389980aacd7cab545f62ecc460563550",
-            "ts_role.parquet": "d97a215aad25d59ec380d2d6134f8675aaf56c120ab6c5650affa80be51daca2"
+            "summary.json": "b4c39c3b6b352f4b2b911d5a8b6294ac240fe65bc92da3d2eebbf5cc9517b0c4",
+            "ts_fleet.parquet": "a36368782b53f0da974b1c3c60613ea47201432bc13be43c8dc8c5f08d16e260",
+            "ts_replica.parquet": "1a21456c7103dceed18621d326640b27e9fe79f1a0cd60433f457c0bbb6056b5",
+            "ts_role.parquet": "b5676e20eba657b27295432651100fc0d6400a223bf8b2987bc4b4aae41c2c22"
           }
         },
         "minimal": {
           "candidate_id": "74f9f1bf2bbf9c9d",
           "run_id": "667d62250fa3b3d9",
           "sha256": {
-            "actions.parquet": "237422fdd9a1bdd3543a2517436cf88c671b0368a144b8ed800538c76165c7bc",
-            "flows.jsonl.zst": "b60039adbdb402ad8bd19cea0c4a28802e94f26eed2615621cbb6ea3b013e166",
+            "actions.parquet": "3fbab1f964a68148470b124f0c6a4e23997aac6f0da229872b78b4ae23e25f7a",
+            "flows.jsonl.zst": "bcb216360f9155963183e4dc1dba3c7b3f25385de9629895e9b30f9f6d140fdb",
             "instance_events.jsonl": "f80bfe8a456ae0f2d141a41f7c788803e663c69987363d73ed6b9b327473c4fb",
             "instances.jsonl": "7709b96df3c512d07587c1ad2b102105902900df224ef726ac29e300eac24847",
-            "manifest.json": "6d095e1832156846203c0390c441e53abd5d6a5d7016c38bab0d4e4c015dcca6",
-            "outputs.json": "9c108950de1f341df1d4e4a943f7f8f40307d6626e738a298b518c3dae281586",
+            "manifest.json": "5bfb3817ee85df5153ec8cbbd3afb7da189592070f2d8a27f04eb206ad8d3699",
+            "outputs.json": "e58db8f239fc5445abe7fcfb6053737370d18a761e6653613f18115256d00e10",
+            "replica_events.parquet": "dfb8410e42df8d4804c580faa9c8987d015669a099594cfdb90f70af5abaef17",
             "requests.jsonl.zst": "eeb3c4ba360cff50c424a94b3f6467d9af5f5ed4a1141c7bec6c39a5aedb8cca",
             "run.toml": "283c808cd33457c13e88dcc9bab5941cdac4306c90a9cd0f605e41ccf34a9a70",
-            "summary.json": "acbce50c1ee6752f694cbfeefa41c30733a93a88432daa8243db65b3983d8574",
+            "summary.json": "b4c39c3b6b352f4b2b911d5a8b6294ac240fe65bc92da3d2eebbf5cc9517b0c4",
             "ts_fleet.parquet": "ae67cc6ef063f62d1b585cd44ad8e87df1460dd7f06212d5f74bcd6955cecadc",
             "ts_role.parquet": "860971b0e00a57e035885f395110ebe8b1eec4c8a90c1548c9788245f8358a92"
           }
@@ -288,19 +302,20 @@
           "candidate_id": "74f9f1bf2bbf9c9d",
           "run_id": "667d62250fa3b3d9",
           "sha256": {
-            "actions.parquet": "237422fdd9a1bdd3543a2517436cf88c671b0368a144b8ed800538c76165c7bc",
-            "flows.jsonl.zst": "b60039adbdb402ad8bd19cea0c4a28802e94f26eed2615621cbb6ea3b013e166",
+            "actions.parquet": "3fbab1f964a68148470b124f0c6a4e23997aac6f0da229872b78b4ae23e25f7a",
+            "flows.jsonl.zst": "bcb216360f9155963183e4dc1dba3c7b3f25385de9629895e9b30f9f6d140fdb",
             "instance_events.jsonl": "f80bfe8a456ae0f2d141a41f7c788803e663c69987363d73ed6b9b327473c4fb",
             "instances.jsonl": "7709b96df3c512d07587c1ad2b102105902900df224ef726ac29e300eac24847",
-            "manifest.json": "6d095e1832156846203c0390c441e53abd5d6a5d7016c38bab0d4e4c015dcca6",
-            "outputs.json": "46702e17ee6a370e02143d283cfeea55a2831561a79cf166247fa2787ad7f976",
+            "manifest.json": "5bfb3817ee85df5153ec8cbbd3afb7da189592070f2d8a27f04eb206ad8d3699",
+            "outputs.json": "5486cc603188e5fabc19a0f63052def9c8fdf3eea6aaaf3c2813f08a9797b8d3",
+            "replica_events.parquet": "dfb8410e42df8d4804c580faa9c8987d015669a099594cfdb90f70af5abaef17",
             "requests.jsonl.zst": "eeb3c4ba360cff50c424a94b3f6467d9af5f5ed4a1141c7bec6c39a5aedb8cca",
             "requests.parquet": "b315407edf1a20fc56cac003dc48a093fa3f2c51e49594ed7ee2c2feee9cfcc0",
             "run.toml": "283c808cd33457c13e88dcc9bab5941cdac4306c90a9cd0f605e41ccf34a9a70",
-            "summary.json": "acbce50c1ee6752f694cbfeefa41c30733a93a88432daa8243db65b3983d8574",
-            "ts_fleet.parquet": "d41af20c1f350a1f60e6bf5665451e521123ff20f6f70536ecf176b0156c385e",
-            "ts_replica.parquet": "db4b6fa66df5b42c0b73f8de3583edeb389980aacd7cab545f62ecc460563550",
-            "ts_role.parquet": "81c2f552b82ad2c5b2db8ea9cce7290ef52cd8f65e8d2d9eb2f64ce57f3d5d1a"
+            "summary.json": "b4c39c3b6b352f4b2b911d5a8b6294ac240fe65bc92da3d2eebbf5cc9517b0c4",
+            "ts_fleet.parquet": "ff46035b97034910b107880ee3a4523af5c79a17fbde7728a7f8062fda9b49b6",
+            "ts_replica.parquet": "1a21456c7103dceed18621d326640b27e9fe79f1a0cd60433f457c0bbb6056b5",
+            "ts_role.parquet": "065ac8545eca7a36b33381747752df49cc421d470b49b274bb77815498952d35"
           }
         }
       }
@@ -316,14 +331,15 @@
             "flows.parquet": "da583be0c978300da2480f1ea875820ecbb8db53ab27859d5f3378822aa19dcb",
             "instance_events.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "instances.jsonl": "06c5d4dd0e82e307baa883627d994152d3dd7f4aa93a84df40e243fc7e0b0936",
-            "manifest.json": "d36a364ee8172262d56f2b047a97a53a9d704582a949fe8898b6b0bbcbe3856b",
-            "outputs.json": "124698c270a0d5eed5d02d7a4d2007c6172a6b0f883d09ca9fe6c0a513b8ce04",
+            "manifest.json": "fbf3a79bfcb53feaa15a68b41b9222bba9f3e66595a2b8b39b1863e711b482e6",
+            "outputs.json": "cdff785548bc728abdeddacbd68a160f1d0a9d14d688707bbf110df761e4a53f",
+            "replica_events.parquet": "23d3067bf9540396647d0d0441172ecb44661f79e76b76744492f5427d2c0ef8",
             "requests.parquet": "acc3beffd02cf9f4b39a1b66030fa03c7be3aa75308a5b5ade160e013fa5d4b0",
             "run.toml": "f8ad897db36b747a4e30ffab59ce18da39f588da4c6c5cc8534c61644d11ca06",
-            "summary.json": "69c4ef226b31830336812458ed926f93506d2fccc8e1643307ef3b40aa295fd5",
+            "summary.json": "a91a53dc8646416b78a69b746cf0c55a40112c5bb22247070e963113e994c792",
             "ts_fleet.parquet": "8e19649f8e167f27fe4e30ca21dd27cc1b408c4adf030cb8d6f112407f01b13f",
-            "ts_replica.parquet": "4121cf41df9523d637d46c400fa3dd1e1263ca96174c217138c92b318c584ea4",
-            "ts_role.parquet": "a9c884611b9e40347199c0f4f463e714288d51b87578130a515913b2feace474"
+            "ts_replica.parquet": "a3378915fa4c5c474b0464c9f143af5c875de505af420991cc8f2a9781c46617",
+            "ts_role.parquet": "1272b5fa2027baf5965ce1688456255e094bcab299eaf622613fab9c61388cb2"
           }
         },
         "minimal": {
@@ -333,12 +349,13 @@
             "actions.parquet": "a425bb02d27ed8e3a1ddf5cd1f38bc4d740a8a83170f993645ef65bf93e35d78",
             "instance_events.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "instances.jsonl": "06c5d4dd0e82e307baa883627d994152d3dd7f4aa93a84df40e243fc7e0b0936",
-            "manifest.json": "d36a364ee8172262d56f2b047a97a53a9d704582a949fe8898b6b0bbcbe3856b",
-            "outputs.json": "fde666188e166fe6004c5326231c1ae78fe7167cb371bf87f8cd1eb7e74d6e6e",
+            "manifest.json": "fbf3a79bfcb53feaa15a68b41b9222bba9f3e66595a2b8b39b1863e711b482e6",
+            "outputs.json": "62983a5aeb9de3ffff8a2c3406df7650537ad23c1a16f160b27a53f51c210ef2",
+            "replica_events.parquet": "23d3067bf9540396647d0d0441172ecb44661f79e76b76744492f5427d2c0ef8",
             "run.toml": "f8ad897db36b747a4e30ffab59ce18da39f588da4c6c5cc8534c61644d11ca06",
-            "summary.json": "69c4ef226b31830336812458ed926f93506d2fccc8e1643307ef3b40aa295fd5",
+            "summary.json": "a91a53dc8646416b78a69b746cf0c55a40112c5bb22247070e963113e994c792",
             "ts_fleet.parquet": "b998ed68a0d82b82b4e5cd2b85ba53f3dcd96c65ff114599c99cec4bdfec72bf",
-            "ts_role.parquet": "f8f3742635d0bdbb39c7f30cede279661825703d586815b65ca90566919e9518"
+            "ts_role.parquet": "c7f68a564451a0c29b4b35d1647307d968bfd78b3da91b7f3d92e64ff33a4643"
           }
         },
         "standard": {
@@ -348,14 +365,15 @@
             "actions.parquet": "a425bb02d27ed8e3a1ddf5cd1f38bc4d740a8a83170f993645ef65bf93e35d78",
             "instance_events.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "instances.jsonl": "06c5d4dd0e82e307baa883627d994152d3dd7f4aa93a84df40e243fc7e0b0936",
-            "manifest.json": "d36a364ee8172262d56f2b047a97a53a9d704582a949fe8898b6b0bbcbe3856b",
-            "outputs.json": "b1b42d43f0ab941f2bb56e569f371bb17d383e01d0f3b87a8dc57c4d7a76ea04",
+            "manifest.json": "fbf3a79bfcb53feaa15a68b41b9222bba9f3e66595a2b8b39b1863e711b482e6",
+            "outputs.json": "c6abdc24d98d783ee041bc38c0bee0a384f325db8e978443e430cc6a8de3a16c",
+            "replica_events.parquet": "23d3067bf9540396647d0d0441172ecb44661f79e76b76744492f5427d2c0ef8",
             "requests.parquet": "acc3beffd02cf9f4b39a1b66030fa03c7be3aa75308a5b5ade160e013fa5d4b0",
             "run.toml": "f8ad897db36b747a4e30ffab59ce18da39f588da4c6c5cc8534c61644d11ca06",
-            "summary.json": "69c4ef226b31830336812458ed926f93506d2fccc8e1643307ef3b40aa295fd5",
+            "summary.json": "a91a53dc8646416b78a69b746cf0c55a40112c5bb22247070e963113e994c792",
             "ts_fleet.parquet": "e5f2eac8adc0b4b7c32aa884992caa5c2a46e5c2797aced5bc0c20799734ebbd",
-            "ts_replica.parquet": "4121cf41df9523d637d46c400fa3dd1e1263ca96174c217138c92b318c584ea4",
-            "ts_role.parquet": "0504dc70c21c1d47e6d1fb383b420788d78d4487eb1ac76c21b44ea354216cb2"
+            "ts_replica.parquet": "a3378915fa4c5c474b0464c9f143af5c875de505af420991cc8f2a9781c46617",
+            "ts_role.parquet": "db05889504d05330c6fb8dc8b033f9208b71c77f9a3e8add5c238c65a4b3181f"
           }
         }
       }
@@ -367,35 +385,37 @@
           "candidate_id": "437147495a8376c4",
           "run_id": "fcdfae4fbdd517c1",
           "sha256": {
-            "actions.parquet": "afd162412e2bee35cb71bcad47f08e566b86cbf244213fa68963502ec5169cb8",
-            "flows.jsonl.zst": "4fe878c2ad16527f78fa4550761455ba7930e1c44f8ea755c59377b72ae55f2f",
-            "flows.parquet": "53d2a707a9fbc06551ed3fb46157e8e4534f3bcf632942b79a8f6764f8c2a709",
+            "actions.parquet": "f51f9337648b943eec9f6af25fdb5aaf86ed9c197a38ad53c389bc01be50b994",
+            "flows.jsonl.zst": "5d524ec09173c9c10c711e182c55600d2247fd44fdf075f37d76edec0dc36d2f",
+            "flows.parquet": "a45098a12696bdd0411204b5f4cf77c382d92d47e3a32cc74ba212ceb5943fef",
             "instance_events.jsonl": "4a0bc0f510762a91ddaafdadf057681dc759f76cb12c7d7422e4db5461a0e887",
             "instances.jsonl": "3458f91e3e931465ed7a3fa51efb38fd270b05f73a7d8607956a9b5d46526bd3",
-            "manifest.json": "39e8ef83b398a348a61591de8a48b68ae3d3ff2a8bfbdc7ec83d4ce7106a7469",
-            "outputs.json": "dcbf7d31179d160631bc79d58ebde61790ca1b34519265c20105eb54d08dd73d",
+            "manifest.json": "79328cb18aef05047e6a5f02c21f7a9d7e09f48171aabee5ecae9b2d20591c16",
+            "outputs.json": "f3746f04c541549b108611a486be22c6f906eb9563220c7e959b54b293b32eda",
+            "replica_events.parquet": "8c24360b526c0fe009362d5af6d42e48147e3cfd30fdbe041c4e0059878c34c6",
             "requests.jsonl.zst": "09070ced09234be523185fad631c25c9e669916401d5a97872fad14b787d9a4c",
             "requests.parquet": "f3cceace896ccabf19c7bf83af272a62b97829e6a227afee5f26fdeeee37d4a4",
             "run.toml": "1201442998913371b00fdb7c383fa18a640fba74154a04b26d4b35776013ce95",
-            "summary.json": "d1d244361e68b9d94d9ca2bb42f9912aab0db6c86c0c4381a34783a93609c428",
-            "ts_fleet.parquet": "94157bbb5bc96ac6b9c99f99e0af2836042902f4ae5ee5e0283b7ea95842369d",
-            "ts_replica.parquet": "4ac905ef608f2920612de7b4f752c109c56cfe195f3ac8fcaaaab128c8298489",
-            "ts_role.parquet": "df0f0a58e08e654c5776b5891cbacc14656b9b4e36d3344391a4130f97151855"
+            "summary.json": "4db540cdaca7598c62b594ef235ffe2c3cd45a55fa16317a84a8b2a97fd6a9c4",
+            "ts_fleet.parquet": "228e98f4692977b3c6fba3b8185a9bf2adc75bef1baf0159dc62b05193e68133",
+            "ts_replica.parquet": "6d5362dc588ac848823754b4f7691ea3a3fede7eef8027979d96d47c6009fae5",
+            "ts_role.parquet": "9b5b95a7245a16bdef4a2c08cc9553dd92e46547474c93a34d87d2ccce72d854"
           }
         },
         "minimal": {
           "candidate_id": "437147495a8376c4",
           "run_id": "fcdfae4fbdd517c1",
           "sha256": {
-            "actions.parquet": "afd162412e2bee35cb71bcad47f08e566b86cbf244213fa68963502ec5169cb8",
-            "flows.jsonl.zst": "4fe878c2ad16527f78fa4550761455ba7930e1c44f8ea755c59377b72ae55f2f",
+            "actions.parquet": "f51f9337648b943eec9f6af25fdb5aaf86ed9c197a38ad53c389bc01be50b994",
+            "flows.jsonl.zst": "5d524ec09173c9c10c711e182c55600d2247fd44fdf075f37d76edec0dc36d2f",
             "instance_events.jsonl": "4a0bc0f510762a91ddaafdadf057681dc759f76cb12c7d7422e4db5461a0e887",
             "instances.jsonl": "3458f91e3e931465ed7a3fa51efb38fd270b05f73a7d8607956a9b5d46526bd3",
-            "manifest.json": "39e8ef83b398a348a61591de8a48b68ae3d3ff2a8bfbdc7ec83d4ce7106a7469",
-            "outputs.json": "ce981a196767fbeb2a06f353db41016a62923f96715abcf59741b62be44b9b77",
+            "manifest.json": "79328cb18aef05047e6a5f02c21f7a9d7e09f48171aabee5ecae9b2d20591c16",
+            "outputs.json": "1c6f4f8d542e784ff5263130cd3c0f36ea410b4a6faec230c1fbf4b8416ca6f5",
+            "replica_events.parquet": "8c24360b526c0fe009362d5af6d42e48147e3cfd30fdbe041c4e0059878c34c6",
             "requests.jsonl.zst": "09070ced09234be523185fad631c25c9e669916401d5a97872fad14b787d9a4c",
             "run.toml": "1201442998913371b00fdb7c383fa18a640fba74154a04b26d4b35776013ce95",
-            "summary.json": "d1d244361e68b9d94d9ca2bb42f9912aab0db6c86c0c4381a34783a93609c428",
+            "summary.json": "4db540cdaca7598c62b594ef235ffe2c3cd45a55fa16317a84a8b2a97fd6a9c4",
             "ts_fleet.parquet": "cc07c9a502fca34d2e2bd738b1332a16e7294ed3e82e56b612116367742c5851",
             "ts_role.parquet": "6dd44554597eaddf4a9eb0bd0508998f666e4f33863384aa1e99528624ffebcf"
           }
@@ -404,19 +424,20 @@
           "candidate_id": "437147495a8376c4",
           "run_id": "fcdfae4fbdd517c1",
           "sha256": {
-            "actions.parquet": "afd162412e2bee35cb71bcad47f08e566b86cbf244213fa68963502ec5169cb8",
-            "flows.jsonl.zst": "4fe878c2ad16527f78fa4550761455ba7930e1c44f8ea755c59377b72ae55f2f",
+            "actions.parquet": "f51f9337648b943eec9f6af25fdb5aaf86ed9c197a38ad53c389bc01be50b994",
+            "flows.jsonl.zst": "5d524ec09173c9c10c711e182c55600d2247fd44fdf075f37d76edec0dc36d2f",
             "instance_events.jsonl": "4a0bc0f510762a91ddaafdadf057681dc759f76cb12c7d7422e4db5461a0e887",
             "instances.jsonl": "3458f91e3e931465ed7a3fa51efb38fd270b05f73a7d8607956a9b5d46526bd3",
-            "manifest.json": "39e8ef83b398a348a61591de8a48b68ae3d3ff2a8bfbdc7ec83d4ce7106a7469",
-            "outputs.json": "8d213e2a7478fc457714026d6e50b3c4eb82594fb0284d4fc1d89536eb393d1e",
+            "manifest.json": "79328cb18aef05047e6a5f02c21f7a9d7e09f48171aabee5ecae9b2d20591c16",
+            "outputs.json": "d7f704fce9c2ffbf63f970dd96fa5207c1a732093bee8faad19333199e0fd167",
+            "replica_events.parquet": "8c24360b526c0fe009362d5af6d42e48147e3cfd30fdbe041c4e0059878c34c6",
             "requests.jsonl.zst": "09070ced09234be523185fad631c25c9e669916401d5a97872fad14b787d9a4c",
             "requests.parquet": "f3cceace896ccabf19c7bf83af272a62b97829e6a227afee5f26fdeeee37d4a4",
             "run.toml": "1201442998913371b00fdb7c383fa18a640fba74154a04b26d4b35776013ce95",
-            "summary.json": "d1d244361e68b9d94d9ca2bb42f9912aab0db6c86c0c4381a34783a93609c428",
-            "ts_fleet.parquet": "090d8e5da985cf647765dc90bd162b17497dc0a088261d2e9ae8d930a4fcca0d",
-            "ts_replica.parquet": "4ac905ef608f2920612de7b4f752c109c56cfe195f3ac8fcaaaab128c8298489",
-            "ts_role.parquet": "afb9ff97b8f9a66590e39999c9c5f72575c82a0d918be97365a676f1547c8988"
+            "summary.json": "4db540cdaca7598c62b594ef235ffe2c3cd45a55fa16317a84a8b2a97fd6a9c4",
+            "ts_fleet.parquet": "042d51b7873a454e95294dd8a1393759198d337ed618bd4d1359ed1c42194542",
+            "ts_replica.parquet": "6d5362dc588ac848823754b4f7691ea3a3fede7eef8027979d96d47c6009fae5",
+            "ts_role.parquet": "8bc7f26c88196a746ce6cdd5ce97fac59ffd0f95f354ef3353ecbe8eea6c4eb7"
           }
         }
       }
@@ -428,56 +449,59 @@
           "candidate_id": "74f9f1bf2bbf9c9d",
           "run_id": "5868484769dbc299",
           "sha256": {
-            "actions.parquet": "1bccd0058a4f68d4a9984522a926afe9d2622a1f1ecc3feb1305ef04d0969724",
-            "flows.jsonl.zst": "f7cf9f06f9aa0f22ac03d9b306e57959e1227c82d79693b97f7fb5d85252390f",
-            "flows.parquet": "36f57686abacdf8b8ab6e05eb005b5794ae6af52f52bede10b91b49bdc710922",
+            "actions.parquet": "1b850153716a62bb580396228a8efe8fa41d6fb4a240b4d69fc87efea082317e",
+            "flows.jsonl.zst": "692936dcabb28b57eca0b3aa162375c7fb6a6925f1b7223e8dbb88ec7f0fa32c",
+            "flows.parquet": "182e5cd86c31d7950eb0a7dd41afaf42a92dcceddd4ac411993116160206b659",
             "instance_events.jsonl": "a23a1367df4a90d6f199568426a03eb22435693e0b967d847db623020c01b114",
             "instances.jsonl": "0a8c5238365b5cdc2c0148b2f07e2a5de7b3173bc8e74532eceb74b06f8212d7",
-            "manifest.json": "b75523592f147ef917910030ee6978c991d850e0ec370927abe7d9f565dd7979",
-            "outputs.json": "ac1d6726db3bdfef15c82871a6ff68e1f94b575cb702a24be7689eb30a09d82a",
+            "manifest.json": "eda9d8b734b5eb27349e58e76023b9b09d6b7ef3d2c66ff5ed144d06aaf7d324",
+            "outputs.json": "4f50d2495b1602937634b8e67c6378f81a791755e25eb0d731840838542e2260",
+            "replica_events.parquet": "32b1dcdaf3976ca648ff711561dececce5a7eb9ff2c754e483cc4e4432aaab2d",
             "requests.jsonl.zst": "fd3360dfaffbe2059be886a45a427c4bfdb764b452d676f980e68e50afc7b3bf",
             "requests.parquet": "c21454906a4614efa8a7cfd33244d9fe97a6a10af125d64d436330dba9cc15ee",
             "run.toml": "52d100ff1765344260060404f80187ace96ddbc2b30415e81c60441348c84575",
-            "summary.json": "46eae04985a8b1cc2b8b97716c22d425913c8d166ed6c3b1097e21225fd987be",
+            "summary.json": "4bb2654925ca67030cfeecfa28e316f3e5340617f02c1c7a5e12645e0823c2b0",
             "ts_fleet.parquet": "93010d5e310c342742735e7a41487601c828c2c364c2789d54d98b1632210b1b",
-            "ts_replica.parquet": "fbd1c219324f694067878aba411ce7944f76553f09c7541a69a0e3869442f939",
-            "ts_role.parquet": "9987ca56de84c925fb80ab3f8990a5b9c463cff4c97b94e0021aa996e4900467"
+            "ts_replica.parquet": "767c80da367b10cda0e163265d32c05cfa329152eea9bc57b12f9c811beaf7ed",
+            "ts_role.parquet": "cfa4df5a777541aa329705d04d307531d90d944b774702dba61b19ee79a94eff"
           }
         },
         "minimal": {
           "candidate_id": "74f9f1bf2bbf9c9d",
           "run_id": "5868484769dbc299",
           "sha256": {
-            "actions.parquet": "1bccd0058a4f68d4a9984522a926afe9d2622a1f1ecc3feb1305ef04d0969724",
-            "flows.jsonl.zst": "f7cf9f06f9aa0f22ac03d9b306e57959e1227c82d79693b97f7fb5d85252390f",
+            "actions.parquet": "1b850153716a62bb580396228a8efe8fa41d6fb4a240b4d69fc87efea082317e",
+            "flows.jsonl.zst": "692936dcabb28b57eca0b3aa162375c7fb6a6925f1b7223e8dbb88ec7f0fa32c",
             "instance_events.jsonl": "a23a1367df4a90d6f199568426a03eb22435693e0b967d847db623020c01b114",
             "instances.jsonl": "0a8c5238365b5cdc2c0148b2f07e2a5de7b3173bc8e74532eceb74b06f8212d7",
-            "manifest.json": "b75523592f147ef917910030ee6978c991d850e0ec370927abe7d9f565dd7979",
-            "outputs.json": "9333085a14d7d221ab1332d2d1b5a168f39e655bfc9e29369d27b1b0181c89be",
+            "manifest.json": "eda9d8b734b5eb27349e58e76023b9b09d6b7ef3d2c66ff5ed144d06aaf7d324",
+            "outputs.json": "0222c871b13c6be70014a92465bafa84c8ed499d82a2cbfb1be4b25bd37e18f2",
+            "replica_events.parquet": "32b1dcdaf3976ca648ff711561dececce5a7eb9ff2c754e483cc4e4432aaab2d",
             "requests.jsonl.zst": "fd3360dfaffbe2059be886a45a427c4bfdb764b452d676f980e68e50afc7b3bf",
             "run.toml": "52d100ff1765344260060404f80187ace96ddbc2b30415e81c60441348c84575",
-            "summary.json": "46eae04985a8b1cc2b8b97716c22d425913c8d166ed6c3b1097e21225fd987be",
+            "summary.json": "4bb2654925ca67030cfeecfa28e316f3e5340617f02c1c7a5e12645e0823c2b0",
             "ts_fleet.parquet": "80abf830d901afef28b65ca785cf505303de4fd714201209d9083c8b780bdb44",
-            "ts_role.parquet": "17d46affacc9094ef06e075c6ea567bba25c9f7cf918f1cb84cffb9b63fc09b2"
+            "ts_role.parquet": "7301f152bd0b76bbf236958fa516d8e7cbe80cb4c4139a7c106ea027d9116876"
           }
         },
         "standard": {
           "candidate_id": "74f9f1bf2bbf9c9d",
           "run_id": "5868484769dbc299",
           "sha256": {
-            "actions.parquet": "1bccd0058a4f68d4a9984522a926afe9d2622a1f1ecc3feb1305ef04d0969724",
-            "flows.jsonl.zst": "f7cf9f06f9aa0f22ac03d9b306e57959e1227c82d79693b97f7fb5d85252390f",
+            "actions.parquet": "1b850153716a62bb580396228a8efe8fa41d6fb4a240b4d69fc87efea082317e",
+            "flows.jsonl.zst": "692936dcabb28b57eca0b3aa162375c7fb6a6925f1b7223e8dbb88ec7f0fa32c",
             "instance_events.jsonl": "a23a1367df4a90d6f199568426a03eb22435693e0b967d847db623020c01b114",
             "instances.jsonl": "0a8c5238365b5cdc2c0148b2f07e2a5de7b3173bc8e74532eceb74b06f8212d7",
-            "manifest.json": "b75523592f147ef917910030ee6978c991d850e0ec370927abe7d9f565dd7979",
-            "outputs.json": "66b4988ad481d36f52149f91cfebc2dd1720cf69b6be0b057dc6da02c4a933aa",
+            "manifest.json": "eda9d8b734b5eb27349e58e76023b9b09d6b7ef3d2c66ff5ed144d06aaf7d324",
+            "outputs.json": "f5554a8c220810ff1512bc941b6775fc6e0230f81cc880f5d38848879a921724",
+            "replica_events.parquet": "32b1dcdaf3976ca648ff711561dececce5a7eb9ff2c754e483cc4e4432aaab2d",
             "requests.jsonl.zst": "fd3360dfaffbe2059be886a45a427c4bfdb764b452d676f980e68e50afc7b3bf",
             "requests.parquet": "c21454906a4614efa8a7cfd33244d9fe97a6a10af125d64d436330dba9cc15ee",
             "run.toml": "52d100ff1765344260060404f80187ace96ddbc2b30415e81c60441348c84575",
-            "summary.json": "46eae04985a8b1cc2b8b97716c22d425913c8d166ed6c3b1097e21225fd987be",
+            "summary.json": "4bb2654925ca67030cfeecfa28e316f3e5340617f02c1c7a5e12645e0823c2b0",
             "ts_fleet.parquet": "162ac1bff298cc7a90a0b1297cc5aa172af2666fa537bb737926e8ae9d00752c",
-            "ts_replica.parquet": "fbd1c219324f694067878aba411ce7944f76553f09c7541a69a0e3869442f939",
-            "ts_role.parquet": "7a32ea702b80401d0b802b298a68261ab250f0f96ff1f30a9214a5d0ef3af274"
+            "ts_replica.parquet": "767c80da367b10cda0e163265d32c05cfa329152eea9bc57b12f9c811beaf7ed",
+            "ts_role.parquet": "2da1fabd3e39028006ced969e0a6237f732f5e05325f05952f33ab2a5e0278c5"
           }
         }
       }
@@ -489,35 +513,37 @@
           "candidate_id": "3ac62314454be7f9",
           "run_id": "22b21b858dbb4d0e",
           "sha256": {
-            "actions.parquet": "7a913b9ff631491cac3159c934aac83ed47f8995f161ac2f516351e608824168",
-            "flows.jsonl.zst": "f7cf9f06f9aa0f22ac03d9b306e57959e1227c82d79693b97f7fb5d85252390f",
-            "flows.parquet": "36f57686abacdf8b8ab6e05eb005b5794ae6af52f52bede10b91b49bdc710922",
+            "actions.parquet": "ae2761d8dbb9d110ddfdea63e8d0ed12e69451aad2ec2cc63366cc8a78b5fe38",
+            "flows.jsonl.zst": "692936dcabb28b57eca0b3aa162375c7fb6a6925f1b7223e8dbb88ec7f0fa32c",
+            "flows.parquet": "182e5cd86c31d7950eb0a7dd41afaf42a92dcceddd4ac411993116160206b659",
             "instance_events.jsonl": "a23a1367df4a90d6f199568426a03eb22435693e0b967d847db623020c01b114",
             "instances.jsonl": "0a8c5238365b5cdc2c0148b2f07e2a5de7b3173bc8e74532eceb74b06f8212d7",
-            "manifest.json": "43f1afae380fafb69167b95ef72c7f9c2f069f402725f5decb968424b010235d",
-            "outputs.json": "879a9ead1e0c91658a776ffa1c637f690ec098dfe71a3f34332a3e0e0d10c864",
+            "manifest.json": "74c6019573b11998b0f3cb03d5fdf4f5653e05b95d9f55c4ce6dde09a029d0e5",
+            "outputs.json": "b106df0f910f80d09c9eb320011e23e317866f2de6691496a2535411a568a749",
+            "replica_events.parquet": "1b7dd887860893877b9bb56a51fb696d73eff5bdd424aa9544fa08960614b527",
             "requests.jsonl.zst": "0f5ce6054cb42f6d1b6bdc7b7f873b4243bf4651d46c1c2d9eda2fe4a9d88c12",
             "requests.parquet": "3ea412e0b011da44e1db942072c85974e6abe72b3121a1aae4cb0333ec78f07a",
             "run.toml": "38f78999b8d3467700e4de984a56bc0c9b73b12dd1831d7cb151614c6bd2b520",
-            "summary.json": "232510279265b1c264e96bcd64d960faea2f6cf0c6d3af458951726eeabe3db8",
-            "ts_fleet.parquet": "c0785130073b441688b13e0ebf19fca7bd4e3e30b00e329e2ac04a238e63137b",
-            "ts_replica.parquet": "0a5cbfa79f6adfdf6718061735cc90fcaac045f7a9da9365271c5a4237442fcf",
-            "ts_role.parquet": "3cc2d05fa1a6452583cc0f22fa9688084cd2c86b426cb282e64180b275095b13"
+            "summary.json": "d3ab1ad7dda89d501d6bc4a4ec5d0b3b7fa8ce718d184ba984c276c5fb9b387a",
+            "ts_fleet.parquet": "e31fa7348edda295aa629f577793d3484c87be5b35b36fbded7bd86edb87694f",
+            "ts_replica.parquet": "7481c9190b4b63a924d3445f061b079f246b565e8f52bae3b8f466810b35b8de",
+            "ts_role.parquet": "038d990ec6bee2e833f76f89a234a4448ca0150544b75d56b3413baa9b5c75cf"
           }
         },
         "minimal": {
           "candidate_id": "3ac62314454be7f9",
           "run_id": "22b21b858dbb4d0e",
           "sha256": {
-            "actions.parquet": "7a913b9ff631491cac3159c934aac83ed47f8995f161ac2f516351e608824168",
-            "flows.jsonl.zst": "f7cf9f06f9aa0f22ac03d9b306e57959e1227c82d79693b97f7fb5d85252390f",
+            "actions.parquet": "ae2761d8dbb9d110ddfdea63e8d0ed12e69451aad2ec2cc63366cc8a78b5fe38",
+            "flows.jsonl.zst": "692936dcabb28b57eca0b3aa162375c7fb6a6925f1b7223e8dbb88ec7f0fa32c",
             "instance_events.jsonl": "a23a1367df4a90d6f199568426a03eb22435693e0b967d847db623020c01b114",
             "instances.jsonl": "0a8c5238365b5cdc2c0148b2f07e2a5de7b3173bc8e74532eceb74b06f8212d7",
-            "manifest.json": "43f1afae380fafb69167b95ef72c7f9c2f069f402725f5decb968424b010235d",
-            "outputs.json": "d795fcf9ce11a255a67c3031cb5da278f6dd2faa950e32ffe5776955ce6f4bf5",
+            "manifest.json": "74c6019573b11998b0f3cb03d5fdf4f5653e05b95d9f55c4ce6dde09a029d0e5",
+            "outputs.json": "57238285c002749b881c6bcc25beeb4203ec9825c33523de95cc5d1395ddc686",
+            "replica_events.parquet": "1b7dd887860893877b9bb56a51fb696d73eff5bdd424aa9544fa08960614b527",
             "requests.jsonl.zst": "0f5ce6054cb42f6d1b6bdc7b7f873b4243bf4651d46c1c2d9eda2fe4a9d88c12",
             "run.toml": "38f78999b8d3467700e4de984a56bc0c9b73b12dd1831d7cb151614c6bd2b520",
-            "summary.json": "232510279265b1c264e96bcd64d960faea2f6cf0c6d3af458951726eeabe3db8",
+            "summary.json": "d3ab1ad7dda89d501d6bc4a4ec5d0b3b7fa8ce718d184ba984c276c5fb9b387a",
             "ts_fleet.parquet": "e6d3d1b159ceb2ba5b3c812d80ee23e21ec70b8ae8be6def22fbf0ac409a3e93",
             "ts_role.parquet": "fd47beaa48825b2c406cc396a2fe2c68c3312ac8544a421162ea22944b239f1c"
           }
@@ -526,19 +552,20 @@
           "candidate_id": "3ac62314454be7f9",
           "run_id": "22b21b858dbb4d0e",
           "sha256": {
-            "actions.parquet": "7a913b9ff631491cac3159c934aac83ed47f8995f161ac2f516351e608824168",
-            "flows.jsonl.zst": "f7cf9f06f9aa0f22ac03d9b306e57959e1227c82d79693b97f7fb5d85252390f",
+            "actions.parquet": "ae2761d8dbb9d110ddfdea63e8d0ed12e69451aad2ec2cc63366cc8a78b5fe38",
+            "flows.jsonl.zst": "692936dcabb28b57eca0b3aa162375c7fb6a6925f1b7223e8dbb88ec7f0fa32c",
             "instance_events.jsonl": "a23a1367df4a90d6f199568426a03eb22435693e0b967d847db623020c01b114",
             "instances.jsonl": "0a8c5238365b5cdc2c0148b2f07e2a5de7b3173bc8e74532eceb74b06f8212d7",
-            "manifest.json": "43f1afae380fafb69167b95ef72c7f9c2f069f402725f5decb968424b010235d",
-            "outputs.json": "b74307422ae1bcc1572aeb91d54c791d2c2651ab700b69717620d7db9b22eecb",
+            "manifest.json": "74c6019573b11998b0f3cb03d5fdf4f5653e05b95d9f55c4ce6dde09a029d0e5",
+            "outputs.json": "5aaff5cd084ee53374cfb2aa3c8729631602c4676d9d4d534e69c63c1d4135c8",
+            "replica_events.parquet": "1b7dd887860893877b9bb56a51fb696d73eff5bdd424aa9544fa08960614b527",
             "requests.jsonl.zst": "0f5ce6054cb42f6d1b6bdc7b7f873b4243bf4651d46c1c2d9eda2fe4a9d88c12",
             "requests.parquet": "3ea412e0b011da44e1db942072c85974e6abe72b3121a1aae4cb0333ec78f07a",
             "run.toml": "38f78999b8d3467700e4de984a56bc0c9b73b12dd1831d7cb151614c6bd2b520",
-            "summary.json": "232510279265b1c264e96bcd64d960faea2f6cf0c6d3af458951726eeabe3db8",
-            "ts_fleet.parquet": "2202a94b7924f8972b6bcfe69f96d10c7c2d1f874cbbd1b96d07368db6507dd0",
-            "ts_replica.parquet": "0a5cbfa79f6adfdf6718061735cc90fcaac045f7a9da9365271c5a4237442fcf",
-            "ts_role.parquet": "633563e53085405796311df8fd007e107ce86120b838fc6afb88a2d9e85e3dc0"
+            "summary.json": "d3ab1ad7dda89d501d6bc4a4ec5d0b3b7fa8ce718d184ba984c276c5fb9b387a",
+            "ts_fleet.parquet": "5d7d4b1dd6af024049619084b941eec15af183323be6b62a63531c388762193d",
+            "ts_replica.parquet": "7481c9190b4b63a924d3445f061b079f246b565e8f52bae3b8f466810b35b8de",
+            "ts_role.parquet": "727b29f8b6be67f428d28a5c7b9172026f60a2d245eb72740d34ccdb532a67ae"
           }
         }
       }
@@ -550,35 +577,37 @@
           "candidate_id": "c649deae6699fbe7",
           "run_id": "c36da195afca375c",
           "sha256": {
-            "actions.parquet": "e96dbb802bb5a3466582fed9ca0d2ef48c3e3e33efe3ac3f0b2e6ab676da5d88",
-            "flows.jsonl.zst": "f7cf9f06f9aa0f22ac03d9b306e57959e1227c82d79693b97f7fb5d85252390f",
-            "flows.parquet": "36f57686abacdf8b8ab6e05eb005b5794ae6af52f52bede10b91b49bdc710922",
+            "actions.parquet": "55fd4007d30d043323a131ba9d7877846e530978f9e0ea1987d3040c6ea08a75",
+            "flows.jsonl.zst": "692936dcabb28b57eca0b3aa162375c7fb6a6925f1b7223e8dbb88ec7f0fa32c",
+            "flows.parquet": "182e5cd86c31d7950eb0a7dd41afaf42a92dcceddd4ac411993116160206b659",
             "instance_events.jsonl": "a23a1367df4a90d6f199568426a03eb22435693e0b967d847db623020c01b114",
             "instances.jsonl": "0a8c5238365b5cdc2c0148b2f07e2a5de7b3173bc8e74532eceb74b06f8212d7",
-            "manifest.json": "80e02c4664a6131ac8556bc3ea1489ebffd51668f41cb5c0b97c29dc65e9c641",
-            "outputs.json": "faf2fabbbf7bb678becfce08f281917b1d8a38203563a213cdb3e1cff12ce51b",
+            "manifest.json": "242136f14ace888e185d202446743d6693082377e7be4a23aaeefb3b32f49389",
+            "outputs.json": "4fdf63a0d9e43745252ba8716549a69bb0814f804d0399888a79727cf72a9c2f",
+            "replica_events.parquet": "a535b8f61f208a1b1b44dc1fa3ecfa8760410d5a8172a933066464b87b86f0dc",
             "requests.jsonl.zst": "28bc8ee2a8a145a2ef3188d29f7446a2a12722680a48e96ac4010cfd08aebb58",
             "requests.parquet": "ba881650e4bee4f76c1f0d8722d758d4c51e0ea42e3b06993f43701b8940e213",
             "run.toml": "bdf85a7463202b6fe24e4b0c1ae658871b6317a74e200052ef89271f7fea1698",
-            "summary.json": "d671485b3353e58ea4bf2108d70f76d75617b63025a841acac1f4ade4e352be6",
-            "ts_fleet.parquet": "6a959384dd8b04912c8a89ab1feed258ffe34cfbc218e0da0493b7e73371ddf2",
-            "ts_replica.parquet": "47389a398c9b3148cb0af2b64c8d505d2a32c889ffaeb7a4a6664db590397550",
-            "ts_role.parquet": "ff24d74a5fc1892dacd966cbaaa4fa4f8b7a13acf432fe12aa79b145fbb8d2d0"
+            "summary.json": "b6e04531cdcc6748186d91aa06f63345ae2d4406653522afd223a539e4a12ec8",
+            "ts_fleet.parquet": "9de57d8e1b936ecef0e2c1c5490613a91047e3341865eaae62a76325d17d10fc",
+            "ts_replica.parquet": "77751ad918904936fd8fe3d3d31ceecf7691c204d23e677aefbe2724c4ec2568",
+            "ts_role.parquet": "7211b351359f2b1715ee7412451febd6d8b399708932b09c832ef62bd68428af"
           }
         },
         "minimal": {
           "candidate_id": "c649deae6699fbe7",
           "run_id": "c36da195afca375c",
           "sha256": {
-            "actions.parquet": "e96dbb802bb5a3466582fed9ca0d2ef48c3e3e33efe3ac3f0b2e6ab676da5d88",
-            "flows.jsonl.zst": "f7cf9f06f9aa0f22ac03d9b306e57959e1227c82d79693b97f7fb5d85252390f",
+            "actions.parquet": "55fd4007d30d043323a131ba9d7877846e530978f9e0ea1987d3040c6ea08a75",
+            "flows.jsonl.zst": "692936dcabb28b57eca0b3aa162375c7fb6a6925f1b7223e8dbb88ec7f0fa32c",
             "instance_events.jsonl": "a23a1367df4a90d6f199568426a03eb22435693e0b967d847db623020c01b114",
             "instances.jsonl": "0a8c5238365b5cdc2c0148b2f07e2a5de7b3173bc8e74532eceb74b06f8212d7",
-            "manifest.json": "80e02c4664a6131ac8556bc3ea1489ebffd51668f41cb5c0b97c29dc65e9c641",
-            "outputs.json": "ae192a2f079390fa9334c44f9f8d66ba52a74ac65d87ed86300d161308e45216",
+            "manifest.json": "242136f14ace888e185d202446743d6693082377e7be4a23aaeefb3b32f49389",
+            "outputs.json": "eefe1ea75375e662d924445c253059b26a0fb79e49965bd07b456f038334e713",
+            "replica_events.parquet": "a535b8f61f208a1b1b44dc1fa3ecfa8760410d5a8172a933066464b87b86f0dc",
             "requests.jsonl.zst": "28bc8ee2a8a145a2ef3188d29f7446a2a12722680a48e96ac4010cfd08aebb58",
             "run.toml": "bdf85a7463202b6fe24e4b0c1ae658871b6317a74e200052ef89271f7fea1698",
-            "summary.json": "d671485b3353e58ea4bf2108d70f76d75617b63025a841acac1f4ade4e352be6",
+            "summary.json": "b6e04531cdcc6748186d91aa06f63345ae2d4406653522afd223a539e4a12ec8",
             "ts_fleet.parquet": "ead8e58f4cb6d7b762b4176236ee2e2c662b61f646953a4f5e87e6368d3de1da",
             "ts_role.parquet": "30e6a8533cb22b54a5b2f7c62db571e2f93c865520952ab6f4d359cf294e240e"
           }
@@ -587,19 +616,20 @@
           "candidate_id": "c649deae6699fbe7",
           "run_id": "c36da195afca375c",
           "sha256": {
-            "actions.parquet": "e96dbb802bb5a3466582fed9ca0d2ef48c3e3e33efe3ac3f0b2e6ab676da5d88",
-            "flows.jsonl.zst": "f7cf9f06f9aa0f22ac03d9b306e57959e1227c82d79693b97f7fb5d85252390f",
+            "actions.parquet": "55fd4007d30d043323a131ba9d7877846e530978f9e0ea1987d3040c6ea08a75",
+            "flows.jsonl.zst": "692936dcabb28b57eca0b3aa162375c7fb6a6925f1b7223e8dbb88ec7f0fa32c",
             "instance_events.jsonl": "a23a1367df4a90d6f199568426a03eb22435693e0b967d847db623020c01b114",
             "instances.jsonl": "0a8c5238365b5cdc2c0148b2f07e2a5de7b3173bc8e74532eceb74b06f8212d7",
-            "manifest.json": "80e02c4664a6131ac8556bc3ea1489ebffd51668f41cb5c0b97c29dc65e9c641",
-            "outputs.json": "bc2914ed65ddbfe7ee8e8113072f299d842a36b0b8ed30c20c2d33df44839875",
+            "manifest.json": "242136f14ace888e185d202446743d6693082377e7be4a23aaeefb3b32f49389",
+            "outputs.json": "8db212eb72e73f3cddd575874a5ca0d91763d0a0e3bb7fc15f267542f099882b",
+            "replica_events.parquet": "a535b8f61f208a1b1b44dc1fa3ecfa8760410d5a8172a933066464b87b86f0dc",
             "requests.jsonl.zst": "28bc8ee2a8a145a2ef3188d29f7446a2a12722680a48e96ac4010cfd08aebb58",
             "requests.parquet": "ba881650e4bee4f76c1f0d8722d758d4c51e0ea42e3b06993f43701b8940e213",
             "run.toml": "bdf85a7463202b6fe24e4b0c1ae658871b6317a74e200052ef89271f7fea1698",
-            "summary.json": "d671485b3353e58ea4bf2108d70f76d75617b63025a841acac1f4ade4e352be6",
-            "ts_fleet.parquet": "ff5c306817b5f14bec65064e099555f70dc8c67684b80f8c55ef51190cfa41c0",
-            "ts_replica.parquet": "47389a398c9b3148cb0af2b64c8d505d2a32c889ffaeb7a4a6664db590397550",
-            "ts_role.parquet": "ca54e9f389991a224b0c1da185087bede4138a693589f9112c4ff9a1237ee4ac"
+            "summary.json": "b6e04531cdcc6748186d91aa06f63345ae2d4406653522afd223a539e4a12ec8",
+            "ts_fleet.parquet": "4983addfa0312eb1e4fa0ecfd93d41050f320286be6e3cdd48c21638f24a3860",
+            "ts_replica.parquet": "77751ad918904936fd8fe3d3d31ceecf7691c204d23e677aefbe2724c4ec2568",
+            "ts_role.parquet": "71b27f966d0f6ef9640166ffd165f4f1fe381980a0c87859964554d633e641f8"
           }
         }
       }
@@ -611,56 +641,59 @@
           "candidate_id": "29a8f5532a3b8e7f",
           "run_id": "4734f34c3004617c",
           "sha256": {
-            "actions.parquet": "34e71570e0c45ae94bd45b28a831f464eba7b3901874b243f107bc8a199d1381",
-            "flows.jsonl.zst": "b14fabe6412eebc660ace060a37bc3f481efc301d7c7ebc8d33baac210fd39ad",
-            "flows.parquet": "203d47e521ce076773bb673c7456616792f541f579720b1c8086d2ddc2ea74f6",
+            "actions.parquet": "bfb24f381e43cee27394b780c206a34a5857e3c7f40275d3d37e0bb091c26b8c",
+            "flows.jsonl.zst": "c88e02843bf7b74ad0290d24f2b86eefe4b8b7f8b2224f2baf16fe7f97db9172",
+            "flows.parquet": "b15b726751b1ffbcc1bb9e4be4212e22e4c991f16ac3a8ad9130b7681dbcdb27",
             "instance_events.jsonl": "ab828577c12c23bb526110b700c0240b599e91eaaa543e897ee0e1ecb486a02c",
             "instances.jsonl": "7153b93418344ebb06989bdcdc1d2d93ae591d002787026700dbe9b79d73453a",
-            "manifest.json": "d0b5fa59a118858afeef3083bb9b4b4fa97061971598ac3a35f77e91c005f56c",
-            "outputs.json": "44408fc8974f0fb67c3f3829dc7b630c0728023a4ed6703791627bc648b847ed",
+            "manifest.json": "f0e9cbc1fc610f4ac8027d5a5b8e51407ea31b1d4768ebc5149728b00c324b3c",
+            "outputs.json": "bf4361b73c660a678d011fd1081808381732b55534e44c671806c154c3810c39",
+            "replica_events.parquet": "d9bf28d331952d452041cac51b1bbdbb5725529319e0208ec94dcbdb96dabb52",
             "requests.jsonl.zst": "17cb3fbc2e25f47d5b62936e8ce63e4338859d8ccbf548755d836fd8f1f16b51",
             "requests.parquet": "9b2edc27367e558b7bd2a31a3a1f78d4e8edb9a99b54dc54a0976892d1ab815d",
             "run.toml": "cfe728ae485372c5916ef451a2fc06450e5d636b05dc4935784b3a8baf6f7e5b",
-            "summary.json": "fec8cc12ec780502394fcaf5eb4ec6b8f7339e7fa715672b6a569d7dcceb853e",
+            "summary.json": "2ea2437fd1d612a750bbb7fef9dd27af9159beea5a853fbebcd97a46c9f47bfa",
             "ts_fleet.parquet": "6d95d6e81034cf8697edd7ea73d6319c2e99d523f0e26e2d460d0c93d9ef905c",
-            "ts_replica.parquet": "765a015904e4bfadca99ffdcb2a1ac73cbb1289d68c494ecfd217654dc45a564",
-            "ts_role.parquet": "6296257393d75c34b42f14ed219e6ff0370d087f91ccd13c8876ad2f2f090616"
+            "ts_replica.parquet": "fca3e6397ea28ded0fb4044e0e3ad46fa1d970deee51c930fe4c780e7b6bf39d",
+            "ts_role.parquet": "31e160916fad60d0bbeef10443936451bcfb315f39375330b098c65e9cbaffee"
           }
         },
         "minimal": {
           "candidate_id": "29a8f5532a3b8e7f",
           "run_id": "4734f34c3004617c",
           "sha256": {
-            "actions.parquet": "34e71570e0c45ae94bd45b28a831f464eba7b3901874b243f107bc8a199d1381",
-            "flows.jsonl.zst": "b14fabe6412eebc660ace060a37bc3f481efc301d7c7ebc8d33baac210fd39ad",
+            "actions.parquet": "bfb24f381e43cee27394b780c206a34a5857e3c7f40275d3d37e0bb091c26b8c",
+            "flows.jsonl.zst": "c88e02843bf7b74ad0290d24f2b86eefe4b8b7f8b2224f2baf16fe7f97db9172",
             "instance_events.jsonl": "ab828577c12c23bb526110b700c0240b599e91eaaa543e897ee0e1ecb486a02c",
             "instances.jsonl": "7153b93418344ebb06989bdcdc1d2d93ae591d002787026700dbe9b79d73453a",
-            "manifest.json": "d0b5fa59a118858afeef3083bb9b4b4fa97061971598ac3a35f77e91c005f56c",
-            "outputs.json": "896f3a6e66a652df27a140c3f82294243a309f34898ad6e663b74c2fc145ac4c",
+            "manifest.json": "f0e9cbc1fc610f4ac8027d5a5b8e51407ea31b1d4768ebc5149728b00c324b3c",
+            "outputs.json": "6992da15673bbd3cda2dff3a228fff628168418482366d3fd6ac7d0484d0463f",
+            "replica_events.parquet": "d9bf28d331952d452041cac51b1bbdbb5725529319e0208ec94dcbdb96dabb52",
             "requests.jsonl.zst": "17cb3fbc2e25f47d5b62936e8ce63e4338859d8ccbf548755d836fd8f1f16b51",
             "run.toml": "cfe728ae485372c5916ef451a2fc06450e5d636b05dc4935784b3a8baf6f7e5b",
-            "summary.json": "fec8cc12ec780502394fcaf5eb4ec6b8f7339e7fa715672b6a569d7dcceb853e",
+            "summary.json": "2ea2437fd1d612a750bbb7fef9dd27af9159beea5a853fbebcd97a46c9f47bfa",
             "ts_fleet.parquet": "9a49d601a931f6e02c0d0249c73095bf772f89ce508a807da0709a71d97eec0f",
-            "ts_role.parquet": "6a7389fb1358fbed9e0048e3b53efce5b31f8428c80b931ec5a6357be8754c1f"
+            "ts_role.parquet": "f858c93aaf2cab2b4bcedc4cdacd20766b50d2f409fbbba4139eb61f110b5256"
           }
         },
         "standard": {
           "candidate_id": "29a8f5532a3b8e7f",
           "run_id": "4734f34c3004617c",
           "sha256": {
-            "actions.parquet": "34e71570e0c45ae94bd45b28a831f464eba7b3901874b243f107bc8a199d1381",
-            "flows.jsonl.zst": "b14fabe6412eebc660ace060a37bc3f481efc301d7c7ebc8d33baac210fd39ad",
+            "actions.parquet": "bfb24f381e43cee27394b780c206a34a5857e3c7f40275d3d37e0bb091c26b8c",
+            "flows.jsonl.zst": "c88e02843bf7b74ad0290d24f2b86eefe4b8b7f8b2224f2baf16fe7f97db9172",
             "instance_events.jsonl": "ab828577c12c23bb526110b700c0240b599e91eaaa543e897ee0e1ecb486a02c",
             "instances.jsonl": "7153b93418344ebb06989bdcdc1d2d93ae591d002787026700dbe9b79d73453a",
-            "manifest.json": "d0b5fa59a118858afeef3083bb9b4b4fa97061971598ac3a35f77e91c005f56c",
-            "outputs.json": "ff258bc9740bb207e0315cdb0828b2b5a0d55c609875be9213adafdcbd833088",
+            "manifest.json": "f0e9cbc1fc610f4ac8027d5a5b8e51407ea31b1d4768ebc5149728b00c324b3c",
+            "outputs.json": "7f35c26faffea071f40f04116d3370e42a9b3aead2c2fdea5c4882f5ee969cb0",
+            "replica_events.parquet": "d9bf28d331952d452041cac51b1bbdbb5725529319e0208ec94dcbdb96dabb52",
             "requests.jsonl.zst": "17cb3fbc2e25f47d5b62936e8ce63e4338859d8ccbf548755d836fd8f1f16b51",
             "requests.parquet": "9b2edc27367e558b7bd2a31a3a1f78d4e8edb9a99b54dc54a0976892d1ab815d",
             "run.toml": "cfe728ae485372c5916ef451a2fc06450e5d636b05dc4935784b3a8baf6f7e5b",
-            "summary.json": "fec8cc12ec780502394fcaf5eb4ec6b8f7339e7fa715672b6a569d7dcceb853e",
+            "summary.json": "2ea2437fd1d612a750bbb7fef9dd27af9159beea5a853fbebcd97a46c9f47bfa",
             "ts_fleet.parquet": "e6c08fffc10df91e16610df6deebdd0b53844265b2daad369ce3fa6b9c76508c",
-            "ts_replica.parquet": "765a015904e4bfadca99ffdcb2a1ac73cbb1289d68c494ecfd217654dc45a564",
-            "ts_role.parquet": "ef56bcf173fa6e05067b62a9dade7b701207ff51d8b2ddb01022abfc62d562f3"
+            "ts_replica.parquet": "fca3e6397ea28ded0fb4044e0e3ad46fa1d970deee51c930fe4c780e7b6bf39d",
+            "ts_role.parquet": "549f640340cc0707459c6dc85232e8d57469b77473063decb090d08f709b4a66"
           }
         }
       }
@@ -672,35 +705,37 @@
           "candidate_id": "0ff2ca82103ad343",
           "run_id": "979261013be49d62",
           "sha256": {
-            "actions.parquet": "a18e481562a47f0b3a72422c9f09038c7e7ac094ab7139102ddb7da6254cb094",
-            "flows.jsonl.zst": "fc571d6736a3538e6457f6aee1c8165bba6a215cd108b65ec24fccc689aa1296",
-            "flows.parquet": "70e854968156a4c9e1ff8aec50853cda4cc8b13fce3b6a7640b15b71cb3d0f4d",
+            "actions.parquet": "e3f458eed176bb7a6f65de02228d02d2f09a5e117d435b1b6793218c2ae2ffae",
+            "flows.jsonl.zst": "b642d39ad0a6cab98efb56fd99fa31208d77aab03dbf45b4f4926f5e20b2eb1c",
+            "flows.parquet": "6337afc6d1481bed5360875ca9f50a0e2386a1773a1407f6e7d1bbd57bb6630c",
             "instance_events.jsonl": "7ccc936b474d1b70eac239a80286d9fb18276d7ba61a26759ce4b520f4010a53",
-            "instances.jsonl": "304c429b7c7b3f2677f8ebc4e19334a6e87f37a1b56428a2a625de5de819f5a3",
-            "manifest.json": "9f8f02efc97c86562b4300cc75283738a35b0706a2d55409c3b1637efcb632bb",
-            "outputs.json": "17ed052c1fd5f5085bfe56134673b4bc6db776038e22b189c0f499779d17795e",
+            "instances.jsonl": "62b3772800db02b6afa9a886e3a70b8c5521661990ca86f7822667a736311500",
+            "manifest.json": "438047664fcf03de83f462f24f9091a27683561e82010a21fa2821785580912e",
+            "outputs.json": "233681792363d4bc0527276fb749965bdd28fd15d75968694236391c8152765f",
+            "replica_events.parquet": "196daf12a9b2e89c0cf5d5a64205eeb5b836389e2e7b29a6b5bfca64ede1367a",
             "requests.jsonl.zst": "202c2caa6d88ee31c0c1fd626be90d3c2a9f2f778468eb8dd2597dae9a595077",
             "requests.parquet": "1cea1c227e1e1da88f3a6bd3d1f9c0d54af8ddbd7502c245f33d8072fa634440",
             "run.toml": "c79b325a2b6ca8eb177294682418df02320c58466df620647e513cfd66533d81",
-            "summary.json": "dea2f2d2cabdcce44cad8bb658281373ab8d1f5b622e49d02a792daeec4f73b5",
-            "ts_fleet.parquet": "6670c51a9ae09570693c6ec2b928e99e815096659ea37cac8a984106e9194815",
-            "ts_replica.parquet": "46e06327d0d615b7e90c258ce0151beeba73d62b5562e6d7a8708ea1eeba22b3",
-            "ts_role.parquet": "40a3ca51dd94e78840908e37b5658325626e61b89a5b547f72fa0031e1d64763"
+            "summary.json": "fabeee80a79d9eaeb1e47c135c724f8711a6cd604218166e4f93b077f0c49447",
+            "ts_fleet.parquet": "fa3b83d2eeac0281f841173543f650aa26f27176c605707e19b81d8fc3bad2dd",
+            "ts_replica.parquet": "602543972c8bdbecd226dc73e3f1511ff681f590ea1b28ee177da8b7e1c2a979",
+            "ts_role.parquet": "0c3f9a03f7f5e70540bc4f311c209806c1a086676b48fbeefb90f6d133474bf4"
           }
         },
         "minimal": {
           "candidate_id": "0ff2ca82103ad343",
           "run_id": "979261013be49d62",
           "sha256": {
-            "actions.parquet": "a18e481562a47f0b3a72422c9f09038c7e7ac094ab7139102ddb7da6254cb094",
-            "flows.jsonl.zst": "fc571d6736a3538e6457f6aee1c8165bba6a215cd108b65ec24fccc689aa1296",
+            "actions.parquet": "e3f458eed176bb7a6f65de02228d02d2f09a5e117d435b1b6793218c2ae2ffae",
+            "flows.jsonl.zst": "b642d39ad0a6cab98efb56fd99fa31208d77aab03dbf45b4f4926f5e20b2eb1c",
             "instance_events.jsonl": "7ccc936b474d1b70eac239a80286d9fb18276d7ba61a26759ce4b520f4010a53",
-            "instances.jsonl": "304c429b7c7b3f2677f8ebc4e19334a6e87f37a1b56428a2a625de5de819f5a3",
-            "manifest.json": "9f8f02efc97c86562b4300cc75283738a35b0706a2d55409c3b1637efcb632bb",
-            "outputs.json": "f59dc7d755931089b964d8ff0ac46ab542af181e95db59479c3359b813a49414",
+            "instances.jsonl": "62b3772800db02b6afa9a886e3a70b8c5521661990ca86f7822667a736311500",
+            "manifest.json": "438047664fcf03de83f462f24f9091a27683561e82010a21fa2821785580912e",
+            "outputs.json": "9d3ebf9ea04eec808caa6802f8687311c68bb8df9c7091bd0371bd28235140a9",
+            "replica_events.parquet": "196daf12a9b2e89c0cf5d5a64205eeb5b836389e2e7b29a6b5bfca64ede1367a",
             "requests.jsonl.zst": "202c2caa6d88ee31c0c1fd626be90d3c2a9f2f778468eb8dd2597dae9a595077",
             "run.toml": "c79b325a2b6ca8eb177294682418df02320c58466df620647e513cfd66533d81",
-            "summary.json": "dea2f2d2cabdcce44cad8bb658281373ab8d1f5b622e49d02a792daeec4f73b5",
+            "summary.json": "fabeee80a79d9eaeb1e47c135c724f8711a6cd604218166e4f93b077f0c49447",
             "ts_fleet.parquet": "cf714b32221b50c2ee3f56a464ae241776ad27d214c2bff3886342f15c77302c",
             "ts_role.parquet": "fab601179de08112cffd79bc7d621b22966406eb457e29ad68e8e06f16decb62"
           }
@@ -709,19 +744,20 @@
           "candidate_id": "0ff2ca82103ad343",
           "run_id": "979261013be49d62",
           "sha256": {
-            "actions.parquet": "a18e481562a47f0b3a72422c9f09038c7e7ac094ab7139102ddb7da6254cb094",
-            "flows.jsonl.zst": "fc571d6736a3538e6457f6aee1c8165bba6a215cd108b65ec24fccc689aa1296",
+            "actions.parquet": "e3f458eed176bb7a6f65de02228d02d2f09a5e117d435b1b6793218c2ae2ffae",
+            "flows.jsonl.zst": "b642d39ad0a6cab98efb56fd99fa31208d77aab03dbf45b4f4926f5e20b2eb1c",
             "instance_events.jsonl": "7ccc936b474d1b70eac239a80286d9fb18276d7ba61a26759ce4b520f4010a53",
-            "instances.jsonl": "304c429b7c7b3f2677f8ebc4e19334a6e87f37a1b56428a2a625de5de819f5a3",
-            "manifest.json": "9f8f02efc97c86562b4300cc75283738a35b0706a2d55409c3b1637efcb632bb",
-            "outputs.json": "1a0e1f67628f51a4debd820bf12dd5fdbf87627f30bcdbdd30c24b5360630aa4",
+            "instances.jsonl": "62b3772800db02b6afa9a886e3a70b8c5521661990ca86f7822667a736311500",
+            "manifest.json": "438047664fcf03de83f462f24f9091a27683561e82010a21fa2821785580912e",
+            "outputs.json": "8fcde0c71e11b929e00f8bc40551b424cf38acc952df5ae23326d379d336738b",
+            "replica_events.parquet": "196daf12a9b2e89c0cf5d5a64205eeb5b836389e2e7b29a6b5bfca64ede1367a",
             "requests.jsonl.zst": "202c2caa6d88ee31c0c1fd626be90d3c2a9f2f778468eb8dd2597dae9a595077",
             "requests.parquet": "1cea1c227e1e1da88f3a6bd3d1f9c0d54af8ddbd7502c245f33d8072fa634440",
             "run.toml": "c79b325a2b6ca8eb177294682418df02320c58466df620647e513cfd66533d81",
-            "summary.json": "dea2f2d2cabdcce44cad8bb658281373ab8d1f5b622e49d02a792daeec4f73b5",
-            "ts_fleet.parquet": "bb755c8c7154757006f2fe228c5b427b8fd5ae675ffba0a04b20906cf3bc0ca9",
-            "ts_replica.parquet": "46e06327d0d615b7e90c258ce0151beeba73d62b5562e6d7a8708ea1eeba22b3",
-            "ts_role.parquet": "75c20d2dd6fa821f4052fac29a1b60c167eecd67b2e6baee49bb5d949ef693a3"
+            "summary.json": "fabeee80a79d9eaeb1e47c135c724f8711a6cd604218166e4f93b077f0c49447",
+            "ts_fleet.parquet": "637857a7cd3df1c2ac1ad5a44c373f11bd3e37779e4d66657ec7d37f5d2f952c",
+            "ts_replica.parquet": "602543972c8bdbecd226dc73e3f1511ff681f590ea1b28ee177da8b7e1c2a979",
+            "ts_role.parquet": "62a596494df7f9a89c695cedbacc68b975c91ac9fb7b05856a31d4764a8af606"
           }
         }
       }
@@ -733,56 +769,59 @@
           "candidate_id": "5906154705c23b22",
           "run_id": "54d5773c3a3a5c6f",
           "sha256": {
-            "actions.parquet": "91d8be4288ed5cea58484dbb87e1b042b37d1f3d8ea26777be2b05d4bcf97212",
-            "flows.jsonl.zst": "0b9b6aa8fb096cef78e674f159e9cdeac6e88bbd47d08291b2df87266d85ee6c",
-            "flows.parquet": "3dc1c4fd3773d0c5a45d129cbcfbd9c74f2e41713714d6ac556f8581d1ab6819",
+            "actions.parquet": "0218afb612ec6daa678caa8e5f9dced74e9aee6a00b99aa307521d79c39a9b49",
+            "flows.jsonl.zst": "1819225a7ab1662bb7cfb799c77b0c90f654fb8d6df14f7ad8a9c8d4bcce4050",
+            "flows.parquet": "baec8a6466b0b19fee2ab5d61cd750ab9e89a7d61ee165dd0b23c155dbb0032d",
             "instance_events.jsonl": "a23a1367df4a90d6f199568426a03eb22435693e0b967d847db623020c01b114",
             "instances.jsonl": "bcead663773a278234315e12f61e133106a453fa1a6969d2385b25a921bee4d9",
-            "manifest.json": "b09257e7d2f344c154d72a2bb24751efd04d5765121a3e26fbc23fa81588db47",
-            "outputs.json": "87c1368a4b40f8060355c92c7468bcdacfe43d178d41a9762efc5670356bd62d",
-            "requests.jsonl.zst": "ac6b2a4c1d234a3239ac3e3432bc47506cf34cba9512e46b728fae5b11565afd",
-            "requests.parquet": "b3aaa6eebaffe1fec64b22e108537906e0f94660838dfe65802e07dd4cb3c4d0",
+            "manifest.json": "3149477b0d1a3a7650edb75e425bca8fdf73ad286c10dffbf74d1e890e719740",
+            "outputs.json": "52b7a602a8cce40d48b487961b8bdbaba88574199d09c0b155fc01a32342c198",
+            "replica_events.parquet": "6c84dd7d5ae7417be1e76f57d82061c02133dc5f1c0d7979cc252abb2ee25f68",
+            "requests.jsonl.zst": "c7cf2efe6f5df04ff5617df672258349adbf5849186494218394d815624da216",
+            "requests.parquet": "f17241c443cbaf08533b097547d676abe532a5dfee80cc0a72b7f3adcf362ce7",
             "run.toml": "e51685165e1c48ec1fef48ba96c0bbda8b1fe239779af66f1362eb6c1f5581bd",
-            "summary.json": "8703be800cf8352f4b36bcbd7358b53a68b489fda36bc598c1d1f3d85f86efba",
-            "ts_fleet.parquet": "b7b379a9cf734700fe28c5b4941dea9d356bd77801fc6422ad217cabf4a60888",
-            "ts_replica.parquet": "463c7192113940ee1464af192a279fd37da423917eaa13d1d3e25684cdae3cc9",
-            "ts_role.parquet": "e7d60ee82d2a9a7b4e07484729c949e8b0d3383cf3e11efcb77775990ae470f2"
+            "summary.json": "8130c8cce257a5a7e76fff16a6aecaea9bac277508e78dff0f445f496ff08101",
+            "ts_fleet.parquet": "86881b431166b6f8cdeb5e322df5c34dc85d9f1a2bac555b9ddad4e8abd1b716",
+            "ts_replica.parquet": "6af4a6e27f07a430cd1ac6f174fa994b879e7c3f933f293610916aadb21a6168",
+            "ts_role.parquet": "d6face226f70a7ef9b2e5e438dd4b91e15972f90c519620911da92bda515196f"
           }
         },
         "minimal": {
           "candidate_id": "5906154705c23b22",
           "run_id": "54d5773c3a3a5c6f",
           "sha256": {
-            "actions.parquet": "91d8be4288ed5cea58484dbb87e1b042b37d1f3d8ea26777be2b05d4bcf97212",
-            "flows.jsonl.zst": "0b9b6aa8fb096cef78e674f159e9cdeac6e88bbd47d08291b2df87266d85ee6c",
+            "actions.parquet": "0218afb612ec6daa678caa8e5f9dced74e9aee6a00b99aa307521d79c39a9b49",
+            "flows.jsonl.zst": "1819225a7ab1662bb7cfb799c77b0c90f654fb8d6df14f7ad8a9c8d4bcce4050",
             "instance_events.jsonl": "a23a1367df4a90d6f199568426a03eb22435693e0b967d847db623020c01b114",
             "instances.jsonl": "bcead663773a278234315e12f61e133106a453fa1a6969d2385b25a921bee4d9",
-            "manifest.json": "b09257e7d2f344c154d72a2bb24751efd04d5765121a3e26fbc23fa81588db47",
-            "outputs.json": "2d5a268f34a08a05c19ef6c3a341e4a1aae1c278f234154f3f3d00a2ddb6f3c6",
-            "requests.jsonl.zst": "ac6b2a4c1d234a3239ac3e3432bc47506cf34cba9512e46b728fae5b11565afd",
+            "manifest.json": "3149477b0d1a3a7650edb75e425bca8fdf73ad286c10dffbf74d1e890e719740",
+            "outputs.json": "12356caa88e1f874ddd0466b20d76d214f50887b2a547b3e09931411ac0cae45",
+            "replica_events.parquet": "6c84dd7d5ae7417be1e76f57d82061c02133dc5f1c0d7979cc252abb2ee25f68",
+            "requests.jsonl.zst": "c7cf2efe6f5df04ff5617df672258349adbf5849186494218394d815624da216",
             "run.toml": "e51685165e1c48ec1fef48ba96c0bbda8b1fe239779af66f1362eb6c1f5581bd",
-            "summary.json": "8703be800cf8352f4b36bcbd7358b53a68b489fda36bc598c1d1f3d85f86efba",
+            "summary.json": "8130c8cce257a5a7e76fff16a6aecaea9bac277508e78dff0f445f496ff08101",
             "ts_fleet.parquet": "bf0cdd10e83fdd706ab7a70963ffc137f6a39089ed528a6c50b86bcb7675641b",
-            "ts_role.parquet": "6cc465ea321407555051105c69eec808040a7d632fde10319448b5fad7bae0b1"
+            "ts_role.parquet": "a277d975b2f9b2497b2a5985076ede9f76cf1f855642dbca3f22e9a4a1dc5a46"
           }
         },
         "standard": {
           "candidate_id": "5906154705c23b22",
           "run_id": "54d5773c3a3a5c6f",
           "sha256": {
-            "actions.parquet": "91d8be4288ed5cea58484dbb87e1b042b37d1f3d8ea26777be2b05d4bcf97212",
-            "flows.jsonl.zst": "0b9b6aa8fb096cef78e674f159e9cdeac6e88bbd47d08291b2df87266d85ee6c",
+            "actions.parquet": "0218afb612ec6daa678caa8e5f9dced74e9aee6a00b99aa307521d79c39a9b49",
+            "flows.jsonl.zst": "1819225a7ab1662bb7cfb799c77b0c90f654fb8d6df14f7ad8a9c8d4bcce4050",
             "instance_events.jsonl": "a23a1367df4a90d6f199568426a03eb22435693e0b967d847db623020c01b114",
             "instances.jsonl": "bcead663773a278234315e12f61e133106a453fa1a6969d2385b25a921bee4d9",
-            "manifest.json": "b09257e7d2f344c154d72a2bb24751efd04d5765121a3e26fbc23fa81588db47",
-            "outputs.json": "e49d3e5670afd32284e722edf3ffc1ffb2cb49258e3650b7cb31c622aeada905",
-            "requests.jsonl.zst": "ac6b2a4c1d234a3239ac3e3432bc47506cf34cba9512e46b728fae5b11565afd",
-            "requests.parquet": "b3aaa6eebaffe1fec64b22e108537906e0f94660838dfe65802e07dd4cb3c4d0",
+            "manifest.json": "3149477b0d1a3a7650edb75e425bca8fdf73ad286c10dffbf74d1e890e719740",
+            "outputs.json": "48afecf077899afafa47c68d109b646e431adc4459c4d2a2a6cff2d341e0b3a3",
+            "replica_events.parquet": "6c84dd7d5ae7417be1e76f57d82061c02133dc5f1c0d7979cc252abb2ee25f68",
+            "requests.jsonl.zst": "c7cf2efe6f5df04ff5617df672258349adbf5849186494218394d815624da216",
+            "requests.parquet": "f17241c443cbaf08533b097547d676abe532a5dfee80cc0a72b7f3adcf362ce7",
             "run.toml": "e51685165e1c48ec1fef48ba96c0bbda8b1fe239779af66f1362eb6c1f5581bd",
-            "summary.json": "8703be800cf8352f4b36bcbd7358b53a68b489fda36bc598c1d1f3d85f86efba",
-            "ts_fleet.parquet": "bf50ab5f405301766acf88d6d53a466b174a09975b7c1353877d3b242016683d",
-            "ts_replica.parquet": "463c7192113940ee1464af192a279fd37da423917eaa13d1d3e25684cdae3cc9",
-            "ts_role.parquet": "d3cb3dcd1eb67ed76e00085103d477f880753fa978ed5c7206ae85ae8ea3c448"
+            "summary.json": "8130c8cce257a5a7e76fff16a6aecaea9bac277508e78dff0f445f496ff08101",
+            "ts_fleet.parquet": "a93b423108a3f2adc6186431b6f4e32a823a3ba6dae12f2e87a8b6d2cd6447b1",
+            "ts_replica.parquet": "6af4a6e27f07a430cd1ac6f174fa994b879e7c3f933f293610916aadb21a6168",
+            "ts_role.parquet": "c87dc1cd3cf3e2bcdb573813b8982697a9b4c2811df4279a4d981eb5d68dc69e"
           }
         }
       }
@@ -794,56 +833,59 @@
           "candidate_id": "750290763ed5ebda",
           "run_id": "f28fc4d105106b24",
           "sha256": {
-            "actions.parquet": "dd4d11ad1848a9bde3c1ab177796ba221efff5afee134f7dd1e9a42670045032",
-            "flows.jsonl.zst": "f7cf9f06f9aa0f22ac03d9b306e57959e1227c82d79693b97f7fb5d85252390f",
-            "flows.parquet": "36f57686abacdf8b8ab6e05eb005b5794ae6af52f52bede10b91b49bdc710922",
-            "instance_events.jsonl": "78380cd4d6c3b251911fbcd388f0a1dca971aebaedd5ebc343a846c0215757f4",
+            "actions.parquet": "44493501d84686948390a5174a0836971dec7d0d868df48d72f8530ea5adca10",
+            "flows.jsonl.zst": "692936dcabb28b57eca0b3aa162375c7fb6a6925f1b7223e8dbb88ec7f0fa32c",
+            "flows.parquet": "182e5cd86c31d7950eb0a7dd41afaf42a92dcceddd4ac411993116160206b659",
+            "instance_events.jsonl": "1c3ba1d516b947e5309205cb08afc354fa14514b4f7f270c34687e1aca292688",
             "instances.jsonl": "0a8c5238365b5cdc2c0148b2f07e2a5de7b3173bc8e74532eceb74b06f8212d7",
-            "manifest.json": "f003d8ebea7f8068cfaf760a83c787fb88183bddad9ebef35d78548b9ae40179",
-            "outputs.json": "cbb3ee8b261d167fa4fc5ceec916395091401574729d603bdbc257377866ff9d",
+            "manifest.json": "5d1d37a944f9988eff0f9188b1f95584c9e34c95e9f738520cadd8023bd1d2e0",
+            "outputs.json": "2bb3549522798183f55b7fe318d62b9f4c56205cf452121cd817b0f32cf78e5c",
+            "replica_events.parquet": "aee86b39b260ca0d0d711b2e8053648124bcaa3906a981ee35d783af831b8de7",
             "requests.jsonl.zst": "003c46602373333367f6553ed6c469202b0cf0a41b444d2aac23f406b87f1080",
             "requests.parquet": "cf89e463a1eae7e705cba0b35d46149630817f35d52ede86a1574a808eeab43f",
             "run.toml": "92a4a17b1bb204a50346154e70cca74d89e83092068108011e049be39371d397",
-            "summary.json": "f61e9d42f16783d6731bce28297b51df7c3df0550c7a0618cdba05792f28c064",
-            "ts_fleet.parquet": "f8035c3c8eb0cb5e62cef5a0e0e571dd289e02068682ce893952a20f4ad80e01",
-            "ts_replica.parquet": "b517d43158d0cf118bea35466b1a30de6e6bb277bf78d7a810a26f1b10517bf3",
-            "ts_role.parquet": "6e6dd4075e9dd79c6fa806442c0cc6381ebde9d0365f85e09b00f4484397f727"
+            "summary.json": "b155a259a143decc6c1c84ff9dd3350a3635eb7c0c1a4882793c43e697d59b4f",
+            "ts_fleet.parquet": "1748baa62be819e976f9873fccdff6c3baec2eaeac05261cd2cde6c46f86af15",
+            "ts_replica.parquet": "371085431ea6f770738b9212f6ce7ae09c78a56bec2cc8592ab0950dbe4c63d2",
+            "ts_role.parquet": "4f76325e29da0ee259e4faffd81bffcd640eea98847b40e764c2cbe9ec5cff88"
           }
         },
         "minimal": {
           "candidate_id": "750290763ed5ebda",
           "run_id": "f28fc4d105106b24",
           "sha256": {
-            "actions.parquet": "dd4d11ad1848a9bde3c1ab177796ba221efff5afee134f7dd1e9a42670045032",
-            "flows.jsonl.zst": "f7cf9f06f9aa0f22ac03d9b306e57959e1227c82d79693b97f7fb5d85252390f",
-            "instance_events.jsonl": "78380cd4d6c3b251911fbcd388f0a1dca971aebaedd5ebc343a846c0215757f4",
+            "actions.parquet": "44493501d84686948390a5174a0836971dec7d0d868df48d72f8530ea5adca10",
+            "flows.jsonl.zst": "692936dcabb28b57eca0b3aa162375c7fb6a6925f1b7223e8dbb88ec7f0fa32c",
+            "instance_events.jsonl": "1c3ba1d516b947e5309205cb08afc354fa14514b4f7f270c34687e1aca292688",
             "instances.jsonl": "0a8c5238365b5cdc2c0148b2f07e2a5de7b3173bc8e74532eceb74b06f8212d7",
-            "manifest.json": "f003d8ebea7f8068cfaf760a83c787fb88183bddad9ebef35d78548b9ae40179",
-            "outputs.json": "9a33322034b82cb8197beb04c48444ea6330745391aae8c50442a9bfa51166fd",
+            "manifest.json": "5d1d37a944f9988eff0f9188b1f95584c9e34c95e9f738520cadd8023bd1d2e0",
+            "outputs.json": "60ff7f55b42bdff9964b280d62c677663ad8f214121a775f083370b2064d18c5",
+            "replica_events.parquet": "aee86b39b260ca0d0d711b2e8053648124bcaa3906a981ee35d783af831b8de7",
             "requests.jsonl.zst": "003c46602373333367f6553ed6c469202b0cf0a41b444d2aac23f406b87f1080",
             "run.toml": "92a4a17b1bb204a50346154e70cca74d89e83092068108011e049be39371d397",
-            "summary.json": "f61e9d42f16783d6731bce28297b51df7c3df0550c7a0618cdba05792f28c064",
+            "summary.json": "b155a259a143decc6c1c84ff9dd3350a3635eb7c0c1a4882793c43e697d59b4f",
             "ts_fleet.parquet": "b5f4e18ce3bd84bc063e307f4a57de97d2443261a7ee1510e7d8e30e1fc3a8ba",
-            "ts_role.parquet": "c9bad1143b82d96a6f955cd47eeeea918b7705ae56abbd692f8d39e249e857fd"
+            "ts_role.parquet": "89cd754dbefc1a10cbd19a99cb9d48bc473769bc90a25fadcc47c8376f953ca9"
           }
         },
         "standard": {
           "candidate_id": "750290763ed5ebda",
           "run_id": "f28fc4d105106b24",
           "sha256": {
-            "actions.parquet": "dd4d11ad1848a9bde3c1ab177796ba221efff5afee134f7dd1e9a42670045032",
-            "flows.jsonl.zst": "f7cf9f06f9aa0f22ac03d9b306e57959e1227c82d79693b97f7fb5d85252390f",
-            "instance_events.jsonl": "78380cd4d6c3b251911fbcd388f0a1dca971aebaedd5ebc343a846c0215757f4",
+            "actions.parquet": "44493501d84686948390a5174a0836971dec7d0d868df48d72f8530ea5adca10",
+            "flows.jsonl.zst": "692936dcabb28b57eca0b3aa162375c7fb6a6925f1b7223e8dbb88ec7f0fa32c",
+            "instance_events.jsonl": "1c3ba1d516b947e5309205cb08afc354fa14514b4f7f270c34687e1aca292688",
             "instances.jsonl": "0a8c5238365b5cdc2c0148b2f07e2a5de7b3173bc8e74532eceb74b06f8212d7",
-            "manifest.json": "f003d8ebea7f8068cfaf760a83c787fb88183bddad9ebef35d78548b9ae40179",
-            "outputs.json": "5e1bc3a7df93ba13a8dfb6e6d5bfa0959f32ee95e46b11367575f2e6818d4d1e",
+            "manifest.json": "5d1d37a944f9988eff0f9188b1f95584c9e34c95e9f738520cadd8023bd1d2e0",
+            "outputs.json": "bafb2aa611f5ce4c09b7673b2a965d524ea47b2858d250d6377f1d3a1d07ef57",
+            "replica_events.parquet": "aee86b39b260ca0d0d711b2e8053648124bcaa3906a981ee35d783af831b8de7",
             "requests.jsonl.zst": "003c46602373333367f6553ed6c469202b0cf0a41b444d2aac23f406b87f1080",
             "requests.parquet": "cf89e463a1eae7e705cba0b35d46149630817f35d52ede86a1574a808eeab43f",
             "run.toml": "92a4a17b1bb204a50346154e70cca74d89e83092068108011e049be39371d397",
-            "summary.json": "f61e9d42f16783d6731bce28297b51df7c3df0550c7a0618cdba05792f28c064",
-            "ts_fleet.parquet": "8d5d7f5d3c66c93bdc24057e5c1114a95fb827071ff51be7d5f488f138571590",
-            "ts_replica.parquet": "b517d43158d0cf118bea35466b1a30de6e6bb277bf78d7a810a26f1b10517bf3",
-            "ts_role.parquet": "a074f6c1d4788d26b750b9fa19e31b030f0f74c56115ec2d412b2d3ab381e630"
+            "summary.json": "b155a259a143decc6c1c84ff9dd3350a3635eb7c0c1a4882793c43e697d59b4f",
+            "ts_fleet.parquet": "8978e9f1025301f956e1fcfe6be625c8a16957a2235ade224f1c9af6ae3f756a",
+            "ts_replica.parquet": "371085431ea6f770738b9212f6ce7ae09c78a56bec2cc8592ab0950dbe4c63d2",
+            "ts_role.parquet": "a2446df92394da40892551ccbd57e794bd08e3a270bccb294cc3004565139dfa"
           }
         }
       }
@@ -855,61 +897,64 @@
           "candidate_id": "74f9f1bf2bbf9c9d",
           "run_id": "3f4c420256234b21",
           "sha256": {
-            "actions.parquet": "43b5ad7a0c5fb6ef3b71ef74256ddbc8906b3e5d77f159ffb9f98676a3eb9a75",
-            "flows.jsonl.zst": "e7c74f3ba72c1a1e5983a08b43500ca5ad07ed4bb5db99bee440529bc71c8968",
-            "flows.parquet": "1510cae397150c85a4addc5ff5c9a81190ff84fb32e2ee4fe31ba247507decdd",
+            "actions.parquet": "9f89d5346569c1c9c1c9a5616483b0d6f02b5731d8fbe193fae33584950a8b1f",
+            "flows.jsonl.zst": "aec258bef978c93e427ef59a0ccd195a6a7b8caf0c9e4ea43e648d67985bd07a",
+            "flows.parquet": "d867a6dcba25353cebec6e986ff50dd0cbd2520bf827a591ebcf8a6c3e9229ba",
             "instance_events.jsonl": "969386a54905acf3f97971c12c8940df899c4de49511535d007e00d0fe8ce947",
             "instances.jsonl": "22194ee73ae6c5cbaa08e4f46f25237f55210ca9f1084e91fbb779742cd4bc8d",
-            "manifest.json": "90f21e481e17bb66f7d418bfdab6007e14159b521ac48a2c0a2833b1f11b82c6",
-            "outputs.json": "3c73dc0048ccc12c6270a8853efcbb1c2e903978af0b2db33925370cb5c95729",
+            "manifest.json": "35b5d3b1ef0850f075badffb4c15ca7aa49efc02ab8ad0b854047b8b01c72455",
+            "outputs.json": "17fd5edbc2cb30d6f0ff939dc4d348da124f59c63204512f82172fd7d734dbb8",
+            "replica_events.parquet": "f4d67d6dca8d60e3802bba9929feb616bb0256e9bd8f4914163ca744253f1fd4",
             "requests.jsonl.zst": "c97a512fcfce060343f125c574c55f81f3e8a34bf58dcf3f0752914d9e3bd314",
             "requests.parquet": "9721ad512af45ca77040934a305430fa49accac56b5030f13ae69b5cf994d47e",
             "run.toml": "d086be716b10c045e496e135ffa716bf37e4e7a9186453cdd4342f6eb98af9ae",
             "sessions.jsonl.zst": "ba2b3de2e62da01b440c5bf3304a5be53baa20c29b67040d28d6f74684d19595",
             "sessions.parquet": "aac09ac900730f24b8059a8544921b54492976e18c7d04f2504426e63bcd0381",
-            "summary.json": "3e6c68660d0776904759f13583877513ca739b313e1f6c2271b2812986496471",
-            "ts_fleet.parquet": "da9727d400cb9ee24fc1ae0206bc264b70ccb36fd676bba5048370edd300be00",
-            "ts_replica.parquet": "6bdc8c6655ebda6f8a30f9ab00fedee39304bb313d1956f00b602fcd568c8159",
-            "ts_role.parquet": "dd20f71f6df1d1f5459c950c541fe0ae3482867047f95a0b2944f58fde2287a2"
+            "summary.json": "0e28c911b9c10505747e34a238c95d066dd4ceb64e873cfb15ad12ce37e49092",
+            "ts_fleet.parquet": "2a7c6ef5ed2d19b6c0362c76ed14dd83d54afc56189a4c9a6781fadb32939ec4",
+            "ts_replica.parquet": "6a23be0e772769b0fb3377dad2cf87a6e488c4bec4c7879e83deb653a94c4834",
+            "ts_role.parquet": "e9c881fa1dfbf83566e926551c1133221e7160aa14d720e948bf790a6f5adf3b"
           }
         },
         "minimal": {
           "candidate_id": "74f9f1bf2bbf9c9d",
           "run_id": "3f4c420256234b21",
           "sha256": {
-            "actions.parquet": "43b5ad7a0c5fb6ef3b71ef74256ddbc8906b3e5d77f159ffb9f98676a3eb9a75",
-            "flows.jsonl.zst": "e7c74f3ba72c1a1e5983a08b43500ca5ad07ed4bb5db99bee440529bc71c8968",
+            "actions.parquet": "9f89d5346569c1c9c1c9a5616483b0d6f02b5731d8fbe193fae33584950a8b1f",
+            "flows.jsonl.zst": "aec258bef978c93e427ef59a0ccd195a6a7b8caf0c9e4ea43e648d67985bd07a",
             "instance_events.jsonl": "969386a54905acf3f97971c12c8940df899c4de49511535d007e00d0fe8ce947",
             "instances.jsonl": "22194ee73ae6c5cbaa08e4f46f25237f55210ca9f1084e91fbb779742cd4bc8d",
-            "manifest.json": "90f21e481e17bb66f7d418bfdab6007e14159b521ac48a2c0a2833b1f11b82c6",
-            "outputs.json": "bd6c5c9d7781e0b3569a0a7fa9d6ab167aadada1d3a49e86f217fa3ca7bdc35c",
+            "manifest.json": "35b5d3b1ef0850f075badffb4c15ca7aa49efc02ab8ad0b854047b8b01c72455",
+            "outputs.json": "93c1b2c2362b28875037100c01f885db6ea6e7429534c94b3ce2189b9eb334f9",
+            "replica_events.parquet": "f4d67d6dca8d60e3802bba9929feb616bb0256e9bd8f4914163ca744253f1fd4",
             "requests.jsonl.zst": "c97a512fcfce060343f125c574c55f81f3e8a34bf58dcf3f0752914d9e3bd314",
             "run.toml": "d086be716b10c045e496e135ffa716bf37e4e7a9186453cdd4342f6eb98af9ae",
             "sessions.jsonl.zst": "ba2b3de2e62da01b440c5bf3304a5be53baa20c29b67040d28d6f74684d19595",
-            "summary.json": "3e6c68660d0776904759f13583877513ca739b313e1f6c2271b2812986496471",
-            "ts_fleet.parquet": "2746338a4936bf0c0812851231ad137a83b7fdd26c321d799ba29891dfdc7df7",
-            "ts_role.parquet": "c837272ffb13af2f41d30af970ebea7f96d137052c61cb565071969812fdf9a4"
+            "summary.json": "0e28c911b9c10505747e34a238c95d066dd4ceb64e873cfb15ad12ce37e49092",
+            "ts_fleet.parquet": "c33ef04e990cd08ecdf9dfd12766bc134fb8c855e527f85ad903dae4f7a1b244",
+            "ts_role.parquet": "b539abb0dc7cfbbe20bab5930ec73a1668ca41c055cd65ace1ee5f7e3fb8722f"
           }
         },
         "standard": {
           "candidate_id": "74f9f1bf2bbf9c9d",
           "run_id": "3f4c420256234b21",
           "sha256": {
-            "actions.parquet": "43b5ad7a0c5fb6ef3b71ef74256ddbc8906b3e5d77f159ffb9f98676a3eb9a75",
-            "flows.jsonl.zst": "e7c74f3ba72c1a1e5983a08b43500ca5ad07ed4bb5db99bee440529bc71c8968",
+            "actions.parquet": "9f89d5346569c1c9c1c9a5616483b0d6f02b5731d8fbe193fae33584950a8b1f",
+            "flows.jsonl.zst": "aec258bef978c93e427ef59a0ccd195a6a7b8caf0c9e4ea43e648d67985bd07a",
             "instance_events.jsonl": "969386a54905acf3f97971c12c8940df899c4de49511535d007e00d0fe8ce947",
             "instances.jsonl": "22194ee73ae6c5cbaa08e4f46f25237f55210ca9f1084e91fbb779742cd4bc8d",
-            "manifest.json": "90f21e481e17bb66f7d418bfdab6007e14159b521ac48a2c0a2833b1f11b82c6",
-            "outputs.json": "509e23d1a48b3478fdd1186a84b3a8d4ad72af40fc19fd160e59a8cbfe6ba0f4",
+            "manifest.json": "35b5d3b1ef0850f075badffb4c15ca7aa49efc02ab8ad0b854047b8b01c72455",
+            "outputs.json": "39e6218077866232262b0590127400a25b23422b5a06bba1104048029d9b6bcd",
+            "replica_events.parquet": "f4d67d6dca8d60e3802bba9929feb616bb0256e9bd8f4914163ca744253f1fd4",
             "requests.jsonl.zst": "c97a512fcfce060343f125c574c55f81f3e8a34bf58dcf3f0752914d9e3bd314",
             "requests.parquet": "9721ad512af45ca77040934a305430fa49accac56b5030f13ae69b5cf994d47e",
             "run.toml": "d086be716b10c045e496e135ffa716bf37e4e7a9186453cdd4342f6eb98af9ae",
             "sessions.jsonl.zst": "ba2b3de2e62da01b440c5bf3304a5be53baa20c29b67040d28d6f74684d19595",
             "sessions.parquet": "aac09ac900730f24b8059a8544921b54492976e18c7d04f2504426e63bcd0381",
-            "summary.json": "3e6c68660d0776904759f13583877513ca739b313e1f6c2271b2812986496471",
-            "ts_fleet.parquet": "a340cab5184d09cd5cf6c49d6cae03354da69cde77aa84caa12a487363c0c828",
-            "ts_replica.parquet": "6bdc8c6655ebda6f8a30f9ab00fedee39304bb313d1956f00b602fcd568c8159",
-            "ts_role.parquet": "0740c4c8e590965c3e60de3d9d34b98fb341f6517378df9af71eb6e4d3d9b689"
+            "summary.json": "0e28c911b9c10505747e34a238c95d066dd4ceb64e873cfb15ad12ce37e49092",
+            "ts_fleet.parquet": "1f4a9e84e2aac4e5c8051fbd6f8d17dfe66072803c0f4c4d1d39c343b704be87",
+            "ts_replica.parquet": "6a23be0e772769b0fb3377dad2cf87a6e488c4bec4c7879e83deb653a94c4834",
+            "ts_role.parquet": "6b11ad868d839f59e276840b6d94d74dfc27f21dc1a79fb6318d006a1f97bc3b"
           }
         }
       }
@@ -921,35 +966,37 @@
           "candidate_id": "f07d40e245f53269",
           "run_id": "93fccb4b2f30e747",
           "sha256": {
-            "actions.parquet": "91d8be4288ed5cea58484dbb87e1b042b37d1f3d8ea26777be2b05d4bcf97212",
-            "flows.jsonl.zst": "f7cf9f06f9aa0f22ac03d9b306e57959e1227c82d79693b97f7fb5d85252390f",
-            "flows.parquet": "36f57686abacdf8b8ab6e05eb005b5794ae6af52f52bede10b91b49bdc710922",
+            "actions.parquet": "0218afb612ec6daa678caa8e5f9dced74e9aee6a00b99aa307521d79c39a9b49",
+            "flows.jsonl.zst": "692936dcabb28b57eca0b3aa162375c7fb6a6925f1b7223e8dbb88ec7f0fa32c",
+            "flows.parquet": "182e5cd86c31d7950eb0a7dd41afaf42a92dcceddd4ac411993116160206b659",
             "instance_events.jsonl": "a23a1367df4a90d6f199568426a03eb22435693e0b967d847db623020c01b114",
             "instances.jsonl": "0a8c5238365b5cdc2c0148b2f07e2a5de7b3173bc8e74532eceb74b06f8212d7",
-            "manifest.json": "41b2f3577952f25c05e4f6336599865a3f4d111c6e5ad5f14b9ad1c4e55e2b66",
-            "outputs.json": "2d054de5155d6f367599f95ad88faec50fbb7a89c4d27d02c81efe87fef28ab7",
+            "manifest.json": "a1ab51810abbda3462a368d6e60abf454936d4d203f5c6f09508cde94947a49e",
+            "outputs.json": "6fa9765bd2f2fa5978f54b88e4057d0f01f7a0f09774fdffc75b23fe7f025c96",
+            "replica_events.parquet": "19f30ab84afe6a74ccd65be8c7825fd3aa0e3b71e35e3aa0195736a17460dd79",
             "requests.jsonl.zst": "e37ac702ebe83d842ebfc2e58077d2cee0c7820ab9c0fc100e792badba388640",
             "requests.parquet": "474332856012ef8b15a7a35a7d155f1cead233002571321eb1fa65f8b07f33dd",
             "run.toml": "323b5a70e96ba15f737b9319f338eee84549ed9140a69d60c9d07dffecf8811c",
-            "summary.json": "5f30eec7bab0e349b82d3a9814a54ef47e97bc59be2607671d71f40ad14e2fc5",
-            "ts_fleet.parquet": "7fe37cb6070d24302e322ce6e72544e8b1cacf1d7888f261e00ed27c51f7af67",
-            "ts_replica.parquet": "5f8ecb7f17f3c4f56ae0473c673036660ac9cf2601e1b4135389ba219f4287e5",
-            "ts_role.parquet": "dc0616d0799ded5f203e180de7f79aa64c8359048f87888113678d5682191356"
+            "summary.json": "b8531dc295af4859313bc3580cfad6cc31c5214e2c67ee86f548c01a1fafde08",
+            "ts_fleet.parquet": "fa43bdb556c2a8999434ec4da8149a8b583f9bbe5f2e1b1e0bdf83a3f63ea758",
+            "ts_replica.parquet": "c9e47a42276a78b5e8ec5b8d365fb7c5fd167ea7b8bca8167c13c096bec91683",
+            "ts_role.parquet": "d4370790dad49cfba3462446d52cdb5cdff20b8f02effdd9fe772271939eff24"
           }
         },
         "minimal": {
           "candidate_id": "f07d40e245f53269",
           "run_id": "93fccb4b2f30e747",
           "sha256": {
-            "actions.parquet": "91d8be4288ed5cea58484dbb87e1b042b37d1f3d8ea26777be2b05d4bcf97212",
-            "flows.jsonl.zst": "f7cf9f06f9aa0f22ac03d9b306e57959e1227c82d79693b97f7fb5d85252390f",
+            "actions.parquet": "0218afb612ec6daa678caa8e5f9dced74e9aee6a00b99aa307521d79c39a9b49",
+            "flows.jsonl.zst": "692936dcabb28b57eca0b3aa162375c7fb6a6925f1b7223e8dbb88ec7f0fa32c",
             "instance_events.jsonl": "a23a1367df4a90d6f199568426a03eb22435693e0b967d847db623020c01b114",
             "instances.jsonl": "0a8c5238365b5cdc2c0148b2f07e2a5de7b3173bc8e74532eceb74b06f8212d7",
-            "manifest.json": "41b2f3577952f25c05e4f6336599865a3f4d111c6e5ad5f14b9ad1c4e55e2b66",
-            "outputs.json": "bd62ef18b0e639a94fe9f6ec8ca26cf9cb1e5a708d5a5589c223390da00f1587",
+            "manifest.json": "a1ab51810abbda3462a368d6e60abf454936d4d203f5c6f09508cde94947a49e",
+            "outputs.json": "cffec972b07de69f96b8277daabe2e21cb32bf7fa42fb138c90b4252ec75cf98",
+            "replica_events.parquet": "19f30ab84afe6a74ccd65be8c7825fd3aa0e3b71e35e3aa0195736a17460dd79",
             "requests.jsonl.zst": "e37ac702ebe83d842ebfc2e58077d2cee0c7820ab9c0fc100e792badba388640",
             "run.toml": "323b5a70e96ba15f737b9319f338eee84549ed9140a69d60c9d07dffecf8811c",
-            "summary.json": "5f30eec7bab0e349b82d3a9814a54ef47e97bc59be2607671d71f40ad14e2fc5",
+            "summary.json": "b8531dc295af4859313bc3580cfad6cc31c5214e2c67ee86f548c01a1fafde08",
             "ts_fleet.parquet": "281bcb45fbb197c65457b9c76582f5c54c2274e96de5bed038332851485131b9",
             "ts_role.parquet": "1e274b1a8690cebcd8167c11428d58438f76fa29a9feafd3eb2238a3fecbf8e4"
           }
@@ -958,19 +1005,20 @@
           "candidate_id": "f07d40e245f53269",
           "run_id": "93fccb4b2f30e747",
           "sha256": {
-            "actions.parquet": "91d8be4288ed5cea58484dbb87e1b042b37d1f3d8ea26777be2b05d4bcf97212",
-            "flows.jsonl.zst": "f7cf9f06f9aa0f22ac03d9b306e57959e1227c82d79693b97f7fb5d85252390f",
+            "actions.parquet": "0218afb612ec6daa678caa8e5f9dced74e9aee6a00b99aa307521d79c39a9b49",
+            "flows.jsonl.zst": "692936dcabb28b57eca0b3aa162375c7fb6a6925f1b7223e8dbb88ec7f0fa32c",
             "instance_events.jsonl": "a23a1367df4a90d6f199568426a03eb22435693e0b967d847db623020c01b114",
             "instances.jsonl": "0a8c5238365b5cdc2c0148b2f07e2a5de7b3173bc8e74532eceb74b06f8212d7",
-            "manifest.json": "41b2f3577952f25c05e4f6336599865a3f4d111c6e5ad5f14b9ad1c4e55e2b66",
-            "outputs.json": "2689b461676d61258afa0c86338e62fc1af3fda9a3e691a2c60b06931d5fa423",
+            "manifest.json": "a1ab51810abbda3462a368d6e60abf454936d4d203f5c6f09508cde94947a49e",
+            "outputs.json": "df8906aadeee3bfeeb062ff1b581f23e6df4c4badfa03561036bba2bce7ee8d1",
+            "replica_events.parquet": "19f30ab84afe6a74ccd65be8c7825fd3aa0e3b71e35e3aa0195736a17460dd79",
             "requests.jsonl.zst": "e37ac702ebe83d842ebfc2e58077d2cee0c7820ab9c0fc100e792badba388640",
             "requests.parquet": "474332856012ef8b15a7a35a7d155f1cead233002571321eb1fa65f8b07f33dd",
             "run.toml": "323b5a70e96ba15f737b9319f338eee84549ed9140a69d60c9d07dffecf8811c",
-            "summary.json": "5f30eec7bab0e349b82d3a9814a54ef47e97bc59be2607671d71f40ad14e2fc5",
-            "ts_fleet.parquet": "4628296e7ad44cd668620c7c8edc7b94ff1e9e0faf1e1efbbaab7b2b3fc29190",
-            "ts_replica.parquet": "5f8ecb7f17f3c4f56ae0473c673036660ac9cf2601e1b4135389ba219f4287e5",
-            "ts_role.parquet": "159474fd580cedf66f956d33985d4fa1f56676b47a8c96775f6a24d690df1a86"
+            "summary.json": "b8531dc295af4859313bc3580cfad6cc31c5214e2c67ee86f548c01a1fafde08",
+            "ts_fleet.parquet": "a3214426b94dfc730e32f3ed94b50612beed9923f93e03e1cb1de813d53ecc76",
+            "ts_replica.parquet": "c9e47a42276a78b5e8ec5b8d365fb7c5fd167ea7b8bca8167c13c096bec91683",
+            "ts_role.parquet": "08f1447bdaced176e9a484d59d74018f8087b60af288b5d6f5b807ad9afe8667"
           }
         }
       }
@@ -1124,7 +1172,7 @@
       ]
     }
   },
-  "planner_binary_source": "b6f6362ac556aa58a143d6e9d44b766bca5e2bc2",
+  "planner_binary_source": "b501d607725841da63886e883b8afb06a184db37",
   "schema": "pp1-reference.v2",
-  "source": "b6f6362ac556aa58a143d6e9d44b766bca5e2bc2"
+  "source": "b501d607725841da63886e883b8afb06a184db37"
 }
