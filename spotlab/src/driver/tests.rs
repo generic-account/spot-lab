@@ -3340,7 +3340,15 @@ fn noticed_w1_early_drain_then_kill_repairs_once() {
     assert!(log.iter().any(|s| s == "on_ready:2@143"), "{log:?}");
 }
 
-// TODO(WP4 test port, B): round-3/4 SpotServe regressions and detection tests.
+// TODO(converge test port): tests_r3 holds availability round-3 tests (no SpotServe
+// scenarios; those live in tests_reshard.rs). It is built on the legacy instance-keyed
+// `Tracker` policy and is still unported. Uncovered: policy_gets_role_targets_at_construction,
+// refusals_probe_every_180_s_with_details, refusal_reasons, window_details_are_common_random_numbers,
+// set_timer_nan_and_fail_are_policy_errors, the drained_* lifecycle tests (isolated retirement,
+// same-t timer ordering, launch fencing, standby promotion, kill guards, legacy untracked),
+// note_rows_follow_their_action_rows, spot_share_*, deficit_integral_clips_and_floors,
+// event_digest_equal_across_used_pools, subwindow_*, daily_attribution_is_the_pre_r3_arithmetic,
+// avail_outputs_fixture_is_current.
 #[cfg(any())]
 #[path = "tests_r3.rs"]
 mod r3;

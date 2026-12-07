@@ -539,9 +539,9 @@ fn noticed_device_is_not_a_donor() {
 fn deficits_wait_for_the_kill_notification() {
     let mut fx = Fx { reqs: four_reqs(), ..fx2x4() };
     fx.detect_s = 3.0;
-    let (d, _) = run_pr(fx, &[(1, 5.0, spot_pool(), &[1], 0.0), (2, 6.0, spot_pool(), &[6], 30.0)], true, ReplaceAt::Notice);
+    let (d, calls) = run_pr(fx, &[(1, 5.0, spot_pool(), &[1], 0.0), (2, 6.0, spot_pool(), &[6], 30.0)], true, ReplaceAt::Notice);
     let at = |t: f64| d.insts.values().filter(|i| i.launched_s == t).count();
-    assert_eq!(at(6.0), 1, "{:?}", d.insts.values().map(|i| i.launched_s).collect::<Vec<_>>());
+    assert_eq!(at(6.0), 1, "{:?} {:?}", d.insts.values().map(|i| i.launched_s).collect::<Vec<_>>(), calls.lock().unwrap());
     assert_eq!(at(8.0), 1, "{:?}", d.insts.values().map(|i| i.launched_s).collect::<Vec<_>>());
     assert_no_dup_or_loss(&d);
 }
@@ -749,7 +749,8 @@ fn reshard_never_picks_noticed_donor() {
 /// the replica, at 5, `lead_zero = false`, naming both victims.
 #[test]
 fn tie_mixed_lead_loss_on_pp_replica() {
-    let mut fx = fixtures(2);
+    // A long request keeps the noticed replica's drain open until the deadline.
+    let mut fx = Fx { reqs: vec![(0.0, 64, 2000)], t_end: 200.0, ..fixtures(2) };
     fx.detect_s = 3.0;
     let script: Arc<KillScript> = Arc::new(
         [(EventId(1), (vec![InstanceId(1)], 2.0)), (EventId(2), (vec![InstanceId(0)], 0.0))].into_iter().collect(),
@@ -768,7 +769,7 @@ fn tie_mixed_lead_loss_on_pp_replica() {
             _ => None,
         })
         .collect();
-    assert_eq!(lost.len(), 1, "{lost:#?}");
+    assert_eq!(lost.len(), 1, "{:#?}", calls.lock().unwrap());
     let (t, l) = &lost[0];
     assert_eq!(*t, 5.0, "{l:?}");
     assert!(!l.lead_zero, "{l:?}");

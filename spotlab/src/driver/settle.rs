@@ -98,7 +98,8 @@ impl Driver {
             lead_zero,
             deferred,
             prev_state: i.state,
-            prev_noticed: i.noticed,
+            // A zero-lead kill's own notice (deadline = notice time) was never visible.
+            prev_noticed: if lead_zero { None } else { i.noticed },
             prev_standby: i.standby,
             prev_draining_since: i.draining_since,
             // Every non-Serving current replica with a seat on the victim, whatever the
