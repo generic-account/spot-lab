@@ -972,6 +972,8 @@ impl Driver {
     /// Runs to the stop condition (arch §6.2: max(t_end + refund horizon, resolution of all
     /// counted work), capped at `t_end + max_tail`).
     pub fn run(mut self) -> Result<RunOutput, String> {
+        // Livelock guard: external steps at one time without the clock advancing.
+        let (mut last_tx, mut same_t) = (f64::NEG_INFINITY, 0u64);
         loop {
             let t_ext = self.next_external();
             // PP starts are released by the external phase after tie-time
@@ -998,7 +1000,16 @@ impl Driver {
                 self.now = spotlab_core::max_time(self.now, o.time);
                 self.dispatch_engine(o)?;
             } else {
-                self.external_step(t_ext.expect("external time"))?;
+                let tx = t_ext.expect("external time");
+                if tx == last_tx {
+                    same_t += 1;
+                    if same_t > 100_000 {
+                        return Err(self.livelock_report(tx));
+                    }
+                } else {
+                    (last_tx, same_t) = (tx, 0);
+                }
+                self.external_step(tx)?;
             }
         }
         let sim_end = spotlab_core::max_time(self.now, self.tail_end());
@@ -1036,6 +1047,22 @@ impl Driver {
             self.rt_start_fence()?;
         }
         Ok(())
+    }
+
+    /// What keeps the run loop at `t` (the livelock guard's error).
+    fn livelock_report(&self, t: Time) -> String {
+        format!(
+            "driver livelock at t={t}: starts_due={} {} engine_pending_starts={} \
+             loss_due={:?} detected={} request_failures={} ext_head={:?} engine_next={:?}",
+            self.rt_starts_due(),
+            self.rt_debug_state(),
+            self.engine.has_pending_starts(),
+            self.loss_next_due(),
+            self.settle.detected.len(),
+            self.settle.request_failures.len(),
+            self.ext.first_key_value().map(|(k, _)| (k.0 .0, k.1)),
+            self.engine.next_queued_event_time(),
+        )
     }
 
     /// `Engine::step` with the external fence set first (spec §2(b) stepping rule 1).
