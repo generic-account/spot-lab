@@ -742,16 +742,36 @@ fn reshard_never_picks_noticed_donor() {
     assert_no_dup_or_loss(&d);
 }
 
+
+/// Spec §3.1 pinning test: a mixed-lead loss on a PP replica at one `t`. Member 1 is noticed at
+/// 3 (lead 2, deadline 5); member 0 dies with zero lead at 5 (`detect_s = 3`). Both die at 5:
+/// one cause, immediate because one victim had a positive lead: exactly one `ReplicaLost` for
+/// the replica, at 5, `lead_zero = false`, naming both victims.
 #[test]
-fn zz_diag_trace() {
-    let mut fx = fx2x4();
-    let script: Arc<KillScript> = Arc::new([(EventId(1), (vec![InstanceId(1)], 0.0))].into_iter().collect());
-    fx.events = vec![ev(1, 5.0, spot_pool(), 1.0)];
+fn tie_mixed_lead_loss_on_pp_replica() {
+    let mut fx = fixtures(2);
+    fx.detect_s = 3.0;
+    let script: Arc<KillScript> = Arc::new(
+        [(EventId(1), (vec![InstanceId(1)], 2.0)), (EventId(2), (vec![InstanceId(0)], 0.0))].into_iter().collect(),
+    );
+    fx.events = vec![ev(1, 3.0, spot_pool(), 1.0), ev(2, 5.0, spot_pool(), 1.0)];
     fx.victim = Some(Box::new(KillEvents(Arc::clone(&script))));
     fx.notice = Some(Arc::new(KillEvents(script)));
-    let (policy, log, _) = recorded(SpotServe::new(ReplaceAt::Kill), false);
-    let d = driver(fx, policy).run().unwrap().driver;
-    let tr: Vec<&String> =
-        d.trace.iter().filter(|s| !s.starts_with("flow_") && !s.starts_with("pass")).take(200).collect();
-    panic!("LOG {:#?}\nTRACE {:#?}\nEVENTS {:?}", log.lock().unwrap(), tr, events(&d));
+    let (policy, _, calls) = recorded(Script::new("noop"), false);
+    driver(fx, policy).run().unwrap();
+    let lost: Vec<(Time, ReplicaLost)> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            Call::Lost { t, lost } if lost.failed_execution.is_some() => Some((*t, lost.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lost.len(), 1, "{lost:#?}");
+    let (t, l) = &lost[0];
+    assert_eq!(*t, 5.0, "{l:?}");
+    assert!(!l.lead_zero, "{l:?}");
+    assert_eq!(l.detect_at, 5.0, "{l:?}");
+    assert_eq!(loss_subject(l), "0,1", "{l:?}");
 }
