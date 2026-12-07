@@ -63,11 +63,93 @@ struct Landing {
     leader: String,
 }
 
+/// A set of node positions as a bitset: ascending iteration, O(1)
+/// insert/remove and word-at-a-time scans for resident runs.
+#[derive(Debug, Clone, Default)]
+struct PosSet {
+    words: Vec<u64>,
+    len: u32,
+}
+
+impl PosSet {
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn insert(&mut self, pos: u32) -> bool {
+        let i = (pos / 64) as usize;
+        if i >= self.words.len() {
+            self.words.resize(i + 1, 0);
+        }
+        let bit = 1u64 << (pos % 64);
+        let new = self.words[i] & bit == 0;
+        self.words[i] |= bit;
+        self.len += u32::from(new);
+        new
+    }
+
+    fn remove(&mut self, pos: u32) -> bool {
+        let Some(word) = self.words.get_mut((pos / 64) as usize) else {
+            return false;
+        };
+        let bit = 1u64 << (pos % 64);
+        let had = *word & bit != 0;
+        *word &= !bit;
+        self.len -= u32::from(had);
+        had
+    }
+
+    /// The first position at or after `start` that is absent, capped at
+    /// `limit` (`start` when `start >= limit`).
+    fn run_end(&self, start: u32, limit: u32) -> u32 {
+        if start >= limit {
+            return start;
+        }
+        let mut i = (start / 64) as usize;
+        // Treat the bits below `start` in its word as present.
+        let mut word = self.words.get(i).copied().unwrap_or(0) | ((1u64 << (start % 64)) - 1);
+        loop {
+            if word != u64::MAX {
+                let end = i as u32 * 64 + (!word).trailing_zeros();
+                return end.min(limit);
+            }
+            i += 1;
+            if i as u32 * 64 >= limit {
+                return limit;
+            }
+            word = self.words.get(i).copied().unwrap_or(0);
+        }
+    }
+
+    /// Ascending positions.
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.words.iter().enumerate().flat_map(|(i, &word)| {
+            let mut rest = word;
+            std::iter::from_fn(move || {
+                (rest != 0).then(|| {
+                    let bit = rest.trailing_zeros();
+                    rest &= rest - 1;
+                    i as u32 * 64 + bit
+                })
+            })
+        })
+    }
+
+    /// Remove and return (ascending) every position at or after `k`.
+    fn split_off(&mut self, k: u32) -> Vec<u32> {
+        let tail: Vec<u32> = self.iter().skip_while(|&pos| pos < k).collect();
+        for &pos in &tail {
+            self.remove(pos);
+        }
+        tail
+    }
+}
+
 /// One worker's view of one node.
 #[derive(Debug, Clone, Default)]
 struct HbmState {
     /// Published positions. Eviction can leave holes within the node.
-    resident: BTreeSet<u32>,
+    resident: PosSet,
     /// Request ends, used to maintain paths during radix compaction.
     refs: BTreeMap<u32, u32>,
     /// Ranges reserved for promotions in flight.
@@ -82,14 +164,7 @@ impl HbmState {
     }
 
     fn resident_end(&self, start: u32, limit: u32) -> u32 {
-        let mut end = start;
-        for &pos in self.resident.range(start..limit) {
-            if pos != end {
-                break;
-            }
-            end += 1;
-        }
-        end
+        self.resident.run_end(start, limit)
     }
 
     /// The landing range covering the first nonresident position, if any.
@@ -1229,7 +1304,7 @@ impl Radix {
         let workers: Vec<WorkerId> = self.nodes[node as usize].hbm.keys().copied().collect();
         for w in workers {
             let mut head = self.nodes[node as usize].hbm.remove(&w).unwrap();
-            let tail_positions = head.resident.split_off(&k);
+            let tail_positions = head.resident.split_off(k);
             let mut tail_state = HbmState::default();
             for pos in tail_positions {
                 let hash = self.nodes[tail as usize].hashes[(pos - k) as usize];
@@ -1488,7 +1563,7 @@ impl Radix {
             self.nodes[gc as usize].parent = Some(node);
         }
         for (&w, hc) in &cn.hbm {
-            for &pos in &hc.resident {
+            for pos in hc.resident.iter() {
                 let block = self.wm(w).cached.get_mut(&cn.hashes[pos as usize]).unwrap();
                 block.node = node;
                 block.pos = k + pos;
@@ -1500,8 +1575,9 @@ impl Radix {
         n.outlook = outlook;
         for (w, hc) in cn.hbm.drain() {
             let hp = n.hbm.entry(w).or_default();
-            hp.resident
-                .extend(hc.resident.into_iter().map(|pos| k + pos));
+            for pos in hc.resident.iter() {
+                hp.resident.insert(k + pos);
+            }
             let child_refs: u32 = hc.refs.values().sum();
             if child_refs > 0 {
                 let e = hp.refs.get_mut(&k).unwrap();
@@ -2225,7 +2301,7 @@ impl Radix {
             let CachedBlock { node, pos, .. } = block.remove();
             let n = &mut self.nodes[node as usize];
             let h = n.hbm.get_mut(&w).unwrap();
-            h.resident.remove(&pos);
+            h.resident.remove(pos);
             if h.is_empty() {
                 n.hbm.remove(&w);
             }
@@ -2454,7 +2530,7 @@ impl Radix {
                 let entries: Vec<_> = node.hbm[&w]
                     .resident
                     .iter()
-                    .map(|&pos| (node.hashes[pos as usize], node.outlook_key_at(pos).0))
+                    .map(|pos| (node.hashes[pos as usize], node.outlook_key_at(pos).0))
                     .collect();
                 let m = self.wm(w);
                 for (hash, key) in entries {
@@ -3246,6 +3322,45 @@ impl Radix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `PosSet` behaves as the `BTreeSet<u32>` it replaced.
+    #[test]
+    fn pos_set_matches_btree_set() {
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |m: u32| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % u64::from(m)) as u32
+        };
+        let mut set = PosSet::default();
+        let mut reference = BTreeSet::new();
+        for step in 0..20_000 {
+            let pos = next(300);
+            match next(4) {
+                0 | 1 => assert_eq!(set.insert(pos), reference.insert(pos)),
+                2 => assert_eq!(set.remove(pos), reference.remove(&pos)),
+                _ => {
+                    let limit = pos + next(200);
+                    let mut end = pos;
+                    for &p in reference.range(pos..limit) {
+                        if p != end {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    assert_eq!(set.run_end(pos, limit), end, "run_end({pos}, {limit})");
+                }
+            }
+            if step % 997 == 0 {
+                let k = next(300);
+                let want: Vec<u32> = reference.split_off(&k).into_iter().collect();
+                assert_eq!(set.split_off(k), want);
+            }
+            assert_eq!(set.is_empty(), reference.is_empty());
+            assert!(set.iter().eq(reference.iter().copied()));
+        }
+    }
 
     fn radix() -> Radix {
         // 100 B per token, 16-token blocks: 1600 B per block.
