@@ -94,7 +94,9 @@ pub fn count_bucket(x: u64) -> usize {
 }
 
 pub fn kv_bucket(x: f64) -> usize {
-    (0..10).rev().find(|&i| x >= KV_EDGES[i]).unwrap_or(0)
+    // The last i < 10 with x ≥ KV_EDGES[i], else 0 (x < 0 or NaN): the edges are increasing,
+    // so that is the number of KV_EDGES[1..10] that are ≤ x.
+    KV_EDGES[1..10].partition_point(|&e| e <= x)
 }
 
 /// One series' interval grid: boundaries `k·dt` plus the cut points `t_warm`, `t_end`.
@@ -1082,5 +1084,27 @@ mod tests {
             let want = COUNT_EDGES.iter().rposition(|&e| x >= e).unwrap_or(0);
             assert_eq!(count_bucket(x), want, "{x}");
         }
+    }
+
+    /// The binary-search `kv_bucket` and the slice-keyed `bin` equal the scans they replaced.
+    #[test]
+    fn outputs_kv_bucket_and_bin_match_reference() {
+        let reference = |x: f64| (0..10).rev().find(|&i| x >= KV_EDGES[i]).unwrap_or(0);
+        let mut xs = vec![f64::NAN, f64::NEG_INFINITY, f64::INFINITY, -1.0, -0.0, 0.0, 1.0, 1.5];
+        for &e in &KV_EDGES {
+            xs.extend([e, e.next_down(), e.next_up()]);
+        }
+        xs.extend((0..=1000).map(|i| i as f64 / 1000.0));
+        xs.extend((0..=37).map(|i| i as f64 / 37.0));
+        for x in xs {
+            assert_eq!(kv_bucket(x), reference(x), "x = {x:?}");
+        }
+        let iv = [(0.0, 10.0), (10.0, 20.0), (20.0, 25.0)];
+        let want = [None, Some(0), Some(0), Some(1), Some(1), Some(2), Some(2), None];
+        for (t, w) in [-1.0, 0.0, 5.0, 10.0, 19.999, 20.0, 25.0, 25.1].into_iter().zip(want) {
+            assert_eq!(bin(&iv, |&r| r, t), w, "t = {t}");
+            assert_eq!(bin_slice(&iv, t), w, "t = {t}");
+        }
+        assert_eq!(bin_slice(&[], 1.0), None);
     }
 }
