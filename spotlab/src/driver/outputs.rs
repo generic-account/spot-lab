@@ -1139,8 +1139,7 @@ mod readout_tests {
     }
 }
 
-// TODO(WP4 test port, B/C): uses the driver test fixtures (`driver::tests`), gated with them.
-#[cfg(any())]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::driver::{tests::run_partial_migration, FlowRec};

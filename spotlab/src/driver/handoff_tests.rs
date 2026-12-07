@@ -519,15 +519,27 @@ struct EstProbe {
     log: Arc<Mutex<Vec<(String, f64, u64)>>>,
 }
 
-impl spotlab_core::legacy::RecoveryPolicy for EstProbe {
+/// The first leader worker of the first execution with a member slot on `inst`.
+fn inst_worker(ctx: &dyn spotlab_core::Ctx, inst: InstanceId) -> spotlab_core::WorkerRef {
+    let key = ctx.instance_replicas(inst)[0];
+    ctx.workers(key.replica)[0]
+}
+
+impl spotlab_core::RecoveryPolicy for EstProbe {
     fn name(&self) -> &'static str {
         "est_probe"
     }
-    fn on_notice(&mut self, ctx: &mut dyn spotlab_core::legacy::Ctx, inst: InstanceId, _: f64) {
+    fn on_member_notice(
+        &mut self,
+        ctx: &mut dyn spotlab_core::Ctx,
+        _: Option<spotlab_core::ExecutionKey>,
+        inst: InstanceId,
+        _: f64,
+    ) {
         use spotlab_core::Endpoint;
-        let src = ctx.workers(inst)[0];
+        let src = inst_worker(&*ctx, inst);
         let other = ctx.instances().into_iter().find(|v| v.id != inst).unwrap().id;
-        let dst = ctx.workers(other)[0];
+        let dst = inst_worker(&*ctx, other);
         let r = ctx
             .worker_requests(src)
             .into_iter()
@@ -545,7 +557,7 @@ impl spotlab_core::legacy::RecoveryPolicy for EstProbe {
         self.log.lock().unwrap().push(("flow_i".into(), i, bytes));
         ctx.migrate(&r.id, dst);
     }
-    fn on_migration(&mut self, _: &mut dyn spotlab_core::legacy::Ctx, ev: &spotlab_core::MigrationReport) {
+    fn on_migration(&mut self, _: &mut dyn spotlab_core::Ctx, ev: &spotlab_core::MigrationReport) {
         let row = match ev.kind {
             spotlab_core::MigrationKind::Frozen { t, bytes, .. } => ("frozen".into(), t, bytes),
             spotlab_core::MigrationKind::Completed { t } => ("completed".into(), t, 0),
@@ -553,8 +565,6 @@ impl spotlab_core::legacy::RecoveryPolicy for EstProbe {
         };
         self.log.lock().unwrap().push(row);
     }
-    fn on_kill(&mut self, _: &mut dyn spotlab_core::legacy::Ctx, _: InstanceId, _: &[spotlab_core::RequestId], _: bool) {}
-    fn on_ready(&mut self, _: &mut dyn spotlab_core::legacy::Ctx, _: InstanceId) {}
 }
 
 /// Runs [`EstProbe`] on `ty` and returns (estimate scaled to the frozen bytes + setup, actual
@@ -734,28 +744,30 @@ fn hybrid_policies_reject_concurrent_copies_per_source() {
 // ---------------------------------------------------------------------------------------------
 // availability.md §3.5.4 test 3: a P/D drain completes only after its hand-offs
 
-/// Drains the lowest-id prefill instance at timer 1 and terminates it on `on_drained`.
+/// Drains the lowest-id prefill replica at timer 1 and terminates its instance on
+/// `on_replica_drained`.
 struct DrainPrefill {
     log: Arc<Mutex<Vec<(InstanceId, f64)>>>,
+    drained: Option<(spotlab_core::ExecutionKey, InstanceId)>,
 }
 
-impl spotlab_core::legacy::RecoveryPolicy for DrainPrefill {
+impl spotlab_core::RecoveryPolicy for DrainPrefill {
     fn name(&self) -> &'static str {
         "drain_prefill"
     }
-    fn on_notice(&mut self, _: &mut dyn spotlab_core::legacy::Ctx, _: InstanceId, _: f64) {}
-    fn on_kill(&mut self, _: &mut dyn spotlab_core::legacy::Ctx, _: InstanceId, _: &[spotlab_core::RequestId], _: bool) {}
-    fn on_ready(&mut self, _: &mut dyn spotlab_core::legacy::Ctx, _: InstanceId) {}
-    fn on_timer(&mut self, ctx: &mut dyn spotlab_core::legacy::Ctx, _: u64) {
+    fn on_member_notice(&mut self, _: &mut dyn spotlab_core::Ctx, _: Option<spotlab_core::ExecutionKey>, _: InstanceId, _: f64) {}
+    fn on_timer(&mut self, ctx: &mut dyn spotlab_core::Ctx, _: u64) {
         let p = ctx.instances().into_iter().find(|v| v.slot.key_ns.role() == Role::Prefill).unwrap();
-        ctx.drain(p.id);
+        // converge: drain is replica-keyed; a P/D prefill instance hosts one replica here.
+        let key = ctx.instance_replicas(p.id)[0];
+        self.drained = Some((key, p.id));
+        ctx.drain_replica(key);
     }
-    fn on_drained(&mut self, ctx: &mut dyn spotlab_core::legacy::Ctx, inst: InstanceId) {
+    fn on_replica_drained(&mut self, ctx: &mut dyn spotlab_core::Ctx, key: spotlab_core::ExecutionKey) {
+        let (k, inst) = self.drained.expect("drained only after a drain");
+        assert_eq!(k.replica, key.replica);
         self.log.lock().unwrap().push((inst, ctx.now()));
         ctx.terminate(inst);
-    }
-    fn wants_drained(&self) -> bool {
-        true
     }
 }
 
@@ -768,8 +780,7 @@ fn pd_drain_completes_after_in_flight_handoffs() {
     let s = Setup { nic_gbps: 5.0, protocol: "ip", n: 60, input: 4000, dt: 0.2, prefill: (4, 0.0), env: NONE };
     let (mut d, _) = build(&dir, &s);
     let log = Arc::new(Mutex::new(Vec::new()));
-    d.policy = Some(Box::new(DrainPrefill { log: log.clone() }));
-    d.wants_drained = true;
+    d.policy = Some(Box::new(DrainPrefill { log: log.clone(), drained: None }));
     let t_drain = 3.0;
     d.ext_push(t_drain, super::C_TIMER, 0, super::Ext::Timer { tag: 1, subject: None });
     let d = d.run().unwrap().driver;

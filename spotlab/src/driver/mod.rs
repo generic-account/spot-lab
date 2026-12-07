@@ -61,8 +61,7 @@ pub mod record;
 
 #[cfg(test)]
 mod tests;
-// TODO(WP4 test port, C): gated until ported to the replica-keyed `RecoveryPolicy`.
-#[cfg(any())]
+#[cfg(test)]
 mod handoff_tests;
 
 use std::cmp::Ordering;
