@@ -66,7 +66,7 @@ SLO definitions. FP8 variants have separate figures,
 and absolute simulated costs are labeled vLLM 0.32-class.
 
 Each figure writes a PDF, PNG, plotted-data CSV, and provenance JSON. Standard/full
-v1 outputs supply request and interval evidence. Legacy request records are
+outputs (v3; v1 and v2 directories still read) supply request and interval evidence. Legacy request records are
 converted when available, and report estimators can still use legacy summaries.
 Unavailable panels are marked insufficient. The checked-in smoke input is
 `analysis/tests/fixtures/outputs_v1/runs`.

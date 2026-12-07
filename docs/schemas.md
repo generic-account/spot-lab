@@ -1268,7 +1268,7 @@ Legacy `[runs].artifacts` (§6.4) is unchanged and orthogonal to the level.
 | flows `class` | `wl rec handoff` |
 | flows `outcome` | `delivered cancelled source_killed destination_killed` |
 | actions `kind` | `mig_begin mig_frozen mig_delivered mig_aborted mig_refused evict_request reroute resubmit policy_action` |
-| actions `action` | `drain kill_workers terminate launch promote resubmit drop timer migrate cancel_migration evict` (the `ctx::Action` variants, snake_case) |
+| actions `action` | `terminate launch resubmit drop timer migrate cancel_migration evict reconfigure drain_replica kill_workers` (the `ctx::Action` variants, snake_case; `launch` includes `launch_standby`). Pre-convergence directories may also hold `drain promote reconfigure_pp assign_pp_standby` |
 | actions `reason` | `no_capacity precondition source_killed dest_killed finished preempted cancelled policy` (`AbortReason::as_str`), or `notice` for re-routes |
 
 **`slo_fail_{L}` bitmask** (u8; computed in f64 by the simulator; authoritative at boundaries):
@@ -1372,7 +1372,7 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `src` | dict | no | - | source endpoint (`external:weights`, `instance:<id>`) |
 | `dst` | dict | no | - | destination endpoint |
 | `instance` | u64 | yes | - | owning instance (hand-offs: source instance) |
-| `worker` | u32 | yes | - | leader worker (weight loads: the replica being loaded; hand-offs: destination) |
+| `worker` | u32 | yes | - | leader worker (hand-offs: destination; null for weight loads, whose worker exists only from the join) |
 | `src_worker` | u32 | yes | - | hand-offs: source leader worker |
 | `dst_instance` | u64 | yes | - | hand-offs: destination instance |
 | `copy` | u32 | yes | - | hand-offs: request copy index |
