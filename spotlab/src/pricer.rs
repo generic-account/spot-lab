@@ -3,6 +3,9 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Mutex;
+
+use rustc_hash::FxHashMap;
 
 use aisim_core::perfmodel::engine::runtime::{Engine, IterationDispatch, PassReport};
 use aisim_core::{ForwardPassMetrics, ScheduledRequestMetrics};
@@ -13,6 +16,47 @@ pub struct AisimPricer {
     engine: Engine,
     dispatch: IterationDispatch,
     cp: Option<AtomicCpCounters>,
+    memo: Mutex<PassMemo>,
+}
+
+/// One rank of a [`PassMemo`] key: every field of the encoded
+/// [`ScheduledRequestMetrics`] that [`AisimPricer::encode_rank`] sets (the
+/// five token aggregates) plus the bits of both variance floats. Every other
+/// field of the encoded [`ForwardPassMetrics`] is its default and `dp_rank`
+/// is the rank's position in the key, so equal keys are equal AISim queries.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MemoRank([u32; 5], u64, u64);
+
+impl MemoRank {
+    fn of(m: &ScheduledRequestMetrics) -> Self {
+        Self(
+            [
+                m.num_prefill_requests,
+                m.sum_prefill_tokens,
+                m.sum_prefill_kv_tokens,
+                m.num_decode_requests,
+                m.sum_decode_kv_tokens,
+            ],
+            m.var_prefill_length.to_bits(),
+            m.var_decode_kv_tokens.to_bits(),
+        )
+    }
+}
+
+/// Entries a [`PassMemo`] keeps before it clears: 7/8 of 2^20, so the table
+/// never grows past 2^20 buckets (about 70 MiB with single-rank keys).
+const PASS_MEMO_CAPACITY: usize = 917_504;
+
+/// Exact memo of non-CP passes: encoded per-rank aggregates to AISim's
+/// milliseconds. AISim's forward-pass pricing is a pure function of the
+/// metrics (the engine is immutable; its own rank memo relies on the same
+/// purity), so a hit returns the bits a call would. Only `Ok` results are
+/// kept. CP pricers bypass it: they record per-pass counters.
+#[derive(Default)]
+struct PassMemo {
+    map: FxHashMap<Box<[MemoRank]>, f64>,
+    /// The key being looked up, reused across calls.
+    scratch: Vec<MemoRank>,
 }
 
 #[derive(Default)]
@@ -98,6 +142,7 @@ impl AisimPricer {
             engine,
             dispatch,
             cp: None,
+            memo: Mutex::default(),
         })
     }
 
@@ -323,7 +368,41 @@ impl AisimPricer {
     }
 
     /// Milliseconds for the ranks, as AISim returns them (rank maximum).
+    /// Non-CP passes go through the exact [`PassMemo`].
     pub fn price_ms(&self, ranks: &[RankBatch]) -> Result<f64, String> {
+        if self.cp.is_some() {
+            return self.price_ms_uncached(ranks);
+        }
+        // An encoding error (or a poisoned lock) takes the uncached path,
+        // which reports it exactly as before.
+        let Ok(mut memo) = self.memo.lock() else {
+            return self.price_ms_uncached(ranks);
+        };
+        let PassMemo { map, scratch } = &mut *memo;
+        scratch.clear();
+        for rank in ranks {
+            let Ok(m) = Self::encode_rank(rank, self.dispatch, false) else {
+                drop(memo);
+                return self.price_ms_uncached(ranks);
+            };
+            scratch.push(MemoRank::of(&m.scheduled_requests));
+        }
+        if let Some(&ms) = map.get(scratch.as_slice()) {
+            return Ok(ms);
+        }
+        let key: Box<[MemoRank]> = scratch.as_slice().into();
+        drop(memo);
+        let ms = self.price_ms_uncached(ranks)?;
+        if let Ok(mut memo) = self.memo.lock() {
+            if memo.map.len() >= PASS_MEMO_CAPACITY {
+                memo.map.clear();
+            }
+            memo.map.insert(key, ms);
+        }
+        Ok(ms)
+    }
+
+    fn price_ms_uncached(&self, ranks: &[RankBatch]) -> Result<f64, String> {
         let metrics = self.encode_ranks(ranks)?;
         if let Some(counters) = &self.cp {
             let report = self
@@ -705,6 +784,36 @@ mod tests {
         };
         assert!(p.encode(&bad).is_err(), "rows > contexts x verify width");
         assert_eq!(p.verify_width(), Some(1));
+    }
+
+    /// The pass memo returns the uncached bits, keys on rank order, and
+    /// keeps only `Ok` results.
+    #[test]
+    fn pass_memo_is_exact() {
+        let Some(p) = pricer() else {
+            eprintln!("skipped: SPOTLAB_TEST_SPEC / SPOTLAB_TEST_SYSTEMS unset");
+            return;
+        };
+        let decode = RankBatch {
+            num_decode_requests: 2,
+            sum_decode_kv_tokens: 800 + 1201,
+            decode_contexts: vec![800, 1201],
+            ..Default::default()
+        };
+        let ranks = [decode.clone(), RankBatch::default()];
+        let swapped = [RankBatch::default(), decode.clone()];
+        for rs in [&ranks[..], &swapped[..], std::slice::from_ref(&decode)] {
+            let cold = p.price_ms_uncached(rs).unwrap();
+            assert_eq!(p.price_ms(rs).unwrap().to_bits(), cold.to_bits());
+            assert_eq!(p.price_ms(rs).unwrap().to_bits(), cold.to_bits());
+        }
+        assert_eq!(p.memo.lock().unwrap().map.len(), 3);
+        let bad = RankBatch {
+            num_decode_requests: 5,
+            ..decode
+        };
+        assert!(p.price_ms(std::slice::from_ref(&bad)).is_err());
+        assert_eq!(p.memo.lock().unwrap().map.len(), 3);
     }
 
     /// Patch 2b: a DP-attention pass hands AISim one metrics entry per rank,

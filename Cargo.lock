@@ -2056,6 +2056,7 @@ dependencies = [
  "arrow-schema",
  "inference-lab",
  "parquet",
+ "rustc-hash",
  "serde",
  "serde_json",
  "sha2",
