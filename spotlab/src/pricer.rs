@@ -36,6 +36,12 @@ const PASS_MEMO_CAPACITY: usize = 917_504;
 /// metrics (the engine is immutable; its own rank memo relies on the same
 /// purity), so a hit returns the bits a call would. Only `Ok` results are
 /// kept. CP pricers bypass it: they record per-pass counters.
+///
+/// Limitation: a hit does not call AISim, so it does not note AISim's
+/// empirical-provenance tier the way AISim's own rank memo does on its hits.
+/// After a hit, [`Engine::last_provenance`] reflects only the passes that
+/// missed. Nothing in SpotLab reads provenance today; a caller that needs it
+/// per pass must price through the engine directly.
 #[derive(Default)]
 struct PassMemo {
     map: FxHashMap<Box<[RankAggregates]>, f64>,
@@ -160,6 +166,8 @@ impl AisimPricer {
         self.dispatch
     }
 
+    /// The AISim engine. Its provenance accumulator misses passes answered by
+    /// the [`PassMemo`] (see there).
     pub fn engine(&self) -> &Engine {
         &self.engine
     }
