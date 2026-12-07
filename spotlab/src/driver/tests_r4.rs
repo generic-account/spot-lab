@@ -203,6 +203,13 @@ fn legacy_params() -> OpfParams {
     OpfParams::default()
 }
 
+/// Position of the policy's loss callback for the kill `kill:{id}` (the legacy `on_kill:{id}`;
+/// v3 traces `on_replica_lost:*` after the kill).
+fn loss_callback(trace: &[String], id: u64) -> usize {
+    let kill = pos(trace, &format!("kill:{id}"));
+    kill + trace[kill..].iter().position(|e| e.starts_with("on_replica_lost:")).unwrap_or_else(|| panic!("no loss callback after kill:{id}: {trace:#?}"))
+}
+
 /// Tests 1–3 and 18. The kill occurs at 15 while the obligation awaits its timer at 40.
 #[test]
 fn opf_notice_retry_survives_kill() {
@@ -407,7 +414,8 @@ fn check_abandoned(lead: Time) {
     );
     assert!(bill(&d, 2).refunded > 0.0);
     assert!(recovery_rows(&d, 2).is_empty());
-    assert!(d.trace.iter().any(|e| e == "on_kill:2"));
+    // The pre-spin's kill reaches the policy (legacy `on_kill:2`).
+    loss_callback(&d.trace, 2);
     let close = d
         .instance_events()
         .iter()
@@ -441,7 +449,10 @@ fn opf_committed_spot_has_ordinary_recovery() {
         hedge(),
     );
     assert_eq!(launch_rows(&d), [(1, 10.0), (2, 30.0), (3, 50.0)]);
-    assert_eq!(recovery_rows(&d, 2), [("notice", "launched", 50.0)]);
+    // converge: 2 is still initializing in the replica when noticed, so the notice ends that
+    // rebuild (StartupNotice); the loss (spec §3.1 Phase 5a) precedes the notice (5c) and the
+    // recovery is labelled "kill"; the launch time is unchanged.
+    assert_eq!(recovery_rows(&d, 2), [("kill", "launched", 50.0)]);
     assert_eq!(
         d.insts[&InstanceId(1)].end,
         Some((43.0, EndKind::UserTerminate))
@@ -689,7 +700,8 @@ fn opf_interruption_of_serving_or_prespin_fallback() {
         assert_eq!(d.instances().filter(|i| i.alive()).count(), 1);
         let rows = recovery_rows(&d, 1);
         if t < 30.0 {
-            assert!(pos(&d.trace, "on_notice:1") < pos(&d.trace, "timer:0"));
+            // The first probe (legacy `timer:0`; TagAlloc tags start at 1).
+            assert!(pos(&d.trace, "on_notice:1") < pos(&d.trace, "timer:1"));
             assert_eq!(rows, [("notice", "launched", t)]);
         } else {
             assert_eq!(rows, [("notice", "adopted", t)]);
@@ -753,8 +765,10 @@ fn opf_legacy_same_time_retry_order_preserves_subjects() {
         .unwrap()
         .driver;
     assert_eq!(launch_rows(&d), [(2, 20.0), (3, 20.0)]);
-    assert!(pos(&d.trace, "timer:0") < pos(&d.trace, "launch:2"));
-    assert!(pos(&d.trace, "launch:2") < pos(&d.trace, "timer:1"));
+    // Legacy `timer:0` / `timer:1` (TagAlloc tags start at 1): the active retry, then the
+    // standby retry.
+    assert!(pos(&d.trace, "timer:1") < pos(&d.trace, "launch:2"));
+    assert!(pos(&d.trace, "launch:2") < pos(&d.trace, "timer:2"));
     assert_eq!(d.insts[&InstanceId(2)].cause_instance, Some(InstanceId(0)));
     assert_eq!(d.insts[&InstanceId(3)].cause_instance, Some(InstanceId(1)));
     assert!(!d.insts[&InstanceId(2)].standby && d.insts[&InstanceId(3)].standby);
@@ -793,11 +807,11 @@ fn opf_same_time_fallback_interruption_wins_over_commit() {
         assert!(d.insts[&InstanceId(1)].draining_since.is_none());
         assert_eq!(bill(&d, 1), bill(&baseline, 1));
         let cb = if lead > 0.0 {
-            "on_notice:1"
+            pos(&d.trace, "on_notice:1")
         } else {
-            "on_kill:1"
+            loss_callback(&d.trace, 1)
         };
-        assert!(pos(&d.trace, "on_ready:2") < pos(&d.trace, cb));
+        assert!(pos(&d.trace, "on_ready:2") < cb);
     }
 }
 
@@ -984,7 +998,8 @@ fn opf_simultaneous_fallback_kill_and_prespin_notice() {
     assert_eq!(launch_rows(&d), [(1, 10.0), (2, 30.0), (3, 31.0)]);
     assert_eq!(recovery_rows(&d, 1), [("kill", "launched", 31.0)]);
     assert!(recovery_rows(&d, 2).is_empty());
-    assert!(!d.trace.iter().any(|s| s == "timer:1"));
+    // Only the first probe fires (legacy `timer:0`; TagAlloc tags start at 1).
+    assert!(!d.trace.iter().any(|s| s == "timer:2"));
     assert_eq!(
         d.insts[&InstanceId(2)].end,
         Some((151.0, EndKind::ProviderKill))

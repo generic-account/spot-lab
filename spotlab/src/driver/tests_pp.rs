@@ -663,9 +663,15 @@ fn new_replica_launches_all_slots_with_one_retry_and_coordinated_init() {
     let mut fx = fixtures(2);
     fx.fleet.clear();
     fx.availability = Some(Box::new(RefuseUntil(4.0)));
-    let (d, log) = scenario(fx, None, &[], vec![(0.0, Command::Plans(vec![plan(ReplicaTarget::New, vec![launch(), launch()])]))]);
+    // converge: both launches are refused until 4 and the policy owns the retry (the driver
+    // never re-launches): the scripted policy plans the new replica again at the `until`.
+    let (d, log) = scenario(fx, None, &[], vec![
+        (0.0, Command::Plans(vec![plan(ReplicaTarget::New, vec![launch(), launch()])])),
+        (4.0, Command::Plans(vec![plan(ReplicaTarget::Existing(key(0)), vec![launch(), launch()])])),
+    ]);
     let d = d.run().unwrap().driver;
-    assert_eq!(log.lock().unwrap().ready, vec![(13.0, key(0))]);
+    let ready: Vec<_> = log.lock().unwrap().ready.iter().map(|(t, k)| (*t, k.replica)).collect();
+    assert_eq!(ready, vec![(13.0, key(0).replica)]);
     assert_eq!(d.insts.len(), 2);
     assert_eq!(d.events.iter().filter(|e| e.kind == "launch_unavailable").count(), 2);
     assert!(d.insts.values().all(|i| i.running_s == Some(4.0) && i.ready_s == Some(13.0)));
