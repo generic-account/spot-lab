@@ -548,7 +548,9 @@ impl Driver {
                 if r.role != plan.role {
                     return Err(InvalidPlan);
                 }
-                if r.authorized || (r.state == ReplicaState::Serving && !r.draining) {
+                // v3 `WhenStopped` plans on a serving replica are staged (its seats reserved,
+                // authorized when it stops), as for a draining one; legacy PP plans conflict.
+                if r.authorized || (r.state == ReplicaState::Serving && !r.draining && !v3) {
                     return Err(Conflict);
                 }
                 if r.layout != target.layout {
@@ -894,7 +896,18 @@ impl Driver {
         if !self.rt_current(key) {
             return Ok(());
         }
-        let members: Vec<InstanceId> = self.replica(key).slots.iter().filter_map(|s| s.occupant).collect();
+        // Only members actually on their instance (installed, attached or loading): a
+        // PendingLaunch reservation of a plan just issued has no workers to kill.
+        let members: Vec<InstanceId> = self
+            .replica(key)
+            .slots
+            .iter()
+            .filter_map(|s| {
+                let id = s.occupant?;
+                let installed = self.rt.member_to_execs.get(&id).is_some_and(|e| e.contains(&key));
+                (installed || s.attached || s.loading || s.loaded).then_some(id)
+            })
+            .collect();
         self.rt_invalidate(key, Some(PpRetirement::PolicyKillWorkers))?;
         let now = self.now;
         for id in members {
@@ -1253,6 +1266,7 @@ impl Driver {
         !self.rt.loads.is_empty()
             || self.rt_activation_due()
             || self.engine.has_pending_starts()
+            || self.pp_entry_submit_due()
             || self.rt_txn_due()
     }
 

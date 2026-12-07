@@ -8,7 +8,7 @@ use crate::driver::{instances::{Inst, MemberKey}, LoadKind, LoadPlan, LoadReadin
 impl WeightLoad {
     /// The weight-load plan of `members` (replicas bound to one stage of one layout) on
     /// `inst`'s node, for every width: a local reload from a confirmed checkpoint
-    /// (`local_rate`, no flow), else `fetches` flows (one per bound replica when streaming,
+    /// (`local_rate`, no flow), else `fetches` flows (one per packed replica when streaming,
     /// one shared fetch for download-then-deserialize) from `source` (a re-shard donor) or the
     /// weight source, then deserialization.
     pub(in crate::driver) fn member_plan(
@@ -27,7 +27,9 @@ impl WeightLoad {
                 Some(rate) if source.is_none() => (Vec::new(), bytes as f64 / rate.min(deserialize_rate)),
                 _ if bytes == 0 => (Vec::new(), deser_s),
                 _ => {
-                    let n = (fetches.max(1) as usize).min(members.len().max(1));
+                    // The instance's whole fetch set (k copies when streaming), as configured: a packed
+                    // instance's members bind together at launch, so this load is the instance's.
+                    let n = fetches.max(1) as usize;
                     let src = source.unwrap_or_else(|| Endpoint::External(WEIGHT_SOURCE.into()));
                     let stages = (0..n)
                         .map(|_| LoadStage {

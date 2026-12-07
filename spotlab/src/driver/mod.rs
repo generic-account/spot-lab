@@ -907,10 +907,22 @@ impl Driver {
         m(self.rt_next_external_excluding_starts());
         m(self.ext.keys().next().map(|k| k.0 .0));
         if self.gate_open() {
-            m(self.buf.next_due());
+            // A PP entry pool submits at the start fence (Phase 8): due work there is a start.
+            let due = self.buf.next_due();
+            m(if self.pp_entry() { due.filter(|&d| d > self.now) } else { due });
         }
         m(self.buf.next_timeout());
         t.map(|x| spotlab_core::max_time(x, self.now))
+    }
+
+    /// The entry pool is a PP role's: its pending requests submit in Phase 8.
+    fn pp_entry(&self) -> bool {
+        self.p.roles.iter().any(|role| role.il_pool == self.engine.entry_pool() && role.pp.is_some())
+    }
+
+    /// Buffered work a PP entry pool submits at the start fence now.
+    pub(super) fn pp_entry_submit_due(&self) -> bool {
+        self.pp_entry() && self.gate_open() && self.buf.next_due().is_some_and(|d| d <= self.now)
     }
 
     /// Whether a role's IL pool has a worker taking new work.
@@ -1049,11 +1061,18 @@ impl Driver {
     /// What keeps the run loop at `t` (the livelock guard's error).
     fn livelock_report(&self, t: Time) -> String {
         format!(
-            "driver livelock at t={t}: starts_due={} {} engine_pending_starts={} \
+            "driver livelock at t={t}: starts_due={} {} engine_pending_starts={} pp_entry_submit_due={} \
+             env={:?} source={:?} buf_due={:?} gate_open={} buf_timeout={:?} \
              loss_due={:?} detected={} request_failures={} ext_head={:?} engine_next={:?}",
             self.rt_starts_due(),
             self.rt_debug_state(),
             self.engine.has_pending_starts(),
+            self.pp_entry_submit_due(),
+            self.env.peek_time(),
+            self.source_peek(),
+            self.buf.next_due(),
+            self.gate_open(),
+            self.buf.next_timeout(),
             self.loss_next_due(),
             self.settle.detected.len(),
             self.settle.request_failures.len(),
@@ -2090,7 +2109,7 @@ impl Driver {
     /// Submits every pending request due by now, if the gate is open (lazily, at the current
     /// time; ties by (due, insertion)).
     fn flush_pending(&mut self) -> Result<(), String> {
-        if self.p.roles.iter().any(|role| role.il_pool == self.engine.entry_pool() && role.pp.is_some()) {
+        if self.pp_entry() {
             return Ok(());
         }
         self.submit_pending()
