@@ -5,11 +5,11 @@
 //! `P` instances). Each replica execution runs `bind -> member weight loads -> init barrier ->
 //! attach -> activation at the start fence`. Physical boot, execution readiness and replay have
 //! separate owners so a loss can invalidate each without advancing the others. Loss and
-//! detection bookkeeping lives in `detect.rs`; the callbacks a role hears are chosen in
+//! detection bookkeeping lives in `loss.rs` (masked for policies by `view.rs`); the callbacks a role hears are chosen in
 //! `callbacks.rs`.
 
 use spotlab_core::{
-    Cutover, ExecutionKey, LaunchOutcome, LayoutId, PlanScope, ActionError, ActionId, ActionOutcome,
+    Cutover, ExecutionKey, LayoutId, PlanScope, ActionError, ActionId, ActionOutcome,
     Plan, RetirementKind, ReplicaTarget, RoleEpoch, SlotOccupancy,
     SlotTarget,
 };
@@ -118,7 +118,6 @@ pub(crate) struct ReplicaRuntime {
     sources: BTreeMap<InstanceId, BTreeSet<MemberKey>>,
     #[cfg(test)]
     pub source_fixture: BTreeMap<(Role, usize), InstanceId>,
-    vacancies: BTreeSet<MemberKey>,
     drains: BTreeSet<ExecutionKey>,
     loads: BTreeSet<LoadIntent>,
     next_action: u64,
@@ -437,14 +436,13 @@ impl Driver {
                         } else {
                             SlotOccupancy::PendingLaunch(instance)
                         }
-                    } else if r.state == ReplicaState::Serving && s.launch_req.is_none() {
+                    } else if r.state == ReplicaState::Serving {
                         r.members.get(slot).cloned().map_or(SlotOccupancy::Vacant, SlotOccupancy::Attached)
                     } else if let Some(m) = r.members.get(slot).filter(|m| {
                         // A stopped replica's noticed member that is still alive stays visible
                         // (the policy waits for its loss or replaces it now); its kill then
                         // names this replica as the repair target (`Victim.seated`).
                         r.state == ReplicaState::Orphaned
-                            && s.launch_req.is_none()
                             && self.insts.get(&m.instance).is_some_and(|i| i.alive() && i.noticed.is_some() && !i.standby)
                     }) {
                         SlotOccupancy::Attached(m.clone())
@@ -569,7 +567,7 @@ impl Driver {
                     && r.slots.iter().zip(&target.slots).all(|(s, t)| match (s.occupant, t) {
                         (Some(o), SlotTarget::KeepReservation(id) | SlotTarget::Use(id)) => o == *id,
                         (Some(_), _) => false,
-                        (None, _) => s.launch_req.is_none(),
+                        (None, _) => true,
                     });
                 if r.authorized && !fills {
                     return Err(Conflict);
@@ -898,10 +896,9 @@ impl Driver {
                 }
             }
         }
-        // A stopped replica starts rebuilding once a slot has an occupant (or a pending
-        // launch); a plan with nothing to build (every slot vacant, e.g. every
+        // A stopped replica starts rebuilding once a slot has an occupant; a plan with nothing to build (every slot vacant, e.g. every
         // launch refused) leaves it orphaned, so its policy can plan it again.
-        let builds = stopped && self.replica(key).slots.iter().any(|s| s.occupant.is_some() || s.launch_req.is_some());
+        let builds = stopped && self.replica(key).slots.iter().any(|s| s.occupant.is_some());
         if builds {
             let r = self.replica_mut(key);
             r.state = ReplicaState::Reconfiguring;
@@ -1025,7 +1022,6 @@ impl Driver {
         }
         let entry = &mut self.replica_mut(key.execution).slots[key.slot];
         entry.occupant = Some(instance);
-        entry.retry = None;
     }
 
     /// Drops `instance`'s reservations matching `f`.
@@ -1036,64 +1032,6 @@ impl Driver {
                 self.rt.reservations.remove(&instance);
             }
         }
-    }
-
-    fn rt_launch(&mut self, member: MemberKey) -> Result<(), String> {
-        let slot = &mut self.replica_mut(member.execution).slots[member.slot];
-        slot.retry = None;
-        let Some(req) = slot.launch_req.clone() else {
-            return Ok(());
-        };
-        let subject = slot.launch_subject;
-        let mut ctx = DriverCtx::new(self, subject);
-        let result = ctx.reserve_launch(req);
-        let (mut actions, errors) = ctx.finish();
-        if let Some(e) = errors.into_iter().next() {
-            return Err(format!("PP launch: {e}"));
-        }
-        match result {
-            LaunchOutcome::Launched(instance) | LaunchOutcome::Scheduled { id: instance, .. } => {
-                self.rt_reserve(member, instance);
-                let Some(Action::Launch(launch)) = actions.pop() else { unreachable!() };
-                self.apply_launch(launch, subject)?;
-                self.rt_install_member(member, instance);
-            }
-            LaunchOutcome::Unavailable { until } => self.rt_schedule_retry(member, until),
-        }
-        Ok(())
-    }
-
-    fn rt_schedule_retry(&mut self, member: MemberKey, until: Time) {
-        let token = self.ext_seq;
-        let now = self.now;
-        let slot = &mut self.replica_mut(member.execution).slots[member.slot];
-        if slot.retry.is_some() || slot.launch_req.is_none() {
-            return;
-        }
-        slot.retry = Some(token);
-        let at = if until.is_finite() && until > now { until } else { now + 60.0 };
-        self.ext_push(at, C_RETRY, member.execution.replica.0 as u64, Ext::Retry(member, token));
-    }
-
-    pub(super) fn rt_retries(&mut self, t: Time) -> Result<(), String> {
-        let due: Vec<_> = self
-            .ext
-            .iter()
-            .take_while(|(k, _)| k.0 .0 <= t)
-            .filter_map(|(k, e)| matches!(e, Ext::Retry(..)).then_some(*k))
-            .collect();
-        for key in due {
-            let Ext::Retry(member, token) = self.ext.remove(&key).unwrap() else { unreachable!() };
-            if self.rt_current(member.execution) {
-                let r = self.replica(member.execution);
-                // A re-slot may have narrowed the plan since this retry was armed.
-                let Some(slot) = r.slots.get(member.slot) else { continue };
-                if slot.retry == Some(token) && slot.occupant.is_none() && (r.authorized || r.draining) {
-                    self.rt_launch(member)?;
-                }
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn rt_authorize(&mut self, key: ExecutionKey) {
@@ -1593,10 +1531,7 @@ impl Driver {
         let Some(members) = self.rt.reservations.remove(&id) else { return };
         for member in members {
             if self.rt_current(member.execution) {
-                let slot = &mut self.replica_mut(member.execution).slots[member.slot];
-                let launch = slot.launch_req.take();
-                *slot = MemberSlot { launch_req: launch, launch_subject: Some(id), ..MemberSlot::default() };
-                self.rt.vacancies.insert(member);
+                self.replica_mut(member.execution).slots[member.slot] = MemberSlot::default();
             }
         }
     }
@@ -1777,25 +1712,6 @@ impl Driver {
         for (slot, id) in occupants.into_iter().enumerate() {
             if let Some(id) = id {
                 self.rt_reserve(MemberKey { execution: successor, slot }, id);
-            }
-        }
-    }
-
-    pub(super) fn rt_launch_subject(&mut self, failed: ExecutionKey, slot: usize, subject: InstanceId) {
-        if let Some(s) = self.replica_mut(failed).slots.get_mut(slot) {
-            if s.occupant.is_none() {
-                s.launch_subject = Some(subject);
-            }
-        }
-    }
-
-    pub(super) fn rt_retry_vacancies(&mut self) {
-        for member in std::mem::take(&mut self.rt.vacancies) {
-            if self.rt_current(member.execution) {
-                // One retry clock per lost pending reservation. Invalidation
-                // supersedes it if the serving execution also failed at this t.
-                let retry_at = self.now + self.p.probe_s.unwrap_or(60.0);
-                self.rt_schedule_retry(member, retry_at);
             }
         }
     }

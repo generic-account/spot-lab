@@ -355,15 +355,12 @@ enum Ext {
     Timer { tag: u64, subject: Option<InstanceId> },
     /// A scheduled NIC capacity change (burst end), §8.2 step 4.
     NicCap { edges: Vec<usize>, bytes_per_s: f64 },
-    /// A refused member launch retries (its slot's token).
-    Retry(MemberKey, u64),
 }
 
 const C_KILL: u8 = 0;
 const C_STAGE: u8 = 1;
 const C_TIMER: u8 = 2;
 const C_NIC: u8 = 3;
-const C_RETRY: u8 = 5;
 
 /// Per-pool window outcome indices of `Driver::window_outcomes`.
 pub(crate) const W_OPENED: u8 = 0;
@@ -1627,7 +1624,6 @@ impl Driver {
         }
         self.rt_finish_drains()?;
         self.loss_dispatch()?;
-        self.rt_retries(t)?;
         // Step 6: timers.
         loop {
             let k = self.ext.first_key_value().map(|(k, _)| *k).filter(|k| k.0 .0 <= t && k.1 == C_TIMER);

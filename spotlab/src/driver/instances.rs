@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use inference_lab::simulation::{PoolId, WorkerId};
 use spotlab_core::{
-    EventId, ExecutionKey, Initiator, InstanceId, InstanceSlot, KeyNs, LaunchPurpose, LaunchRequest, LayoutId,
+    EventId, ExecutionKey, Initiator, InstanceId, InstanceSlot, KeyNs, LaunchPurpose, LayoutId,
     LifecycleState, Market, PhysicalInstance, PoolKey, ReplicaId, ReplicaMember, ReplicaState, Role,
     Time, Timeline,
 };
@@ -24,13 +24,7 @@ pub(crate) struct MemberKey {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MemberSlot {
     pub occupant: Option<InstanceId>,
-    /// The launch that fills the slot (retried while refused).
-    pub launch_req: Option<LaunchRequest>,
-    /// The instance whose loss this launch replaces (cause attribution).
-    pub launch_subject: Option<InstanceId>,
     pub physical_gen: Option<u64>,
-    /// Token of the armed refusal-retry timer.
-    pub retry: Option<u64>,
     pub attached: bool,
     pub loading: bool,
     pub loaded: bool,

@@ -201,7 +201,6 @@ impl Driver {
         let open = std::mem::take(&mut self.settle.open);
         let victims = std::mem::take(&mut self.settle.victims);
         if open.is_empty() && victims.is_empty() {
-            self.rt_retry_vacancies();
             self.rt_txn_check_abort();
             return;
         }
@@ -348,19 +347,13 @@ impl Driver {
                 lead_zero: !vs.is_empty() && vs.iter().all(|v| v.lead_zero),
             });
         }
-        self.rt_retry_vacancies();
         self.rt_txn_check_abort();
     }
 
     /// The runtime half of settling one failed execution: release its installations and
-    /// re-reserve survivors for the successor; name the lost members as launch subjects.
+    /// re-reserve survivors for the successor.
     fn rt_release_failed(&mut self, key: ExecutionKey, l: &OpenLoss) {
         self.rt_settle_loss(key, l.successor, l.was_serving);
-        for (slot, subject) in l.members.iter().enumerate() {
-            if let Some(subject) = subject {
-                self.rt_launch_subject(key, slot, *subject);
-            }
-        }
     }
 
     /// The earliest pending detection, or now while detected causes or request failures wait
