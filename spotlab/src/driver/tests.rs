@@ -1005,7 +1005,8 @@ fn rule3_reroute_targets_live_instances() {
     assert_no_dup_or_loss(d);
 }
 
-/// Rule 4: ready/join stages at t run before on_kill / on_notice at t.
+/// Rule 4: ready/join stages at t (Phase 4) run before the policy callbacks at t; among the
+/// callbacks, `on_replica_lost` (5a) precedes `on_replica_ready` (5e).
 #[test]
 fn rule4_ready_before_kill_callbacks() {
     // Instance 0 killed at 10 (zero lead); its replacement (id 2) is ready at 10+5+3+5 = 23,
@@ -1021,7 +1022,8 @@ fn rule4_ready_before_kill_callbacks() {
     let log = log.lock().unwrap();
     let ready = log.iter().position(|s| s == "on_ready:2@23").unwrap();
     let kill = log.iter().position(|s| s.starts_with("on_lost:1:")).unwrap();
-    assert!(ready < kill, "{log:?}");
+    // converge: spec §3.1 Phase 5 dispatches losses (5a) before readiness (5e) at one t.
+    assert!(kill < ready, "{log:?}");
     let tr = &out.driver.trace;
     // Instance 1 serves replica 1.
     assert!(pos(tr, "stage:2:InitDone") < pos(tr, "on_replica_lost:1"), "{tr:#?}");
@@ -3267,22 +3269,23 @@ fn packed_w1_standby_promotion_binds_k_replicas_on_one_inst() {
 /// detection window is omitted from that loss's replay list at t_d.
 #[test]
 fn tie_timeout_while_held_for_detection() {
-    // Round robin: requests 0, 2, 4 land on instance 0 (killed at 10, detected at 15).
-    // 0 and 2 (released at ~0) abandon at ~12, inside the window; 4 (released at 5) at 17.
+    // Round robin: requests 0, 2, 4 land on instance 0 (killed at 2, detected at 7). 0 and 2
+    // (released at ~0, still decoding at 2) abandon at ~4, inside the window; 4 arrives at the
+    // dead worker in the window (3.5) and abandons at 7.5, after the detection.
     let f = Fx {
-        reqs: vec![(0.0, 64, 8000), (0.01, 64, 8000), (0.02, 64, 8000), (0.03, 64, 8000), (5.0, 64, 8000), (5.01, 64, 8000)],
-        events: vec![ev(1, 10.0, spot_pool(), 1.0)],
+        reqs: vec![(0.0, 64, 8000), (0.01, 64, 8000), (0.02, 64, 8000), (0.03, 64, 8000), (3.5, 64, 8000), (3.51, 64, 8000)],
+        events: vec![ev(1, 2.0, spot_pool(), 1.0)],
         notice: Some(Arc::new(LeadZero)),
         fleet: vec![active(Market::Spot), active(Market::OnDemand)],
         detect_s: 5.0,
-        t_abandon: 12.0,
+        t_abandon: 4.0,
         ..Fx::default()
     };
     let (pol, _, calls) = recorded(drain(), false);
     let d = driver(f, pol).run().unwrap().driver;
     let l = losts(&calls);
     let (t, lost) = l.iter().find(|(_, x)| x.failed_execution.is_some_and(|k| k.replica.0 == 0)).unwrap();
-    assert_eq!(*t, 15.0);
+    assert_eq!(*t, 7.0);
     let status = |id: &str| d.requests().iter().find(|r| r.id.0 == id).unwrap().status;
     assert_eq!(status("0/00000000"), Status::TimedOut);
     assert_eq!(status("0/00000002"), Status::TimedOut);
