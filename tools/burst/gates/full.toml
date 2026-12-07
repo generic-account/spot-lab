@@ -1,0 +1,13 @@
+command = "bash tools/burst/gates/gates.sh {part} {wl}"
+[[tasks]]
+part = "suite"
+wl = "-"
+[[tasks]]
+part = "perf"
+wl = "ff_2h"
+[[tasks]]
+part = "perf"
+wl = "lh_2h"
+[[tasks]]
+part = "val"
+wl = "-"

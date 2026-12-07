@@ -1,0 +1,4 @@
+command = "bash tools/burst/gates/gates.sh {part} {wl}"
+[[tasks]]
+part = "quick"
+wl = "-"
