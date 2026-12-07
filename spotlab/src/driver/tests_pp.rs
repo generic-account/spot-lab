@@ -67,7 +67,11 @@ impl RecoveryPolicy for Policy {
         resubmit_now(c, f.iter().map(|x| x.id.clone()).collect());
     }
     fn on_replica_lost(&mut self, c: &mut dyn Ctx, f: &ReplicaLost) {
-        self.log.lock().unwrap().failure.push((c.now(), f.clone()));
+        // `failure` holds execution losses (the legacy `on_failure`); losses of instances
+        // outside any execution (reservations, standbys, drained members) are new reports.
+        if f.failed_execution.is_some() {
+            self.log.lock().unwrap().failure.push((c.now(), f.clone()));
+        }
         match &mut self.baseline {
             Some(p) => p.on_replica_lost(c, f),
             // The policy owns replay (spec §1 item 6): resubmit now, as the legacy driver did.
@@ -957,7 +961,11 @@ mod shrink {
             self.inner.on_request_failed(c, f);
         }
         fn on_replica_lost(&mut self, c: &mut dyn Ctx, f: &ReplicaLost) {
+            // `failure` holds execution losses (the legacy `on_failure`); losses of instances
+        // outside any execution (reservations, standbys, drained members) are new reports.
+        if f.failed_execution.is_some() {
             self.log.lock().unwrap().failure.push((c.now(), f.clone()));
+        }
             self.inner.on_replica_lost(c, f);
         }
         fn on_replica_ready(&mut self, c: &mut dyn Ctx, key: Option<ExecutionKey>, sb: Option<InstanceId>) {
