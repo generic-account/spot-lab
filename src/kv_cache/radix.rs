@@ -5,6 +5,8 @@
 
 use crate::config::{EvictionPolicy, HbmEviction};
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use std::collections::hash_map::Entry;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -61,11 +63,214 @@ struct Landing {
     leader: String,
 }
 
+/// A worker's free order entry: `(policy key, release sequence, hash, id)`.
+type FreeEntry = (u64, u64, u64, u64);
+
+/// An ordered set of free entries. Releases stamp a new, highest sequence,
+/// so under a constant key (LRU) every insert lands at the end: then the
+/// set is a sorted queue with lazily dropped removals (`Queue`). The first
+/// insert that is not past the end (outlook re-keying) turns it into a
+/// `BTreeSet` for good. Both give the same ascending order.
+#[derive(Debug)]
+enum FreeOrder {
+    /// Sorted ascending, unique; `false` marks a removed entry. The front
+    /// and back entries are always live.
+    Queue {
+        entries: std::collections::VecDeque<(FreeEntry, bool)>,
+        live: usize,
+    },
+    Tree(BTreeSet<FreeEntry>),
+}
+
+impl Default for FreeOrder {
+    fn default() -> Self {
+        FreeOrder::Queue {
+            entries: Default::default(),
+            live: 0,
+        }
+    }
+}
+
+impl FreeOrder {
+    fn len(&self) -> usize {
+        match self {
+            FreeOrder::Queue { live, .. } => *live,
+            FreeOrder::Tree(t) => t.len(),
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = FreeOrder::default();
+    }
+
+    fn first(&self) -> Option<FreeEntry> {
+        match self {
+            FreeOrder::Queue { entries, .. } => entries.front().map(|&(e, _)| e),
+            FreeOrder::Tree(t) => t.first().copied(),
+        }
+    }
+
+    /// Ascending live entries.
+    fn iter(&self) -> Box<dyn Iterator<Item = FreeEntry> + '_> {
+        match self {
+            FreeOrder::Queue { entries, .. } => {
+                Box::new(entries.iter().filter(|&&(_, live)| live).map(|&(e, _)| e))
+            }
+            FreeOrder::Tree(t) => Box::new(t.iter().copied()),
+        }
+    }
+
+    fn insert(&mut self, e: FreeEntry) -> bool {
+        let FreeOrder::Queue { entries, live } = self else {
+            let FreeOrder::Tree(t) = self else { unreachable!() };
+            return t.insert(e);
+        };
+        if entries.back().is_none_or(|&(b, _)| b < e) {
+            entries.push_back((e, true));
+            *live += 1;
+            return true;
+        }
+        match entries.binary_search_by(|&(x, _)| x.cmp(&e)) {
+            Ok(i) => {
+                let was = std::mem::replace(&mut entries[i].1, true);
+                *live += usize::from(!was);
+                !was
+            }
+            Err(_) => {
+                let mut t: BTreeSet<FreeEntry> =
+                    entries.iter().filter(|&&(_, l)| l).map(|&(x, _)| x).collect();
+                t.insert(e);
+                *self = FreeOrder::Tree(t);
+                true
+            }
+        }
+    }
+
+    fn remove(&mut self, e: &FreeEntry) -> bool {
+        let FreeOrder::Queue { entries, live } = self else {
+            let FreeOrder::Tree(t) = self else { unreachable!() };
+            return t.remove(e);
+        };
+        let Ok(i) = entries.binary_search_by(|&(x, _)| x.cmp(e)) else {
+            return false;
+        };
+        if !std::mem::replace(&mut entries[i].1, false) {
+            return false;
+        }
+        *live -= 1;
+        while entries.front().is_some_and(|&(_, l)| !l) {
+            entries.pop_front();
+        }
+        while entries.back().is_some_and(|&(_, l)| !l) {
+            entries.pop_back();
+        }
+        if entries.len() > 64 && entries.len() > 2 * *live {
+            entries.retain(|&(_, l)| l);
+        }
+        true
+    }
+
+    fn pop_first(&mut self) -> Option<FreeEntry> {
+        let FreeOrder::Queue { entries, live } = self else {
+            let FreeOrder::Tree(t) = self else { unreachable!() };
+            return t.pop_first();
+        };
+        let (e, _) = entries.pop_front()?;
+        *live -= 1;
+        while entries.front().is_some_and(|&(_, l)| !l) {
+            entries.pop_front();
+        }
+        Some(e)
+    }
+}
+
+/// A set of node positions as a bitset: ascending iteration, O(1)
+/// insert/remove and word-at-a-time scans for resident runs.
+#[derive(Debug, Clone, Default)]
+struct PosSet {
+    words: Vec<u64>,
+    len: u32,
+}
+
+impl PosSet {
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn insert(&mut self, pos: u32) -> bool {
+        let i = (pos / 64) as usize;
+        if i >= self.words.len() {
+            self.words.resize(i + 1, 0);
+        }
+        let bit = 1u64 << (pos % 64);
+        let new = self.words[i] & bit == 0;
+        self.words[i] |= bit;
+        self.len += u32::from(new);
+        new
+    }
+
+    fn remove(&mut self, pos: u32) -> bool {
+        let Some(word) = self.words.get_mut((pos / 64) as usize) else {
+            return false;
+        };
+        let bit = 1u64 << (pos % 64);
+        let had = *word & bit != 0;
+        *word &= !bit;
+        self.len -= u32::from(had);
+        had
+    }
+
+    /// The first position at or after `start` that is absent, capped at
+    /// `limit` (`start` when `start >= limit`).
+    fn run_end(&self, start: u32, limit: u32) -> u32 {
+        if start >= limit {
+            return start;
+        }
+        let mut i = (start / 64) as usize;
+        // Treat the bits below `start` in its word as present.
+        let mut word = self.words.get(i).copied().unwrap_or(0) | ((1u64 << (start % 64)) - 1);
+        loop {
+            if word != u64::MAX {
+                let end = i as u32 * 64 + (!word).trailing_zeros();
+                return end.min(limit);
+            }
+            i += 1;
+            if i as u32 * 64 >= limit {
+                return limit;
+            }
+            word = self.words.get(i).copied().unwrap_or(0);
+        }
+    }
+
+    /// Ascending positions.
+    fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.words.iter().enumerate().flat_map(|(i, &word)| {
+            let mut rest = word;
+            std::iter::from_fn(move || {
+                (rest != 0).then(|| {
+                    let bit = rest.trailing_zeros();
+                    rest &= rest - 1;
+                    i as u32 * 64 + bit
+                })
+            })
+        })
+    }
+
+    /// Remove and return (ascending) every position at or after `k`.
+    fn split_off(&mut self, k: u32) -> Vec<u32> {
+        let tail: Vec<u32> = self.iter().skip_while(|&pos| pos < k).collect();
+        for &pos in &tail {
+            self.remove(pos);
+        }
+        tail
+    }
+}
+
 /// One worker's view of one node.
 #[derive(Debug, Clone, Default)]
 struct HbmState {
     /// Published positions. Eviction can leave holes within the node.
-    resident: BTreeSet<u32>,
+    resident: PosSet,
     /// Request ends, used to maintain paths during radix compaction.
     refs: BTreeMap<u32, u32>,
     /// Ranges reserved for promotions in flight.
@@ -80,14 +285,7 @@ impl HbmState {
     }
 
     fn resident_end(&self, start: u32, limit: u32) -> u32 {
-        let mut end = start;
-        for &pos in self.resident.range(start..limit) {
-            if pos != end {
-                break;
-            }
-            end += 1;
-        }
-        end
+        self.resident.run_end(start, limit)
     }
 
     /// The landing range covering the first nonresident position, if any.
@@ -187,7 +385,7 @@ struct WorkerMeta {
     /// Blocks never used.
     unused: u32,
     /// Free published copies ordered by (policy key, release sequence, hash, id).
-    order: BTreeSet<(u64, u64, u64, u64)>,
+    order: FreeOrder,
     seq: u64,
     policy: HbmEviction,
     backed_first: bool,
@@ -216,7 +414,8 @@ struct CachedBlock {
     node: NodeId,
     pos: u32,
     /// In publication order. Cache hits always use the first surviving copy.
-    copies: Vec<BlockCopy>,
+    /// Almost every block has exactly one copy, kept inline.
+    copies: SmallVec<[BlockCopy; 1]>,
 }
 
 #[derive(Debug)]
@@ -489,7 +688,7 @@ impl Radix {
         self.workers[w] = Some(WorkerMeta {
             total,
             unused: total,
-            order: BTreeSet::new(),
+            order: FreeOrder::default(),
             seq: 0,
             policy,
             backed_first,
@@ -631,36 +830,52 @@ impl Radix {
 
     fn hold_first_copy(&mut self, w: WorkerId, hash: u64) -> u64 {
         let m = self.wm(w);
-        let copy = &mut m.cached.get_mut(&hash).expect("resident block").copies[0];
+        let block = m.cached.get_mut(&hash).expect("resident block");
+        Self::hold_block(&mut m.order, block, hash)
+    }
+
+    /// Take one reference on `block`'s first copy, leaving the free order.
+    fn hold_block(
+        order: &mut FreeOrder,
+        block: &mut CachedBlock,
+        hash: u64,
+    ) -> u64 {
+        let copy = &mut block.copies[0];
         if let Some((key, seq)) = copy.free.take() {
-            m.order.remove(&(key, seq, hash, copy.id));
+            order.remove(&(key, seq, hash, copy.id));
         }
         copy.refs += 1;
         copy.id
     }
 
     fn release_copy(&mut self, w: WorkerId, hash: u64, id: u64) {
-        let (node, pos) = {
-            let block = &self.w(w).cached[&hash];
-            (block.node, block.pos)
+        assert!(self.release_held(w, hash, id), "held copy");
+    }
+
+    /// Drop one reference on published copy `id` of `hash`, entering the
+    /// free order when it reaches zero. `false` (nothing changed) when `w`
+    /// has no such published copy.
+    fn release_held(&mut self, w: WorkerId, hash: u64, id: u64) -> bool {
+        let m = self.workers[w].as_mut().expect("registered worker");
+        let Some(block) = m.cached.get_mut(&hash) else {
+            return false;
         };
-        let key = if matches!(self.w(w).policy, HbmEviction::Outlook {}) {
-            self.nodes[node as usize].outlook_key_at(pos).0
-        } else {
-            0
+        let (node, pos) = (block.node, block.pos);
+        let Some(copy) = block.copies.iter_mut().find(|copy| copy.id == id) else {
+            return false;
         };
-        let m = self.wm(w);
-        let copies = &mut m.cached.get_mut(&hash).unwrap().copies;
-        let copy = copies
-            .iter_mut()
-            .find(|copy| copy.id == id)
-            .expect("held copy");
         copy.refs = copy.refs.checked_sub(1).expect("releasing a held copy");
         if copy.refs == 0 {
+            let key = if matches!(m.policy, HbmEviction::Outlook {}) {
+                self.nodes[node as usize].outlook_key_at(pos).0
+            } else {
+                0
+            };
             m.seq += 1;
             copy.free = Some((key, m.seq));
             m.order.insert((key, m.seq, hash, copy.id));
         }
+        true
     }
 
     fn new_copy(&mut self, w: WorkerId) -> BlockCopy {
@@ -680,7 +895,7 @@ impl Radix {
         let block = m.cached.entry(hash).or_insert_with(|| CachedBlock {
             node,
             pos,
-            copies: Vec::new(),
+            copies: SmallVec::new(),
         });
         let first = block.copies.is_empty();
         block.copies.push(copy);
@@ -1210,7 +1425,7 @@ impl Radix {
         let workers: Vec<WorkerId> = self.nodes[node as usize].hbm.keys().copied().collect();
         for w in workers {
             let mut head = self.nodes[node as usize].hbm.remove(&w).unwrap();
-            let tail_positions = head.resident.split_off(&k);
+            let tail_positions = head.resident.split_off(k);
             let mut tail_state = HbmState::default();
             for pos in tail_positions {
                 let hash = self.nodes[tail as usize].hashes[(pos - k) as usize];
@@ -1469,7 +1684,7 @@ impl Radix {
             self.nodes[gc as usize].parent = Some(node);
         }
         for (&w, hc) in &cn.hbm {
-            for &pos in &hc.resident {
+            for pos in hc.resident.iter() {
                 let block = self.wm(w).cached.get_mut(&cn.hashes[pos as usize]).unwrap();
                 block.node = node;
                 block.pos = k + pos;
@@ -1481,8 +1696,9 @@ impl Radix {
         n.outlook = outlook;
         for (w, hc) in cn.hbm.drain() {
             let hp = n.hbm.entry(w).or_default();
-            hp.resident
-                .extend(hc.resident.into_iter().map(|pos| k + pos));
+            for pos in hc.resident.iter() {
+                hp.resident.insert(k + pos);
+            }
             let child_refs: u32 = hc.refs.values().sum();
             if child_refs > 0 {
                 let e = hp.refs.get_mut(&k).unwrap();
@@ -1903,17 +2119,18 @@ impl Radix {
         let mut hits_on_free = 0;
         let mut extras = 0;
         let mut acc = 0;
+        let m = self.w(w);
         for seg in &path.segs {
             let node = &self.nodes[seg.node as usize];
             for pos in held.saturating_sub(acc)..upto.saturating_sub(acc).min(seg.len) {
                 let hash = node.hashes[pos as usize];
-                if let Some(block) = self.w(w).cached.get(&hash) {
+                if let Some(block) = m.cached.get(&hash) {
                     if acc + pos >= own_from {
                         extras += 1;
                     } else {
                         hits_on_free += u32::from(block.copies[0].refs == 0);
                     }
-                } else if acc + pos >= own_from || !self.w(w).landing_copies.contains_key(&hash) {
+                } else if acc + pos >= own_from || !m.landing_copies.contains_key(&hash) {
                     fresh += 1;
                 }
             }
@@ -2017,18 +2234,15 @@ impl Radix {
         for seg in &path.segs {
             let a = held.saturating_sub(acc).min(seg.len);
             let b = upto.saturating_sub(acc).min(seg.len);
+            let hashes = &self.nodes[seg.node as usize].hashes;
+            let m = self.workers[w].as_mut().expect("registered worker");
             for pos in a..b {
-                let node = &self.nodes[seg.node as usize];
-                let hash = node.hashes[pos as usize];
-                if self.w(w).cached.contains_key(&hash) && acc + pos < own_from {
-                    out.copies.push(self.hold_first_copy(w, hash));
+                let hash = hashes[pos as usize];
+                let shared = acc + pos < own_from;
+                if let Some(block) = m.cached.get_mut(&hash).filter(|_| shared) {
+                    out.copies.push(Self::hold_block(&mut m.order, block, hash));
                     Self::extend_span(&mut hit_spans, seg.node, pos);
-                } else if let Some(copy) = self
-                    .wm(w)
-                    .landing_copies
-                    .get_mut(&hash)
-                    .filter(|_| acc + pos < own_from)
-                {
+                } else if let Some(copy) = m.landing_copies.get_mut(&hash).filter(|_| shared) {
                     copy.refs += 1;
                     out.copies.push(copy.id);
                 } else {
@@ -2152,12 +2366,11 @@ impl Radix {
         let mut need = n - blank;
         while need > 0 {
             let m = self.w(w);
-            let content = m.order.first().copied();
+            let first = m.order.first();
             let content = if m.backed_first {
                 m.order
                     .iter()
                     .take(16)
-                    .copied()
                     .find(|&(_, _, hash, _)| {
                         let block = &m.cached[&hash];
                         m.tiers.iter().any(|tier| match tier {
@@ -2172,9 +2385,9 @@ impl Radix {
                             RadixTier::PeerHbm(_) => false,
                         })
                     })
-                    .or(content)
+                    .or(first)
             } else {
-                content
+                first
             };
             if let Some(&(key, seq, hash)) = m.state_order.first() {
                 if content.is_none_or(|e| (key, seq) < (e.0, e.1)) {
@@ -2191,18 +2404,24 @@ impl Radix {
             let entry = content.expect("checked available capacity");
             let (_, _, hash, id) = entry;
             let m = self.wm(w);
-            m.order.remove(&entry);
+            if Some(entry) == first {
+                m.order.pop_first();
+            } else {
+                m.order.remove(&entry);
+            }
             m.source_version = m.source_version.wrapping_add(1);
-            let block = m.cached.get_mut(&hash).unwrap();
-            block.copies.retain(|copy| copy.id != id);
+            let Entry::Occupied(mut block) = m.cached.entry(hash) else {
+                unreachable!("ordered copy of a cached block");
+            };
+            block.get_mut().copies.retain(|copy| copy.id != id);
             need -= 1;
-            if !block.copies.is_empty() {
+            if !block.get().copies.is_empty() {
                 continue;
             }
-            let CachedBlock { node, pos, .. } = m.cached.remove(&hash).unwrap();
+            let CachedBlock { node, pos, .. } = block.remove();
             let n = &mut self.nodes[node as usize];
             let h = n.hbm.get_mut(&w).unwrap();
-            h.resident.remove(&pos);
+            h.resident.remove(pos);
             if h.is_empty() {
                 n.hbm.remove(&w);
             }
@@ -2260,15 +2479,15 @@ impl Radix {
             for pos in (start..end).rev() {
                 let hash = self.nodes[seg.node as usize].hashes[pos as usize];
                 let id = copies[(acc + pos) as usize];
-                if self.has_copy(w, hash, id) {
-                    self.release_copy(w, hash, id);
-                } else if let Some(copy) = self
+                if !self.release_held(w, hash, id) {
+                    if let Some(copy) = self
                     .wm(w)
                     .landing_copies
                     .get_mut(&hash)
                     .filter(|copy| copy.id == id)
-                {
-                    copy.refs = copy.refs.checked_sub(1).expect("releasing a held landing");
+                    {
+                        copy.refs = copy.refs.checked_sub(1).expect("releasing a held landing");
+                    }
                 }
             }
             let h = self.nodes[seg.node as usize].hbm.entry(w).or_default();
@@ -2431,7 +2650,7 @@ impl Radix {
                 let entries: Vec<_> = node.hbm[&w]
                     .resident
                     .iter()
-                    .map(|&pos| (node.hashes[pos as usize], node.outlook_key_at(pos).0))
+                    .map(|pos| (node.hashes[pos as usize], node.outlook_key_at(pos).0))
                     .collect();
                 let m = self.wm(w);
                 for (hash, key) in entries {
@@ -3223,6 +3442,89 @@ impl Radix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `FreeOrder` behaves as the `BTreeSet` it replaced, in queue mode
+    /// (appends only) and after an out-of-order insert turns it into a tree.
+    #[test]
+    fn free_order_matches_btree_set() {
+        for rekey_after in [usize::MAX, 5_000] {
+            let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+            let mut next = |m: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % m
+            };
+            let mut order = FreeOrder::default();
+            let mut reference = BTreeSet::new();
+            let mut seq = 0;
+            for step in 0..20_000 {
+                match next(5) {
+                    0 | 1 => {
+                        seq += 1;
+                        let key = if step >= rekey_after { next(3) } else { 0 };
+                        let e = (key, seq, next(1000), seq);
+                        assert_eq!(order.insert(e), reference.insert(e));
+                    }
+                    2 => {
+                        // Remove a live entry, or a stale one.
+                        let pick = reference.iter().nth(next(reference.len() as u64 + 1) as usize);
+                        let e = pick.copied().unwrap_or((0, 0, 0, 0));
+                        assert_eq!(order.remove(&e), reference.remove(&e));
+                        if step % 3 == 0 {
+                            // Re-insert a removed entry (same tuple).
+                            assert_eq!(order.insert(e), reference.insert(e));
+                        }
+                    }
+                    3 => assert_eq!(order.pop_first(), reference.pop_first()),
+                    _ => {}
+                }
+                assert_eq!(order.len(), reference.len());
+                assert_eq!(order.first(), reference.first().copied());
+                assert!(order.iter().take(16).eq(reference.iter().take(16).copied()));
+            }
+            assert!(order.iter().eq(reference.iter().copied()));
+        }
+    }
+
+    /// `PosSet` behaves as the `BTreeSet<u32>` it replaced.
+    #[test]
+    fn pos_set_matches_btree_set() {
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |m: u32| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % u64::from(m)) as u32
+        };
+        let mut set = PosSet::default();
+        let mut reference = BTreeSet::new();
+        for step in 0..20_000 {
+            let pos = next(300);
+            match next(4) {
+                0 | 1 => assert_eq!(set.insert(pos), reference.insert(pos)),
+                2 => assert_eq!(set.remove(pos), reference.remove(&pos)),
+                _ => {
+                    let limit = pos + next(200);
+                    let mut end = pos;
+                    for &p in reference.range(pos..limit) {
+                        if p != end {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    assert_eq!(set.run_end(pos, limit), end, "run_end({pos}, {limit})");
+                }
+            }
+            if step % 997 == 0 {
+                let k = next(300);
+                let want: Vec<u32> = reference.split_off(&k).into_iter().collect();
+                assert_eq!(set.split_off(k), want);
+            }
+            assert_eq!(set.is_empty(), reference.is_empty());
+            assert!(set.iter().eq(reference.iter().copied()));
+        }
+    }
 
     fn radix() -> Radix {
         // 100 B per token, 16-token blocks: 1600 B per block.
