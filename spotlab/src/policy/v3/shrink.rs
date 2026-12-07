@@ -419,8 +419,12 @@ impl RecoveryPolicy for ShrinkRestart {
             self.lost_standby(ctx, inst);
             return;
         }
-        // An unowned standby is not this policy's to replace at `W > 1`.
-        let Some(key) = execution else { return };
+        // A member of an execution whose earlier loss is not detected yet is reported with no
+        // execution (the driver's current one is the hidden successor); the controller still
+        // sees it in the masked pre-loss execution. An unowned standby is in none: not this
+        // policy's to replace at `W > 1`.
+        let Some(key) = execution.or_else(|| ctx.instance_replicas(inst).first().copied()) else { return };
+        let execution = Some(key);
         if self.at != ReplaceAt::Notice {
             return;
         }
