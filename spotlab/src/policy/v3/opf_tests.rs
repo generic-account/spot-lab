@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use super::api::{
     ExecutionKey, InstanceId, LaunchPurpose, LayoutId, Market, NoteReason, PolicyNote,
-    RebalanceTransition, RecoveryOutcome, RecoveryPhase, RecoveryPolicy, ReplicaState, Role,
-    SlotTarget,
+    RebalanceTransition, RecoveryOutcome, RecoveryPhase, RecoveryPolicy, ReplicaId, ReplicaState,
+    ReplicaTarget, Role, SlotTarget,
 };
 use super::{build_v3, OverprovisionFallback};
 use crate::driver::doubles::{Act, MockCtx};
@@ -115,15 +115,29 @@ fn standby_promoted_at_the_notice_carries_through_the_loss() {
     let mut p = opf(ReplaceAt::Kill);
     let (r, inst) = fleet[0];
     m.notice(&mut p, inst, 120.0);
+    // Make-before-break: the standby is promoted into a new replica at the notice.
+    let plans = m.plans();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].replicas[0].target, ReplicaTarget::New);
     assert_eq!(m.slot_targets(), [SlotTarget::PromoteStandby(sb)]);
     assert_eq!(m.replicas[&r].state, ReplicaState::Serving, "the replica serves through the lead");
     assert!(standby_launches(&m).is_empty(), "the victim is still alive");
+    let new = new_replicas(&m, &[r]);
+    m.activate(&mut p, new[0]);
+    assert_eq!(m.instance_replicas_of(sb), new);
+    // The noticed replica drains and retires: never repaired, at its drain or its loss.
+    m.now = 110.0;
+    m.drained(&mut p, r);
     m.now = 120.0;
     m.kill(&mut p, inst, &[]);
-    assert_eq!(m.slot_targets().split_off(1), [SlotTarget::KeepReservation(sb)]);
+    assert_eq!(m.plans().len(), 1);
     assert_eq!(standby_launches(&m).len(), 1, "exactly one replenishment");
     assert!(launch_targets(&m).is_empty());
-    m.activate(&mut p, r);
+}
+
+/// Replicas the policy created (not among `old`).
+fn new_replicas(m: &MockCtx, old: &[ReplicaId]) -> Vec<ReplicaId> {
+    m.replicas.keys().copied().filter(|r| !old.contains(r)).collect()
 }
 
 #[test]
@@ -295,22 +309,21 @@ fn packed_w1_standby_promotion_binds_k_replicas_on_one_inst() {
     let sb = m.add_instance(ROLE, "t4", SPOT, true);
     let mut p = opf(ReplaceAt::Kill);
     m.notice(&mut p, inst, 120.0);
+    // One single-replica plan each: k new replicas packed on the promoted standby.
     let plans = m.plans();
-    assert_eq!(plans.len(), 1, "one plan binds the k replicas");
-    assert_eq!(plans[0].replicas.len(), 3);
-    assert_eq!(
-        m.slot_targets(),
-        [SlotTarget::PromoteStandby(sb), SlotTarget::KeepReservation(sb), SlotTarget::KeepReservation(sb)]
-    );
+    assert_eq!(plans.len(), 3);
+    assert!(plans.iter().all(|p| p.replicas.len() == 1 && p.replicas[0].target == ReplicaTarget::New));
+    assert_eq!(m.slot_targets(), vec![SlotTarget::PromoteStandby(sb); 3]);
     m.now = 120.0;
     m.kill(&mut p, inst, &[]);
-    assert_eq!(m.slot_targets().split_off(3), vec![SlotTarget::KeepReservation(sb); 3]);
+    assert_eq!(m.plans().len(), 3, "the noticed replicas retire");
     assert_eq!(standby_launches(&m).len(), 1, "one replenishment for the k losses");
     assert!(launch_targets(&m).is_empty());
-    for r in &rs {
+    let new = new_replicas(&m, &rs);
+    for r in &new {
         m.activate(&mut p, *r);
     }
-    assert_eq!(m.instance_replicas_of(sb), rs);
+    assert_eq!(m.instance_replicas_of(sb), new);
 }
 
 #[test]
@@ -474,13 +487,18 @@ fn spothedge_fallback_noticed_during_prespin_adopts_the_prespin() {
         outcome: RecoveryOutcome::Adopted { inst: r },
     }));
     // Promoted into o's slot once booted; o's loss launches nothing.
+    // Promoted once booted, make-before-break (o is noticed); o's loss launches nothing.
     m.standby_ready(&mut p, r);
-    assert_eq!(m.plans().last().unwrap().replicas[0].slots, [SlotTarget::PromoteStandby(r)]);
+    let last = m.plans().last().unwrap().replicas[0].clone();
+    assert_eq!((last.target, last.slots), (ReplicaTarget::New, vec![SlotTarget::PromoteStandby(r)]));
     m.now = 400.0;
     m.kill(&mut p, o, &[]);
     assert_eq!(m.launched().len(), 2, "the fallback and the adopted pre-spin only");
-    m.activate(&mut p, r0);
-    assert_eq!(m.instance_replicas_of(r), [r0]);
+    let new = new_replicas(&m, &fleet.iter().map(|f| f.0).collect::<Vec<_>>());
+    assert_eq!(new.len(), 1);
+    m.activate(&mut p, new[0]);
+    assert_eq!(m.instance_replicas_of(r), new);
+    assert_ne!(m.replicas[&r0].state, ReplicaState::Serving, "r0 retired");
 }
 
 /// Under `ReplaceAt::Kill` a noticed replica that drained early (its stopped view vacated, as

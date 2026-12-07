@@ -73,6 +73,8 @@ pub struct MockCtx {
     pub stopped_view_vacates: bool,
     /// Old members of stopped replicas (with `stopped_view_vacates`).
     orphan_on: BTreeMap<ReplicaId, BTreeSet<InstanceId>>,
+    /// Standbys a plan promoted (a packed neighbour may promote the same one again).
+    promoted: BTreeSet<InstanceId>,
     next_inst: u64,
     next_replica: usize,
     next_worker: u32,
@@ -218,7 +220,21 @@ impl MockCtx {
                 return Err(ActionError::StaleRoleEpoch);
             }
         }
+        // As the driver: a single-scope plan names exactly one replica, and a promotion takes
+        // a booted standby (or one already promoted, for a packed neighbour).
+        if plan.scope == PlanScope::Single && plan.replicas.len() != 1 {
+            return Err(ActionError::InvalidPlan);
+        }
         for rp in &plan.replicas {
+            for t in &rp.slots {
+                if let SlotTarget::PromoteStandby(i) = t {
+                    let ok = self.promoted.contains(i)
+                        || self.insts.get(i).is_some_and(|v| v.standby && v.state == LifecycleState::Standby);
+                    if !ok {
+                        return Err(ActionError::InvalidPlan);
+                    }
+                }
+            }
             if let ReplicaTarget::Existing(key) = rp.target {
                 match self.replicas.get(&key.replica) {
                     Some(v) if v.key == key => {}
@@ -255,6 +271,7 @@ impl MockCtx {
                         if let Some(v) = self.insts.get_mut(i) {
                             v.standby = false;
                         }
+                        self.promoted.insert(*i);
                         SlotOccupancy::PendingLaunch(*i)
                     }
                     SlotTarget::Use(i) => {

@@ -217,6 +217,9 @@ pub struct OverprovisionFallback {
     /// Instances whose loss was handled (k loss calls for a packed instance).
     dead: BTreeSet<InstanceId>,
     retrying: BTreeSet<ReplicaId>,
+    /// Serving replicas replaced make-before-break by a promoted standby: they drain and
+    /// retire, and are never repaired.
+    superseded: BTreeSet<ReplicaId>,
     targets: BTreeMap<Role, u32>,
     deferrals: BTreeMap<Role, ProbeDeferrals>,
     timers: TagAlloc<Timer>,
@@ -239,6 +242,7 @@ impl OverprovisionFallback {
             noticed_by: BTreeMap::new(),
             dead: BTreeSet::new(),
             retrying: BTreeSet::new(),
+            superseded: BTreeSet::new(),
             targets: BTreeMap::new(),
             deferrals: BTreeMap::new(),
             timers: TagAlloc::new(),
@@ -510,10 +514,12 @@ impl OverprovisionFallback {
         let mut last: BTreeMap<ReplicaId, Vec<SlotTarget>> = BTreeMap::new();
         for _ in 0..4 {
             let mut round = Round::default();
-            let mut reps = Vec::new();
-            let mut subjects = Vec::new();
-            let mut role = None;
+            // One plan per replica (a single-scope plan names exactly one).
+            let mut plans: Vec<(Plan, Vec<(usize, Subject)>, ReplicaId)> = Vec::new();
             for &key in &keys {
+                if self.superseded.contains(&key.replica) {
+                    continue;
+                }
                 let Some(view) = ctx.replica(key.replica) else { continue };
                 // Serving (staged at a notice) or orphaned (awaiting repair); a replica being
                 // rebuilt already has its plan, unless this call made it (an on-demand
@@ -549,37 +555,75 @@ impl OverprovisionFallback {
                 if !include {
                     continue;
                 }
-                for (si, s) in subj {
-                    subjects.push((reps.len(), si, s));
-                }
-                role = Some(view.role);
-                reps.push(ReplicaPlan { target: ReplicaTarget::Existing(view.key), layout: view.layout, slots });
+                let target = match self.make_before_break(ctx, &view, &slots, &round) {
+                    Some(sb) => {
+                        // Make-before-break: the standby serves as a new replica now; the
+                        // noticed one drains and retires (never repaired).
+                        slots = vec![SlotTarget::PromoteStandby(sb)];
+                        ReplicaTarget::New
+                    }
+                    None => ReplicaTarget::Existing(view.key),
+                };
+                let rp = ReplicaPlan { target, layout: view.layout, slots };
+                let plan = Plan { role: view.role, scope: PlanScope::Single, cutover: Cutover::WhenStopped, replicas: vec![rp] };
+                plans.push((plan, subj, key.replica));
             }
-            let Some(role) = role else { break };
-            let plan = Plan { role, scope: PlanScope::Single, cutover: Cutover::WhenStopped, replicas: reps.clone() };
-            let Ok(ticket) = ctx.reconfigure(plan) else { break };
-            let mut eff: Vec<Vec<SlotTarget>> = reps
-                .iter()
-                .map(|r| {
-                    r.slots
-                        .iter()
-                        .map(|t| if matches!(t, SlotTarget::Launch(_)) { SlotTarget::Vacant } else { norm(t) })
-                        .collect()
-                })
-                .collect();
-            for ((ri, si, subject), (_, _, outcome)) in subjects.into_iter().zip(&ticket.launches) {
-                let result = accepted(outcome);
-                if let Ok(id) = result {
-                    eff[ri][si] = SlotTarget::KeepReservation(id);
-                }
-                self.launched(ctx, subject, result, mode, &mut call);
+            if plans.is_empty() {
+                break;
             }
-            for (rp, e) in reps.iter().zip(eff) {
-                if let ReplicaTarget::Existing(k) = rp.target {
-                    last.insert(k.replica, e);
+            let mut issued = false;
+            for (plan, subj, replica) in plans {
+                let new = plan.replicas[0].target == ReplicaTarget::New;
+                let Ok(ticket) = ctx.reconfigure(plan.clone()) else { continue };
+                issued = true;
+                if new {
+                    self.supersede(replica);
+                    continue;
                 }
+                let mut eff: Vec<SlotTarget> = plan.replicas[0]
+                    .slots
+                    .iter()
+                    .map(|t| if matches!(t, SlotTarget::Launch(_)) { SlotTarget::Vacant } else { norm(t) })
+                    .collect();
+                for ((si, subject), (_, _, outcome)) in subj.into_iter().zip(&ticket.launches) {
+                    let result = accepted(outcome);
+                    if let Ok(id) = result {
+                        eff[si] = SlotTarget::KeepReservation(id);
+                    }
+                    self.launched(ctx, subject, result, mode, &mut call);
+                }
+                last.insert(replica, eff);
+            }
+            if !issued {
+                break;
             }
         }
+    }
+
+    /// The standby a serving width-1 replica on a noticed instance moves to, when its only
+    /// slot is promoted (or shares a standby promoted in this round): the standby serves as a
+    /// new replica at once rather than as a cutover of the noticed one. (A rebalance swap off
+    /// a healthy fallback stays a drain-then-cutover of the same replica.)
+    fn make_before_break(&self, ctx: &dyn Ctx, view: &ReplicaView, slots: &[SlotTarget], round: &Round) -> Option<InstanceId> {
+        if view.state != ReplicaState::Serving || slots.len() != 1 || view.slots.len() != 1 {
+            return None;
+        }
+        if !occupant(&view.slots[0]).is_some_and(|x0| noticed_alive(ctx, x0)) {
+            return None;
+        }
+        match slots[0] {
+            SlotTarget::PromoteStandby(sb) => Some(sb),
+            SlotTarget::KeepReservation(sb) if round.promoting.contains(&sb) => Some(sb),
+            _ => None,
+        }
+    }
+
+    /// `replica` was replaced by a new one: it is left to drain and retire.
+    fn supersede(&mut self, replica: ReplicaId) {
+        self.superseded.insert(replica);
+        self.seats.retain(|(r, _), _| *r != replica);
+        self.noticed_by.remove(&replica);
+        self.retrying.remove(&replica);
     }
 
     /// The outcome of one launch made by `plan`.
@@ -662,7 +706,8 @@ impl OverprovisionFallback {
         if !unassigned {
             return Vec::new();
         }
-        let keys = self.related_keys(ctx, x);
+        let mut keys = self.related_keys(ctx, x);
+        keys.retain(|k| !self.superseded.contains(&k.replica));
         if keys.is_empty() && !matches!(ob.state, State::Retry { .. }) {
             self.obligations.remove(&x);
         }
@@ -860,7 +905,7 @@ impl RecoveryPolicy for OverprovisionFallback {
     }
 
     fn on_member_notice(&mut self, ctx: &mut dyn Ctx, execution: Option<ExecutionKey>, inst: InstanceId, _deadline: Time) {
-        if let Some(key) = execution {
+        if let Some(key) = execution.filter(|k| !self.superseded.contains(&k.replica)) {
             self.noticed_by.entry(key.replica).or_default().insert(inst);
         }
         if !self.noticed.insert(inst) {
