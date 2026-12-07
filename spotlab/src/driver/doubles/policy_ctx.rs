@@ -1,6 +1,6 @@
 //! A scripted policy context ([`MockCtx`]) with a small fleet model, for policy unit tests.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::policy::api::{
     ActionError, ActionId, ActionOutcome, Ctx, Endpoint, ExecutionKey, FailKind, InstanceId,
@@ -52,6 +52,13 @@ pub struct MockCtx {
     pub placement: BTreeMap<Role, Vec<((String, Market), usize)>>,
     /// Launch refusals by market: refused with this `until` while it lies in the future.
     pub unavailable: BTreeMap<Market, Time>,
+    /// Scripted answers to the next launches, before `unavailable`: `Some(until)` refuses one,
+    /// `None` defers to `unavailable`.
+    pub launch_script: VecDeque<Option<Time>>,
+    /// Instances that died without the policy knowing (their view still shows them alive):
+    /// a plan promoting or keeping one is accepted with a ticket and rejected at its outcome
+    /// (`UnavailableTarget`), as the driver validates against the real state.
+    pub hidden_dead: BTreeSet<InstanceId>,
     pub zone: String,
     pub log: Vec<Act>,
     pub timers: Vec<(Time, u64)>,
@@ -195,6 +202,9 @@ impl MockCtx {
     }
 
     fn try_launch(&mut self, req: &LaunchRequest) -> LaunchOutcome {
+        if let Some(Some(until)) = self.launch_script.pop_front() {
+            return LaunchOutcome::Unavailable { until };
+        }
         match self.unavailable.get(&req.market) {
             Some(&until) if until > self.now => LaunchOutcome::Unavailable { until },
             _ => LaunchOutcome::Launched(self.new_view(req, LifecycleState::Pending)),
@@ -236,6 +246,14 @@ impl MockCtx {
         }
         let id = ActionId(self.next_action);
         self.next_action += 1;
+        let hidden = plan.replicas.iter().flat_map(|rp| &rp.slots).any(|t| {
+            matches!(t, SlotTarget::PromoteStandby(i) | SlotTarget::KeepReservation(i) | SlotTarget::Use(i)
+                if self.hidden_dead.contains(i))
+        });
+        if hidden {
+            self.outcomes.push((id, ActionOutcome::Rejected(ActionError::UnavailableTarget)));
+            return Ok(PlanTicket { id, launches: Vec::new() });
+        }
         let mut launches = Vec::new();
         let mut keys = Vec::new();
         for (ri, rp) in plan.replicas.iter().enumerate() {
@@ -416,6 +434,44 @@ impl MockCtx {
             return;
         }
         let stopped: Vec<_> = on.into_iter().map(|r| self.stop(r, Some(inst))).collect();
+        for (i, keys) in stopped.into_iter().enumerate() {
+            let l = self.lost(role, Some(keys), cause.clone(), if i == 0 { failures } else { &[] });
+            p.on_replica_lost(self, &l);
+        }
+    }
+
+    /// The provider takes every instance of `insts` at once (one physical loss with several
+    /// victims): each replica on any of them stops with all of them gone and is reported once.
+    pub fn kill_together(&mut self, p: &mut dyn RecoveryPolicy, insts: &[InstanceId], failures: &[&str]) {
+        let mut role = None;
+        for i in insts {
+            let v = self.insts.get_mut(i).unwrap();
+            v.state = LifecycleState::Ended;
+            role = Some(v.slot.key_ns.role());
+        }
+        let role = role.expect("at least one victim");
+        let cause = LossCause::PhysicalLoss {
+            victims: insts
+                .iter()
+                .map(|&instance| PhysicalLoss { instance, event: None, kind: PhysicalLossKind::ProviderKill })
+                .collect(),
+            head_lost: true,
+        };
+        let mut on: Vec<ReplicaId> = insts.iter().flat_map(|&i| self.replicas_on(i)).collect();
+        on.sort();
+        on.dedup();
+        let stopped: Vec<_> = on
+            .into_iter()
+            .map(|r| {
+                let keys = self.stop(r, None);
+                for s in self.replicas.get_mut(&r).unwrap().slots.iter_mut() {
+                    if slot_instance(s).is_some_and(|i| insts.contains(&i)) {
+                        *s = SlotOccupancy::Vacant;
+                    }
+                }
+                keys
+            })
+            .collect();
         for (i, keys) in stopped.into_iter().enumerate() {
             let l = self.lost(role, Some(keys), cause.clone(), if i == 0 { failures } else { &[] });
             p.on_replica_lost(self, &l);
