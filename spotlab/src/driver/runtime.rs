@@ -436,6 +436,15 @@ impl Driver {
                         }
                     } else if r.state == ReplicaState::Serving && s.launch_req.is_none() {
                         r.members.get(slot).cloned().map_or(SlotOccupancy::Vacant, SlotOccupancy::Attached)
+                    } else if let Some(m) = r.members.get(slot).filter(|m| {
+                        // A stopped replica's noticed member that is still alive stays visible
+                        // (the policy waits for its loss or replaces it now); its kill then
+                        // names this replica as the repair target (`Victim.seated`).
+                        r.state == ReplicaState::Orphaned
+                            && s.launch_req.is_none()
+                            && self.insts.get(&m.instance).is_some_and(|i| i.alive() && i.noticed.is_some() && !i.standby)
+                    }) {
+                        SlotOccupancy::Attached(m.clone())
                     } else {
                         SlotOccupancy::Vacant
                     }
