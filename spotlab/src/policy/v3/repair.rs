@@ -148,10 +148,6 @@ pub(crate) struct Repair {
     prebooted: BTreeSet<ExecutionKey>,
     /// Standbys already replaced at their notice.
     replaced_standbys: BTreeSet<InstanceId>,
-    /// Members of each replica noticed so far. Under [`ReplaceAt::Kill`] a replica that
-    /// stopped (drained) while one of them is still alive waits for that loss, whatever its
-    /// stopped view still shows of the old placement.
-    noticed: BTreeMap<ReplicaId, BTreeSet<InstanceId>>,
 }
 
 impl Repair {
@@ -170,7 +166,6 @@ impl Repair {
             retrying: BTreeSet::new(),
             prebooted: BTreeSet::new(),
             replaced_standbys: BTreeSet::new(),
-            noticed: BTreeMap::new(),
         }
     }
 
@@ -193,14 +188,6 @@ impl Repair {
     /// waits for that member's loss unless replacements go out at the notice.
     fn plan(&mut self, ctx: &mut dyn Ctx, view: &ReplicaView, preboot: bool) {
         let replica = view.key.replica;
-        if !preboot
-            && self.at == ReplaceAt::Kill
-            && self.noticed.get(&replica).is_some_and(|m| m.iter().any(|&i| noticed_alive(ctx, i)))
-        {
-            // Replaced when the provider takes the noticed member: that loss reports this
-            // execution again (`expected_repair`) and brings the repair back here.
-            return;
-        }
         let now = ctx.now();
         let packed = view.slots.len() == 1;
         let mut launch_slots = Vec::new();
@@ -326,9 +313,6 @@ impl Repair {
         execution: Option<ExecutionKey>,
         inst: InstanceId,
     ) {
-        if let Some(key) = execution {
-            self.noticed.entry(key.replica).or_default().insert(inst);
-        }
         if self.at != ReplaceAt::Notice {
             return;
         }
@@ -357,10 +341,6 @@ impl Repair {
         let gone = victims(lost);
         // A replacement that was itself lost is no longer anyone's successor.
         self.successor.retain(|_, next| !gone.contains(next));
-        for m in self.noticed.values_mut() {
-            m.retain(|i| !gone.contains(i));
-        }
-        self.noticed.retain(|_, m| !m.is_empty());
         match lost.expected_repair {
             Some(key) => {
                 // The driver vacates a lost member's slot before the policy sees the loss, so a
@@ -383,7 +363,6 @@ impl Repair {
     }
 
     pub(crate) fn on_replica_ready(&mut self, key: ExecutionKey) {
-        self.noticed.remove(&key.replica);
         if let Some(seat) = self.seat.remove(&key.replica) {
             if !self.seat.values().any(|s| *s == seat) {
                 self.successor.remove(&seat);

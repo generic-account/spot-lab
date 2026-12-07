@@ -271,25 +271,3 @@ fn request_only_failures_are_resubmitted() {
     p.on_request_failed(&mut m, &failed);
     assert_eq!(m.log, [Act::Resubmit(vec![RequestId("0/a".into())], 7.0)]);
 }
-
-/// Under `ReplaceAt::Kill` a noticed replica that finishes draining early waits for the loss
-/// to launch its replacement, even when its stopped view no longer shows the old placement
-/// (the real driver's view of a planned-fleet replica).
-#[test]
-fn drained_replica_waits_for_the_kill_under_replace_at_kill() {
-    for vacates in [false, true] {
-        let mut m = MockCtx::new();
-        m.stopped_view_vacates = vacates;
-        let fleet = m.add_fleet(ROLE, Market::Spot, 2);
-        let (r, inst) = fleet[0];
-        let mut p = build_v3("vllm_restart", &PolicyParams::default(), &PolicyInputs::default()).unwrap();
-        m.notice(&mut *p, inst, 220.0);
-        m.now = 102.0;
-        m.drained(&mut *p, r);
-        assert!(m.plans().is_empty(), "vacates={vacates}: nothing at the drain");
-        m.now = 220.0;
-        m.kill(&mut *p, inst, &[]);
-        assert_eq!(launches(&m), 1, "vacates={vacates}: launched at the kill");
-        m.activate(&mut *p, r);
-    }
-}

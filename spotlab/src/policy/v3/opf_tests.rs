@@ -502,24 +502,3 @@ fn spothedge_fallback_noticed_during_prespin_adopts_the_prespin() {
     assert_eq!(m.instance_replicas_of(r), new);
     assert_ne!(m.replicas[&r0].state, ReplicaState::Serving, "r0 retired");
 }
-
-/// Under `ReplaceAt::Kill` a noticed replica that drained early (its stopped view vacated, as
-/// the real driver shows it) is not repaired at the drain; at the loss a standby that became
-/// ready meanwhile is promoted into it.
-#[test]
-fn drained_replica_promotes_at_the_kill() {
-    let mut m = MockCtx::new();
-    m.stopped_view_vacates = true;
-    let fleet = m.add_fleet(ROLE, SPOT, 2);
-    let (r, inst) = fleet[0];
-    let mut p = opf(ReplaceAt::Kill);
-    m.notice(&mut p, inst, 220.0);
-    let sb = m.add_instance(ROLE, "t1", SPOT, true);
-    m.now = 102.0;
-    m.drained(&mut p, r);
-    assert!(m.plans().is_empty(), "nothing at the drain");
-    m.now = 220.0;
-    m.kill(&mut p, inst, &[]);
-    assert_eq!(m.slot_targets(), [SlotTarget::PromoteStandby(sb)]);
-    m.activate(&mut p, r);
-}
