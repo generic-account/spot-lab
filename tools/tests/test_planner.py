@@ -312,8 +312,9 @@ alternatives = { victim = ["count"], refund = ["none"] }
 
 
 def _fail_spec(tmp_path, heads="[{ h_per_instance_day = 10 }]"):
-    fit = {"schema": "env.fit.v2", "params": {"pi_T": 0.1, "kappa": 10.0, "tau_T_s": 1800.0,
-                                              "severity": {"C": {"mean": 0.1, "conc": 2.0}, "T": {"mean": 0.1, "conc": 2.0}}}}
+    fit = {"schema": "env.fit.v2", "model": "regime_compound_k2", "h_estimate_per_instance_day": 1.0,
+           "params": {"pi_T": 0.1, "kappa": 10.0, "tau_T_s": 1800.0,
+                      "severity": {"C": {"mean": 0.1, "conc": 2.0}, "T": {"mean": 0.1, "conc": 2.0}}}}
     (tmp_path / "fit.json").write_text(json.dumps(fit))
     p = tmp_path / "lh.toml"
     p.write_text(FAIL_SPEC.replace("FIT", str(tmp_path / "fit.json")).replace("HEADS", heads))

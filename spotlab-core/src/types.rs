@@ -966,6 +966,9 @@ impl Bill {
 pub enum PathClass {
     SameZone,
     CrossZone,
+    CrossRegion,
+    StoreSameRegion,
+    StoreCrossRegion,
     Egress,
 }
 

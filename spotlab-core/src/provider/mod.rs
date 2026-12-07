@@ -11,7 +11,7 @@ mod billing;
 mod notice;
 mod pricing;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -84,6 +84,12 @@ pub struct ProviderSpec {
     /// Optional `[capacity]` table (not in the §3 example; defaults apply when absent).
     #[serde(default)]
     pub capacity: CapacityTerms,
+    /// Optional `[network]` provider terms (EFA cross-AZ restriction, inter-zone latency).
+    #[serde(default)]
+    pub network: ProviderNetworkTerms,
+    /// Optional `[regions]` map of region name -> pinned AZ IDs and metadata.
+    #[serde(default)]
+    pub regions: BTreeMap<String, RegionSpec>,
     #[serde(rename = "instance_type")]
     pub instance_types: Vec<InstanceTypeSpec>,
 }
@@ -139,19 +145,92 @@ pub struct TransferPricing {
     pub same_zone_per_gb: f64,
     /// Charged once on each side of a cross-zone transfer.
     pub cross_zone_per_gb_each_way: f64,
+    /// Inter-region instance-to-instance transfer rates ($/GB, billed OUT at the source;
+    /// destination inbound is $0), keyed by directed corridor `"<src>-><dst>"`. A key
+    /// `"<src>->*"` explicitly declares a default for every destination of `src`; a corridor that
+    /// is neither listed nor covered by a declared default is unpriced (`None`).
+    #[serde(default)]
+    pub inter_region_per_gb: BTreeMap<String, f64>,
+    /// Object-store -> instance transfer rate ($/GB) within the same region (AWS S3->EC2: 0.0).
+    /// Absent = unknown.
+    #[serde(default)]
+    pub store_same_region_per_gb: Option<f64>,
+    /// Object-store -> instance cross-region rates ($/GB), keyed like `inter_region_per_gb`.
+    #[serde(default)]
+    pub store_cross_region_per_gb: BTreeMap<String, f64>,
 }
 
 impl TransferPricing {
-    /// Total cost of moving `bytes` over `path`. `None` for `Egress`, which `provider.v2` does not
-    /// price (no CORE flow leaves the provider).
+    /// Directed corridor lookup: `"<src>-><dst>"`, else a declared `"<src>->*"` default, else
+    /// `None` (never an implicit source-region fallback).
+    fn corridor_rate(map: &BTreeMap<String, f64>, src: &str, dst: &str) -> Option<f64> {
+        map.get(&format!("{src}->{dst}"))
+            .or_else(|| map.get(&format!("{src}->*")))
+            .copied()
+    }
+
+    /// Inter-region instance transfer rate ($/GB) from `src_region` to `dst_region`.
+    pub fn inter_region_rate(&self, src_region: &str, dst_region: &str) -> Option<f64> {
+        Self::corridor_rate(&self.inter_region_per_gb, src_region, dst_region)
+    }
+
+    /// Store -> instance cross-region transfer rate ($/GB) from `src_region` to `dst_region`.
+    pub fn store_cross_region_rate(&self, src_region: &str, dst_region: &str) -> Option<f64> {
+        Self::corridor_rate(&self.store_cross_region_per_gb, src_region, dst_region)
+    }
+
+    /// Total cost of moving `bytes` over `path` without region context.
+    /// `None` for `Egress` and for cross-region classes (use [`Self::cost_usd_for_regions`]).
     pub fn cost_usd(&self, bytes: u64, path: PathClass) -> Option<f64> {
+        self.cost_usd_for_regions(bytes, path, None, None)
+    }
+
+    /// Total cost of moving `bytes` over `path`, using `src_region` and `dst_region` for
+    /// cross-region classes.
+    pub fn cost_usd_for_regions(
+        &self,
+        bytes: u64,
+        path: PathClass,
+        src_region: Option<&str>,
+        dst_region: Option<&str>,
+    ) -> Option<f64> {
         let gb = bytes as f64 / BYTES_PER_GB;
         match path {
             PathClass::SameZone => Some(gb * self.same_zone_per_gb),
             PathClass::CrossZone => Some(gb * 2.0 * self.cross_zone_per_gb_each_way),
+            PathClass::CrossRegion => {
+                let (s, d) = (src_region?, dst_region?);
+                self.inter_region_rate(s, d).map(|r| gb * r)
+            }
+            PathClass::StoreSameRegion => self.store_same_region_per_gb.map(|r| gb * r),
+            PathClass::StoreCrossRegion => {
+                let (s, d) = (src_region?, dst_region?);
+                self.store_cross_region_rate(s, d).map(|r| gb * r)
+            }
             PathClass::Egress => None,
         }
     }
+}
+
+/// `[network]`: provider-level multi-zone networking terms (EFA scope, reference latencies).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProviderNetworkTerms {
+    /// Whether RDMA/EFA traffic can cross availability zones (AWS: false).
+    #[serde(default)]
+    pub efa_cross_zone: bool,
+    /// Reference same-region cross-AZ one-way latency, ms (optional; run config overrides).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_az_latency_ms: Option<f64>,
+    /// Reference inter-region one-way latency by directed pair `"<src>-><dst>"`, ms.
+    #[serde(default)]
+    pub inter_region_latency_ms: BTreeMap<String, f64>,
+}
+
+/// `[regions.<name>]`: pinned physical AZ IDs for one region.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RegionSpec {
+    #[serde(default)]
+    pub az_ids: Vec<String>,
 }
 
 /// `[capacity]`: provider terms. The experiment separately selects its availability model.
@@ -228,6 +307,32 @@ pub struct InstanceTypeSpec {
     /// Absent = unknown (the driver's `per_client_gbps = "catalog"` then uses a 48 Gbps default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight_source_gbps: Option<f64>,
+    /// Regions verified to offer this instance type (absent = unchecked / unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offered_regions: Option<BTreeSet<String>>,
+    /// Physical AZ IDs verified to offer this instance type (absent = unchecked / unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offered_az_ids: Option<BTreeSet<String>>,
+}
+
+impl InstanceTypeSpec {
+    /// Static offering-compatibility check (multizone.md §2.1, A.1): if `offered_az_ids` is
+    /// pinned, `az_id` must be present and listed; if `offered_regions` is pinned, `region` must
+    /// be listed. Absent fields are treated as unpinned (allowed).
+    pub fn is_offered_in(&self, region: &str, az_id: Option<&str>) -> bool {
+        if let Some(regions) = &self.offered_regions {
+            if !regions.contains(region) {
+                return false;
+            }
+        }
+        if let Some(az_ids) = &self.offered_az_ids {
+            match az_id {
+                Some(id) if az_ids.contains(id) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -283,6 +388,8 @@ pub struct ProviderModel {
     pub notice: Arc<dyn NoticeModel>,
     pub transfer: TransferPricing,
     pub capacity: CapacityTerms,
+    pub network: ProviderNetworkTerms,
+    pub regions: BTreeMap<String, RegionSpec>,
 }
 
 /// Validated provider terms and the implementations selected by its TOML. Run-specific
@@ -294,6 +401,8 @@ pub struct ProviderDescription {
     notice: SelectedNotice,
     transfer: TransferPricing,
     capacity: CapacityTerms,
+    network: ProviderNetworkTerms,
+    regions: BTreeMap<String, RegionSpec>,
 }
 
 enum SelectedNotice {
@@ -328,6 +437,8 @@ impl ProviderDescription {
                 notice: Arc::new(notice),
                 transfer: self.transfer,
                 capacity: self.capacity,
+                network: self.network,
+                regions: self.regions,
             },
             lead_s,
         ))
@@ -358,6 +469,26 @@ fn check_finite_nonneg(field: &str, v: f64) -> Result<(), CoreError> {
 
 fn check_opt(field: &str, v: Option<f64>) -> Result<(), CoreError> {
     v.map_or(Ok(()), |v| check_finite_nonneg(field, v))
+}
+
+/// A directed `"<src>-><dst>"` key; `wildcard` also allows a declared `"<src>->*"` default.
+fn check_region_pair(field: &str, pair: &str, wildcard: bool) -> Result<(), CoreError> {
+    match pair.split_once("->") {
+        Some((src, dst))
+            if !src.is_empty()
+                && src != "*"
+                && !dst.is_empty()
+                && !dst.contains("->")
+                && (wildcard || dst != "*")
+                && src != dst =>
+        {
+            Ok(())
+        }
+        _ => Err(CoreError::invalid(
+            field,
+            format!("expected \"<src>-><dst>\" with distinct regions, got {pair:?}"),
+        )),
+    }
 }
 
 impl InstanceTypeSpec {
@@ -487,6 +618,41 @@ impl ProviderSpec {
             "transfer.cross_zone_per_gb_each_way",
             self.transfer.cross_zone_per_gb_each_way,
         )?;
+        check_opt(
+            "transfer.store_same_region_per_gb",
+            self.transfer.store_same_region_per_gb,
+        )?;
+        for (field, map) in [
+            ("transfer.inter_region_per_gb", &self.transfer.inter_region_per_gb),
+            ("transfer.store_cross_region_per_gb", &self.transfer.store_cross_region_per_gb),
+        ] {
+            for (pair, &rate) in map {
+                check_region_pair(field, pair, true)?;
+                check_finite_nonneg(&format!("{field}[{pair}]"), rate)?;
+            }
+        }
+        check_opt(
+            "network.cross_az_latency_ms",
+            self.network.cross_az_latency_ms,
+        )?;
+        for (pair, &ms) in &self.network.inter_region_latency_ms {
+            check_region_pair("network.inter_region_latency_ms", pair, false)?;
+            check_finite_nonneg(&format!("network.inter_region_latency_ms[{pair}]"), ms)?;
+        }
+        for (region, spec) in &self.regions {
+            if region.is_empty() {
+                return Err(CoreError::invalid("regions", "empty region name"));
+            }
+            let mut seen = BTreeSet::new();
+            for id in &spec.az_ids {
+                if id.is_empty() || !seen.insert(id) {
+                    return Err(CoreError::invalid(
+                        format!("regions.{region}.az_ids"),
+                        format!("invalid or duplicate AZ id {id:?}"),
+                    ));
+                }
+            }
+        }
         for t in &self.instance_types {
             t.validate()?;
         }
@@ -497,6 +663,8 @@ impl ProviderSpec {
             notice,
             transfer: self.transfer.clone(),
             capacity: self.capacity.clone(),
+            network: self.network.clone(),
+            regions: self.regions.clone(),
         })
     }
 

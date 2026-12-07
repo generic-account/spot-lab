@@ -90,6 +90,84 @@ fn loads_providers_aws_toml() {
     assert_eq!(model.transfer.cost_usd(gb, PathClass::SameZone), Some(0.0));
     assert!((model.transfer.cost_usd(gb, PathClass::CrossZone).unwrap() - 0.02).abs() < 1e-12);
     assert_eq!(model.transfer.cost_usd(gb, PathClass::Egress), None);
+
+    // MZ0 transfer terms: inter-region EC2 and S3 -> EC2 (same-region free; cross-region OUT).
+    assert_eq!(model.transfer.cost_usd(gb, PathClass::StoreSameRegion), Some(0.0));
+    assert!(
+        (model
+            .transfer
+            .cost_usd_for_regions(gb, PathClass::CrossRegion, Some("us-east-1"), Some("us-east-2"))
+            .unwrap()
+            - 0.01)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (model
+            .transfer
+            .cost_usd_for_regions(gb, PathClass::CrossRegion, Some("us-east-1"), Some("us-west-2"))
+            .unwrap()
+            - 0.02)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (model
+            .transfer
+            .cost_usd_for_regions(
+                gb,
+                PathClass::StoreCrossRegion,
+                Some("us-east-1"),
+                Some("us-west-2"),
+            )
+            .unwrap()
+            - 0.02)
+            .abs()
+            < 1e-12
+    );
+    assert!(
+        (model
+            .transfer
+            .cost_usd_for_regions(
+                gb,
+                PathClass::StoreCrossRegion,
+                Some("us-east-1"),
+                Some("us-east-2"),
+            )
+            .unwrap()
+            - 0.01)
+            .abs()
+            < 1e-12
+    );
+    assert_eq!(
+        model.transfer.cost_usd_for_regions(
+            gb,
+            PathClass::CrossRegion,
+            Some("eu-west-1"),
+            Some("us-east-1"),
+        ),
+        None
+    );
+    // No implicit source-region default: an unlisted corridor out of a priced region is unpriced.
+    assert_eq!(model.transfer.inter_region_rate("us-east-1", "eu-west-1"), None);
+    assert_eq!(model.transfer.store_cross_region_rate("us-west-2", "eu-west-1"), None);
+    assert_eq!(model.transfer.inter_region_rate("us-east-2", "us-west-2"), Some(0.02));
+
+    // MZ0 network terms, AZ IDs, and regional offerings.
+    assert!(!model.network.efa_cross_zone);
+    assert_eq!(model.network.cross_az_latency_ms, Some(1.0));
+    assert_eq!(model.regions["us-east-1"].az_ids.len(), 6);
+    assert_eq!(model.regions["us-east-2"].az_ids.len(), 3);
+    assert_eq!(model.regions["us-west-2"].az_ids.len(), 4);
+    for s0_type in ["p5.48xlarge", "p5en.48xlarge", "g7e.24xlarge", "g7e.48xlarge"] {
+        let ty = model.catalog.instance_type(s0_type).unwrap();
+        for reg in ["us-east-1", "us-east-2", "us-west-2"] {
+            assert!(ty.is_offered_in(reg, None), "{s0_type} in {reg}");
+        }
+    }
+    let p5e = model.catalog.instance_type("p5e.48xlarge").unwrap();
+    assert!(!p5e.is_offered_in("us-east-1", None));
+    assert!(p5e.is_offered_in("us-east-2", None));
 }
 
 #[test]
@@ -133,6 +211,38 @@ fn rejects_bad_files() {
         "{text}\n[[instance_type]]\nname = \"p5.48xlarge\"\ngpu = \"h100_sxm\"\ngpus = 8\nhbm_gib_per_gpu = 80\nintra_node = \"nvlink\"\nnic_total_gbps = 3200\n"
     );
     assert!(ProviderSpec::from_toml_str(&dup).is_err());
+}
+
+#[test]
+fn inter_region_corridors_and_declared_defaults() {
+    let text = aws_text();
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("inter_region_per_gb = "))
+        .unwrap()
+        .to_owned();
+    // An explicitly declared "<src>->*" default covers other destinations; listed corridors win.
+    let wild = text.replacen(
+        &line,
+        "inter_region_per_gb = { \"us-east-1->us-east-2\" = 0.01, \"us-east-1->*\" = 0.02 }",
+        1,
+    );
+    let model = ProviderSpec::from_toml_str(&wild).unwrap().build(0.3).unwrap();
+    assert_eq!(model.transfer.inter_region_rate("us-east-1", "us-east-2"), Some(0.01));
+    assert_eq!(model.transfer.inter_region_rate("us-east-1", "eu-west-1"), Some(0.02));
+    assert_eq!(model.transfer.inter_region_rate("us-east-2", "us-east-1"), None);
+
+    // Keys must be directed corridors with distinct regions; "*" only as a destination.
+    for bad in [
+        "{ \"us-east-1\" = 0.02 }",
+        "{ \"*->us-east-1\" = 0.02 }",
+        "{ \"us-east-1->us-east-1\" = 0.0 }",
+        "{ \"us-east-1->us-east-2\" = -0.01 }",
+    ] {
+        let t = text.replacen(&line, &format!("inter_region_per_gb = {bad}"), 1);
+        let res = ProviderSpec::from_toml_str(&t).and_then(|s| s.build(0.3));
+        assert!(res.is_err(), "{bad}");
+    }
 }
 
 #[test]

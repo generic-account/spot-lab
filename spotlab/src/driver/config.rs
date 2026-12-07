@@ -355,7 +355,15 @@ use spotlab_core::env::{LaunchParams, RegimeChainMode, ShapeOverrides};
 use spotlab_core::{PoolEvent, Role};
 
 mod identity;
-pub use identity::{identify, ContentCache, InputRef, MarketEntry, Resolved, ResolvedRun, RunIdentity};
+mod multizone;
+pub use identity::{
+    calib_key, identify, matched_fleet_key, ContentCache, InputRef, MarketEntry, Resolved,
+    ResolvedRun, RunIdentity,
+};
+pub use multizone::{
+    AssignPolicy, CalibProtocol, InterZoneConfig, InterZoneLink, LaunchPolicy, MigrationScope,
+    PlacementConfig, RegionCoupling, RegionalOutageConfig, RegionalOutageStart, WeightStoreMode,
+};
 pub(super) use identity::RunSetup;
 #[cfg(test)]
 pub(in crate::driver) use identity::without_zero_detect;
@@ -401,6 +409,9 @@ pub struct RunConfig {
     pub pricing: Option<PricingConfig>,
     pub t0_utc: Option<String>,
     pub zone: String,
+    /// Multi-zone placement (`run.v3` only; `docs/design/multizone.md` §2.1, A.0).
+    #[serde(default)]
+    pub placement: Option<PlacementConfig>,
     /// Sorted set of every pool any candidate of the experiment can use (schemas §2.3). Empty =
     /// the pools of this run's candidate (spot and on-demand of each role's type).
     #[serde(default)]
@@ -1020,6 +1031,9 @@ pub struct Network {
     /// catalog single-flow limit × streams × TP (pp.md §3.2, §5.1). Unset: 16 [U].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pp_hop_streams: Option<u32>,
+    /// Multi-zone inter-zone link & store/migration settings (`run.v3` only; `multizone.md` A.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inter_zone: Option<InterZoneConfig>,
 }
 
 fn d_sharing() -> String {
@@ -1306,6 +1320,7 @@ impl Default for Network {
             handoff_protocol: d_handoff_protocol(),
             pp_hop_latency_us: None,
             pp_hop_streams: None,
+            inter_zone: None,
         }
     }
 }
@@ -1364,6 +1379,19 @@ pub struct EnvironmentConfig {
     /// manifest's `components.availability.window_start`.
     #[serde(default)]
     pub availability_window_start: Option<String>,
+    // ---- multi-zone & regional coupling (`run.v3` only; `multizone.md` §3, §5, A.0)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub az_map: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub regions: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region_coupling: Option<RegionCoupling>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub region_coupling_reuse_az: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rho_region: Option<toml::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regional_outage: Option<RegionalOutageConfig>,
 }
 
 /// `[environment.unavailable]`: the legacy forms (`from_fit`, `samples_s`) or episode windows
@@ -1589,6 +1617,12 @@ impl Default for EnvironmentConfig {
             unavailable: None,
             launch: None,
             availability_window_start: None,
+            az_map: BTreeMap::new(),
+            regions: BTreeMap::new(),
+            region_coupling: None,
+            region_coupling_reuse_az: BTreeMap::new(),
+            rho_region: None,
+            regional_outage: None,
         }
     }
 }
@@ -2082,6 +2116,7 @@ impl RunConfig {
         if self.schema != "run.v3" && (self.pricing.is_some() || self.t0_utc.is_some()) {
             return Err("[pricing] and t0_utc require run.v3".into());
         }
+        self.validate_multizone_static()?;
         match &self.pricing {
             Some(PricingConfig::Trace { .. }) if self.t0_utc.is_none() => {
                 return Err("trace pricing requires t0_utc".into());

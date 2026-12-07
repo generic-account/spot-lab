@@ -6,6 +6,20 @@
 #   - instance shapes and NICs: data/raw/awsdocs/ac.txt (accelerated-computing instance specs)
 #   - on-demand prices: data/raw/awsprice/od.json, us-east-1, Linux, shared tenancy,
 #     published 2026-11-24 (hawkFilePublicationDate 2026-11-24T23:14:17Z)
+#   - multi-zone terms (MZ0, 2026-12-06):
+#     - cross-AZ ($0.01/GB each way): AWS Data Transfer pricing (pricing-providers_sources.md S5)
+#     - inter-region EC2 and S3 -> EC2 transfer ($0.02/GB OUT between the study regions,
+#       $0.01/GB us-east-1 <-> us-east-2; inbound free; same-region S3 -> EC2 free): EC2
+#       On-Demand pricing page, "Data Transfer" section, and S3 pricing "Data transfer" tab
+#       (docs/design/pricing-providers_sources.md S60). Verbatim-verified: use1 -> use2 $0.01,
+#       usw2 -> use1 $0.02; the other four corridors are UNVERIFIED (published pattern; pin
+#       against the AWSDataTransfer offer file, S5)
+#     - inter-region / cross-AZ latencies: ESTIMATES (UNVERIFIED), see [network]
+#     - EFA scope ("EFA traffic can't cross Availability Zones or VPCs"): AWS EFA User Guide
+#     - physical AZ IDs: AWS Availability Zone IDs docs (use1-az1..6, use2-az1..3, usw2-az1..4)
+#     - regional offerings: data/raw/awsprice/advisor.json (2026-11-30) & Capacity Blocks snapshot
+#       (2026-12-03, pricing-providers_sources.md); per-AZ offered_az_ids UNKNOWN without AWS CLI
+#       `aws ec2 describe-instance-type-offerings --location-type availability-zone-id`
 #
 # Conventions in this file:
 #   - An omitted optional field means "not documented / unknown", never zero.
@@ -32,10 +46,39 @@ action = "terminate"            # default interruption behavior; "stop" is T2
 [transfer]
 same_zone_per_gb = 0.0
 cross_zone_per_gb_each_way = 0.01
+# Inter-region EC2 -> EC2 transfer OUT ($/GB), by directed corridor "<src>-><dst>"; destination
+# inbound is $0.00 (pricing-providers_sources.md S60). Only the study regions' corridors are
+# listed: any other corridor is unpriced and a run that reaches it is refused (no implicit
+# source-region default; a "<src>->*" key would declare one explicitly).
+inter_region_per_gb = { "us-east-1->us-east-2" = 0.01, "us-east-2->us-east-1" = 0.01, "us-east-1->us-west-2" = 0.02, "us-west-2->us-east-1" = 0.02, "us-east-2->us-west-2" = 0.02, "us-west-2->us-east-2" = 0.02 }
+# Object-store (S3) -> EC2 weight loads: same-region free; cross-region billed OUT at the source
+# region, same corridors and rates as EC2 (S60).
+store_same_region_per_gb = 0.0
+store_cross_region_per_gb = { "us-east-1->us-east-2" = 0.01, "us-east-2->us-east-1" = 0.01, "us-east-1->us-west-2" = 0.02, "us-west-2->us-east-1" = 0.02, "us-east-2->us-west-2" = 0.02, "us-west-2->us-east-2" = 0.02 }
 # egress: not priced in provider.v2 (no CORE flow leaves AWS)
 
 [capacity]
 on_demand_guaranteed = false    # on-demand capacity not guaranteed without reservations
+
+[network]
+# AWS EFA User Guide: "EFA traffic can't cross Availability Zones or VPCs." Cross-AZ flows force IP.
+efa_cross_zone = false
+# Reference one-way latencies (ms), ESTIMATES (UNVERIFIED; no AWS-published figure): ~half of
+# commonly reported RTTs (1-2 ms cross-AZ, 12-15 ms use1<->use2, 50-55 ms use2<->usw2,
+# 60-70 ms use1<->usw2). Not used for pricing; run configs set the simulated values in
+# [network.inter_zone]. Replace with measured RTT/2 before citing them.
+cross_az_latency_ms = 1.0       # ESTIMATE (UNVERIFIED)
+inter_region_latency_ms = { "us-east-1->us-east-2" = 7.0, "us-east-2->us-east-1" = 7.0, "us-east-1->us-west-2" = 32.0, "us-west-2->us-east-1" = 32.0, "us-east-2->us-west-2" = 26.0, "us-west-2->us-east-2" = 26.0 }
+
+# Pinned physical Availability Zone IDs for the three study regions (static across AWS accounts).
+[regions.us-east-1]
+az_ids = ["use1-az1", "use1-az2", "use1-az3", "use1-az4", "use1-az5", "use1-az6"]
+
+[regions.us-east-2]
+az_ids = ["use2-az1", "use2-az2", "use2-az3"]
+
+[regions.us-west-2]
+az_ids = ["usw2-az1", "usw2-az2", "usw2-az3", "usw2-az4"]
 
 # ---------------------------------------------------------------------------------------------
 # Single-flow limits (arch §12.4, EC2-wide): 5 Gbps outside a cluster placement group, 10 Gbps
@@ -67,6 +110,7 @@ burst = { baseline_gbps = 3200, burst_gbps = 3200, burst_s = 0 }
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25, rdma = 400 }
 on_demand_per_hour = 55.04
 weight_source_gbps = 48
+offered_regions = ["us-east-1", "us-east-2", "us-west-2"]   # offered_az_ids: UNKNOWN (needs AWS CLI)
 
 [[instance_type]]
 name = "p5en.48xlarge"
@@ -84,6 +128,7 @@ nic_protocol_cap_gbps = { rdma = 3200 }
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }   # rdma single-flow: UNKNOWN
 on_demand_per_hour = 63.296
 weight_source_gbps = 48
+offered_regions = ["us-east-1", "us-east-2", "us-west-2"]   # offered_az_ids: UNKNOWN (needs AWS CLI)
 
 [[instance_type]]
 name = "p5e.48xlarge"
@@ -95,6 +140,7 @@ nic_total_gbps = 3200
 # nic_protocol_cap_gbps: UNKNOWN
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 weight_source_gbps = 48
+offered_regions = ["us-east-2", "us-west-2"]   # unlisted in us-east-1 (Capacity Blocks snapshot); offered_az_ids: UNKNOWN
 # on_demand_per_hour: UNKNOWN — p5e has no public on-demand price in od.json (capacity blocks
 # only). Unpriced types are rejected by CatalogPricing::check_priced; use p5en for H200 runs.
 
@@ -116,6 +162,7 @@ nic_total_gbps = 20             # "up to 20 Gigabit"
 burst = { baseline_gbps = 2.5, burst_gbps = 20, burst_s = 300 }
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 1.861
+offered_regions = ["us-east-1", "us-east-2", "us-west-2"]
 
 [[instance_type]]
 name = "g6e.2xlarge"
@@ -128,6 +175,7 @@ nic_total_gbps = 20             # "up to 20 Gigabit"
 burst = { baseline_gbps = 5, burst_gbps = 20, burst_s = 300 }
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 2.24208
+offered_regions = ["us-east-1", "us-east-2", "us-west-2"]
 
 [[instance_type]]
 name = "g6e.4xlarge"
@@ -140,6 +188,7 @@ nic_total_gbps = 20             # sustained
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 3.00424
 weight_source_gbps = 16.8
+offered_regions = ["us-east-1", "us-east-2", "us-west-2"]
 
 [[instance_type]]
 name = "g6e.8xlarge"
@@ -151,6 +200,7 @@ nic_total_gbps = 25
 # nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 4.52856
+offered_regions = ["us-east-1", "us-east-2", "us-west-2"]
 
 [[instance_type]]
 name = "g6e.16xlarge"
@@ -162,6 +212,7 @@ nic_total_gbps = 35
 # nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 7.57719
+offered_regions = ["us-east-1", "us-east-2", "us-west-2"]
 
 [[instance_type]]
 name = "g6e.12xlarge"
@@ -174,6 +225,7 @@ nic_total_gbps = 100
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 10.49264
 weight_source_gbps = 40
+offered_regions = ["us-east-1", "us-east-2", "us-west-2"]
 
 [[instance_type]]
 name = "g6e.24xlarge"
@@ -185,6 +237,7 @@ nic_total_gbps = 200
 # nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 15.06559
+offered_regions = ["us-east-1", "us-east-2", "us-west-2"]
 
 [[instance_type]]
 name = "g6e.48xlarge"
@@ -197,6 +250,7 @@ nic_total_gbps = 400
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 30.13118
 weight_source_gbps = 48
+offered_regions = ["us-east-1", "us-east-2", "us-west-2"]
 
 # ---- RTX PRO 6000 Server 96 GB (g7e, PCIe, no NVLink) ---------------------------------------
 # EFA from g7e.8xlarge; RDMA caps UNKNOWN (left out). All g7e NIC figures are sustained per od.json.
@@ -211,6 +265,7 @@ nic_total_gbps = 50
 # nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 3.36312
+offered_regions = ["us-east-1", "us-east-2", "us-west-2"]
 
 [[instance_type]]
 name = "g7e.4xlarge"
@@ -222,6 +277,7 @@ nic_total_gbps = 50
 # nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 3.99816
+offered_regions = ["us-east-1", "us-east-2", "us-west-2"]
 
 [[instance_type]]
 name = "g7e.8xlarge"
@@ -233,6 +289,7 @@ nic_total_gbps = 100
 # nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 5.26824
+offered_regions = ["us-east-1", "us-east-2", "us-west-2"]
 
 [[instance_type]]
 name = "g7e.12xlarge"
@@ -244,6 +301,7 @@ nic_total_gbps = 400
 # nic_protocol_cap_gbps: no documented per-protocol sub-cap (consumers use nic_total_gbps)
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 8.28608
+offered_regions = ["us-east-1", "us-east-2", "us-west-2"]
 
 [[instance_type]]
 name = "g7e.24xlarge"
@@ -256,6 +314,7 @@ nic_total_gbps = 800
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 16.57216
 weight_source_gbps = 48
+offered_regions = ["us-east-1", "us-east-2", "us-west-2"]   # offered_az_ids: UNKNOWN (needs AWS CLI)
 
 [[instance_type]]
 name = "g7e.48xlarge"
@@ -268,3 +327,4 @@ nic_total_gbps = 1600
 single_flow_gbps = { ip = 5, ip_placement_group = 10, ip_ena_express = 25 }
 on_demand_per_hour = 33.14432
 weight_source_gbps = 48
+offered_regions = ["us-east-1", "us-east-2", "us-west-2"]   # offered_az_ids: UNKNOWN (needs AWS CLI)

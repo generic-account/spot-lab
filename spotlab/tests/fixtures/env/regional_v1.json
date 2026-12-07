@@ -1,0 +1,70 @@
+{
+  "schema": "env.regional.v1",
+  "source": {
+    "dataset": "synthetic:aws3_fixture",
+    "tick_s": 195
+  },
+  "defaults": {
+    "start": "poisson",
+    "duration": "lognormal",
+    "overlap": "no_extend"
+  },
+  "sets": {
+    "us-east-1": {
+      "rate_per_day": 0.8,
+      "lognormal": {
+        "mu": 7.6,
+        "sigma": 0.9
+      },
+      "a": 0.05,
+      "a_ci90": [0.03, 0.08],
+      "joint_spells_s": [1800.0, 3600.0, 7200.0],
+      "censored_s": []
+    },
+    "us-east-2": {
+      "rate_per_day": 0.5,
+      "lognormal": {
+        "mu": 7.4,
+        "sigma": 0.85
+      },
+      "a": 0.03,
+      "a_ci90": [0.015, 0.05],
+      "joint_spells_s": [1200.0, 2700.0],
+      "censored_s": []
+    },
+    "us-west-2": {
+      "rate_per_day": 0.3,
+      "lognormal": {
+        "mu": 7.2,
+        "sigma": 0.8
+      },
+      "a": 0.015,
+      "a_ci90": [0.005, 0.03],
+      "joint_spells_s": [900.0, 2100.0],
+      "censored_s": []
+    },
+    "pooled": {
+      "rate_per_day": 0.6,
+      "lognormal": {
+        "mu": 7.5,
+        "sigma": 0.88
+      },
+      "a": 0.035,
+      "a_ci90": [0.02, 0.055],
+      "joint_spells_s": [1200.0, 2700.0, 5400.0],
+      "censored_s": []
+    }
+  },
+  "region_map": {
+    "us-east-1": "us-east-1",
+    "us-east-2": "us-east-2",
+    "us-west-2": "us-west-2",
+    "*": "pooled"
+  },
+  "fit": {
+    "method": "synthetic_fixture"
+  },
+  "caveats": [
+    "Synthetic env.regional.v1 fixture for multizone C1/B2 tests (docs/design/multizone.md §3.5, A.4)."
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "schema": "env.regional_calib.v1",
+  "calib_key": "490a62a01f976a43",
+  "protocol": {
+    "seeds_cal": [1001, 1200],
+    "seeds_val": [2001, 2100],
+    "measurement_window_d": [7.0, 67.0],
+    "tol_cal": 0.001,
+    "tol_val": 0.005,
+    "fwer_alpha": 0.05
+  },
+  "per_pool": {
+    "p5.48xlarge|us-east-1a|spot": {
+      "s": 0.82,
+      "target_cal": 0.25,
+      "achieved_cal": 0.2504,
+      "target_val": 0.249,
+      "achieved_val": 0.250,
+      "diff_val": 0.001,
+      "ci_bonf": [-0.003, 0.005]
+    },
+    "p5.48xlarge|us-east-1b|spot": {
+      "s": 0.82,
+      "target_cal": 0.25,
+      "achieved_cal": 0.2502,
+      "target_val": 0.251,
+      "achieved_val": 0.2505,
+      "diff_val": -0.0005,
+      "ci_bonf": [-0.004, 0.003]
+    },
+    "p5.48xlarge|us-east-1c|spot": {
+      "s": 0.82,
+      "target_cal": 0.25,
+      "achieved_cal": 0.2497,
+      "target_val": 0.248,
+      "achieved_val": 0.2485,
+      "diff_val": 0.0005,
+      "ci_bonf": [-0.003, 0.004]
+    }
+  },
+  "infeasible": [],
+  "failed_val": [],
+  "mode": "held"
+}

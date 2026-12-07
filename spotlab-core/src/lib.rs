@@ -19,8 +19,8 @@ pub use error::CoreError;
 pub use keyhash::{key_hash, keyed_uniform, KeyPart};
 pub use provider::{
     AwsLinuxV1, BillingSpec, BurstTerms, CapacityTerms, Catalog, CatalogPricing, InstanceTypeSpec,
-    IntraNode, LeadMixture, NoticeSpec, ProtocolCaps, ProviderModel, ProviderSpec, RefundSpec,
-    SingleFlowLimits, TransferPricing,
+    IntraNode, LeadMixture, NoticeSpec, ProtocolCaps, ProviderModel, ProviderNetworkTerms,
+    ProviderSpec, RefundSpec, RegionSpec, SingleFlowLimits, TransferPricing,
 };
 pub use traits::{
     reference_stats, Availability, BillingRules, Ctx, EnvironmentProcess, EventStream, NoticeModel,
