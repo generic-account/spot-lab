@@ -28,10 +28,6 @@ use super::record::{metrics, recovery_path, slo_mask, status_str};
 use super::readout::{ReplicaEventRec, RoleDetectStats, RoleReplicaSummary, RuntimeReadout};
 use super::{Driver, Workload};
 
-// TEMPORARY (WP7): `Driver::readout()` until the driver lead implements `RuntimeReadout`.
-#[path = "readout_shim.rs"]
-mod readout_shim;
-
 pub const OUTPUTS_SCHEMA: &str = "outputs.v3";
 pub const INSTANCE_EVENTS_FILTER: &str = "used_pools.v2";
 pub const COST_ATTRIBUTION: &str = "final_bill_split.v1";
@@ -835,7 +831,7 @@ impl Driver {
         if level == Level::Full {
             put("flows.parquet", "flows.v2", self.flows_table()?)?;
         }
-        put("replica_events.parquet", "replica_events.v1", replica_events_table(&self.readout())?)?;
+        put("replica_events.parquet", "replica_events.v1", replica_events_table(self.readout())?)?;
         // Per-pass tables (schemas §6.7.9): streamed during the run, closed at its end.
         for (name, entry) in &self.pass_files {
             files.insert(name.clone(), entry.clone());

@@ -164,7 +164,8 @@ impl ShrinkRestart {
         }
     }
 
-    /// Owned standbys booted and waiting, unnoticed.
+    /// Owned replacements booted and waiting, unnoticed: standbys, and a promoted one a failed
+    /// restore left reserved on the stopped replica (the driver keeps it there, booted).
     fn booted_standbys(&self, ctx: &dyn Ctx, replica: ReplicaId) -> Vec<InstanceId> {
         self.tracks.get(&replica).map_or_else(Vec::new, |t| {
             t.standbys
@@ -172,11 +173,16 @@ impl ShrinkRestart {
                 .copied()
                 .filter(|&s| {
                     ctx.instance(s).is_some_and(|v| {
-                        v.standby && v.state == LifecycleState::Standby && v.notice_deadline.is_none()
+                        v.notice_deadline.is_none()
+                            && if v.standby { v.state == LifecycleState::Standby } else { booted(ctx, s) }
                     })
                 })
                 .collect()
         })
+    }
+
+    fn owned(&self, replica: ReplicaId, id: InstanceId) -> bool {
+        self.tracks.get(&replica).is_some_and(|t| t.standbys.contains(&id))
     }
 
     /// Hands the stopped execution `key` to the in-place repair.
@@ -208,7 +214,7 @@ impl ShrinkRestart {
             return;
         }
         let track = self.tracks.entry(replica).or_default();
-        if view.state != ReplicaState::Reconfiguring || track.stopped != Some(view.key) {
+        if view.state != ReplicaState::Orphaned || track.stopped != Some(view.key) {
             return;
         }
         let occupants = occupants(&view);
@@ -222,11 +228,14 @@ impl ShrinkRestart {
             self.delegate(ctx, view.key);
             return;
         }
+        // An owned replacement seated by a failed restore is a replacement, not a survivor.
+        let mine = track.standbys.clone();
         let survivors: Vec<(usize, InstanceId)> =
-            occupants.iter().copied().filter(|&(_, id)| booted(&*ctx, id)).collect();
+            occupants.iter().copied().filter(|&(_, id)| !mine.contains(&id) && booted(&*ctx, id)).collect();
         // Reserved launches still booting (a repair's replacements).
-        let booting = occupants.iter().any(|&(_, id)| available(&*ctx, id) && !booted(&*ctx, id));
-        let owns = !track.standbys.is_empty();
+        let booting =
+            occupants.iter().any(|&(_, id)| !mine.contains(&id) && available(&*ctx, id) && !booted(&*ctx, id));
+        let owns = !mine.is_empty();
         let shrink = narrower(ctx, view.role, survivors.len(), width).filter(|_| !booting);
         // At the planned width with no replacements of ours: shrink when a narrower layout
         // fits, else repair in place.
@@ -301,7 +310,18 @@ impl ShrinkRestart {
         // Standbys stay owned until the planned-width join (`on_replica_ready`): if this restore
         // fails before activation they return to the standby pool and the next evaluation must
         // still count them.
-        let mut fill = rest.into_iter().chain(ready.iter().map(|&s| SlotTarget::PromoteStandby(s)));
+        // A replacement a failed restore left reserved keeps its slot; the others are promoted
+        // (or reserved, when no longer standbys) into the vacant ones.
+        let mut free = Vec::new();
+        for &s in ready {
+            let seat = view.slots.iter().position(|o| *o == SlotOccupancy::PendingLaunch(s));
+            match seat.filter(|&i| i < width && slots[i].is_none()) {
+                Some(i) => slots[i] = Some(SlotTarget::KeepReservation(s)),
+                None if ctx.instance(s).is_some_and(|v| v.standby) => free.push(SlotTarget::PromoteStandby(s)),
+                None => free.push(SlotTarget::Use(s)),
+            }
+        }
+        let mut fill = rest.into_iter().chain(free);
         for slot in slots.iter_mut().filter(|s| s.is_none()) {
             *slot = fill.next();
         }
@@ -337,9 +357,10 @@ impl ShrinkRestart {
         let have = match view.state {
             ReplicaState::Serving if view.layout == full => return,
             ReplicaState::Serving => view.members.iter().filter(|m| available(&*ctx, m.instance)).count(),
-            ReplicaState::Reconfiguring if stopped == Some(view.key) => {
-                occupants(&view).iter().filter(|&&(_, id)| available(&*ctx, id)).count()
-            }
+            ReplicaState::Orphaned if stopped == Some(view.key) => occupants(&view)
+                .iter()
+                .filter(|&&(_, id)| available(&*ctx, id) && !self.owned(replica, id))
+                .count(),
             // A planned execution: a member's loss stops it and comes back through
             // `on_replica_lost`.
             _ => return,
@@ -398,12 +419,16 @@ impl RecoveryPolicy for ShrinkRestart {
             self.lost_standby(ctx, inst);
             return;
         }
-        // An unowned standby is not this policy's to replace at `W > 1`.
+        // The driver names the execution as the controller sees it (a member of one whose loss
+        // is not detected yet: the masked pre-loss key). An unowned standby is in none: not this
+        // policy's to replace at `W > 1`.
         let Some(key) = execution else { return };
         if self.at != ReplaceAt::Notice {
             return;
         }
-        let Some(view) = ctx.replica(key.replica).filter(|v| v.key == key) else { return };
+        // The controller's view of the replica: before an earlier loss's detection it is the
+        // masked pre-loss execution, whose key may trail the one the notice names.
+        let Some(view) = ctx.replica(key.replica).filter(|v| v.key.generation <= key.generation) else { return };
         if self.baseline(key.replica) {
             self.r.on_member_notice(ctx, execution, inst);
             return;

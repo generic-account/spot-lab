@@ -8,7 +8,10 @@
 //! * A packed instance hosts several width-1 replicas. They are told about its notice and its
 //!   loss one by one, and share one replacement: the first replica launches it, the others
 //!   keep a reservation on it.
-//! * A refused launch leaves its slot vacant and is retried at the refusal's `until`.
+//! * A refused launch leaves its slot vacant; this policy retries it at the refusal's `until`
+//!   (its own timer: the driver never re-launches). Packed neighbours wait for that retry (they
+//!   stay orphaned) and then keep a reservation on its replacement.
+//! * Only an orphaned execution (lost, awaiting repair; `docs/design/pp.md` §6.2) is repaired.
 //! * A lost standby is replaced like for like.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -119,6 +122,12 @@ pub(crate) fn single_plan(view: &ReplicaView, slots: Vec<SlotTarget>) -> Plan {
     }
 }
 
+enum Sibling {
+    Occupant(InstanceId),
+    Waiting,
+    None,
+}
+
 enum Retry {
     Replica(ReplicaId),
     Standby(LaunchRequest),
@@ -136,6 +145,8 @@ pub(crate) struct Repair {
     refused: BTreeMap<InstanceId, Time>,
     /// Replicas with a retry timer armed.
     retrying: BTreeSet<ReplicaId>,
+    /// Of those, the replicas retrying their own refused launch (packed neighbours wait for it).
+    relaunching: BTreeSet<ReplicaId>,
     /// Executions already planned at their notice.
     prebooted: BTreeSet<ExecutionKey>,
     /// Standbys already replaced at their notice.
@@ -156,6 +167,7 @@ impl Repair {
             successor: BTreeMap::new(),
             refused: BTreeMap::new(),
             retrying: BTreeSet::new(),
+            relaunching: BTreeSet::new(),
             prebooted: BTreeSet::new(),
             replaced_standbys: BTreeSet::new(),
         }
@@ -218,22 +230,38 @@ impl Repair {
             } else {
                 None
             };
-            if let Some(next) = seat.and_then(|s| self.successor.get(&s)).copied() {
-                if available(ctx, next) {
-                    slots.push(SlotTarget::KeepReservation(next));
-                    continue;
+            if let Some(s) = seat {
+                // The shared replacement: one this policy launched, possibly on a retry by a
+                // packed neighbour after a refusal.
+                let known = self.successor.get(&s).copied().filter(|n| available(ctx, *n));
+                match known.map(Sibling::Occupant).unwrap_or_else(|| self.sibling(ctx, replica, s)) {
+                    Sibling::Occupant(next) => {
+                        self.successor.insert(s, next);
+                        slots.push(SlotTarget::KeepReservation(next));
+                        continue;
+                    }
+                    // A neighbour retries its refused launch: wait for it.
+                    Sibling::Waiting => {
+                        let until = self.refused.get(&s).copied().filter(|u| *u > now).unwrap_or(now + RETRY_S);
+                        blocked_until = Some(blocked_until.map_or(until, |b: Time| b.min(until)));
+                        slots.push(SlotTarget::Vacant);
+                        continue;
+                    }
+                    Sibling::None => {}
                 }
-            }
-            if let Some(until) = seat.and_then(|s| self.refused.get(&s)).copied().filter(|u| *u > now) {
-                blocked_until = Some(blocked_until.map_or(until, |b: Time| b.min(until)));
-                slots.push(SlotTarget::Vacant);
-                continue;
             }
             launch_slots.push((i, seat));
             slots.push(SlotTarget::Launch(member_request(view)));
         }
-        let mut retry_at = blocked_until;
+        if let Some(at) = blocked_until {
+            // Plan nothing yet: the execution stays orphaned (repairable) until the retry.
+            if self.retrying.insert(replica) {
+                self.timers.arm(ctx, at, Retry::Replica(replica));
+            }
+            return;
+        }
         if let Ok(ticket) = ctx.reconfigure(single_plan(view, slots)) {
+            let mut retry_at: Option<Time> = None;
             for ((_, seat), (_, _, outcome)) in launch_slots.iter().zip(&ticket.launches) {
                 match accepted(outcome) {
                     Ok(id) => {
@@ -242,27 +270,54 @@ impl Repair {
                             self.refused.remove(s);
                         }
                     }
+                    // The applied plan leaves the slot vacant; this policy retries it at `until`
+                    // and packed neighbours wait for that retry rather than ask again.
                     Err(until) => {
                         let at = retry_time(now, until);
+                        retry_at = Some(retry_at.map_or(at, |r: Time| r.min(at)));
                         if let Some(s) = seat {
                             self.refused.insert(*s, at);
                         }
-                        retry_at = Some(retry_at.map_or(at, |b| b.min(at)));
                     }
                 }
             }
-        }
-        if let Some(at) = retry_at {
-            if self.retrying.insert(replica) {
-                self.timers.arm(ctx, at, Retry::Replica(replica));
+            if let Some(at) = retry_at {
+                self.relaunching.insert(replica);
+                if self.retrying.insert(replica) {
+                    self.timers.arm(ctx, at, Retry::Replica(replica));
+                }
             }
+        }
+    }
+
+    /// What a packed neighbour sharing `seat` holds: its replacement, a pending retry of a
+    /// refused one, or nothing.
+    fn sibling(&self, ctx: &dyn Ctx, replica: ReplicaId, seat: InstanceId) -> Sibling {
+        let mut waiting = false;
+        for (&other, _) in self.seat.iter().filter(|(r, s)| **r != replica && **s == seat) {
+            let Some(v) = ctx.replica(other) else { continue };
+            match v.slots.first() {
+                Some(SlotOccupancy::PendingLaunch(id)) if *id != seat && available(ctx, *id) => {
+                    return Sibling::Occupant(*id)
+                }
+                Some(SlotOccupancy::Attached(m)) if m.instance != seat && available(ctx, m.instance) => {
+                    return Sibling::Occupant(m.instance)
+                }
+                _ if self.relaunching.contains(&other) => waiting = true,
+                _ => {}
+            }
+        }
+        if waiting {
+            Sibling::Waiting
+        } else {
+            Sibling::None
         }
     }
 
     /// Repairs `expected` if it is still the replica's current, stopped execution.
     pub(crate) fn repair(&mut self, ctx: &mut dyn Ctx, expected: ExecutionKey) {
         if let Some(view) = ctx.replica(expected.replica) {
-            if view.key == expected && view.state == ReplicaState::Reconfiguring {
+            if view.key == expected && view.state == ReplicaState::Orphaned {
                 self.plan(ctx, &view, false);
             }
         }
@@ -285,7 +340,8 @@ impl Repair {
             }
             Some(key) => {
                 let Some(view) = ctx.replica(key.replica) else { return };
-                if view.key != key || !self.prebooted.insert(key) {
+                // A replica being rebuilt already has its plan; the member's loss brings it back.
+                if view.key != key || view.state == ReplicaState::Reconfiguring || !self.prebooted.insert(key) {
                     return;
                 }
                 let preboot = view.state == ReplicaState::Serving;
@@ -341,8 +397,12 @@ impl Repair {
             Some(Retry::Standby(req)) => self.launch_standby(ctx, req),
             Some(Retry::Replica(replica)) => {
                 self.retrying.remove(&replica);
+                self.relaunching.remove(&replica);
+                // Still orphaned, or rebuilding with a slot its refused launch left vacant.
                 if let Some(view) = ctx.replica(replica) {
-                    if view.state == ReplicaState::Reconfiguring {
+                    let vacancy = view.state == ReplicaState::Reconfiguring
+                        && view.slots.iter().any(|s| *s == SlotOccupancy::Vacant);
+                    if view.state == ReplicaState::Orphaned || vacancy {
                         self.plan(ctx, &view, false);
                     }
                 }

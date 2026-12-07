@@ -95,7 +95,7 @@ fn fallback_fixture(extra: Vec<PoolEvent>, lead: Vec<(u64, Time)>) -> Fx {
 fn run(f: Fx, params: OpfParams) -> Driver {
     driver(
         f,
-        Box::new(OverprovisionFallback::with_params(
+        Box::new(OverprovisionFallback::new(
             true,
             ReplaceAt::Notice,
             params,
@@ -106,65 +106,62 @@ fn run(f: Fx, params: OpfParams) -> Driver {
     .driver
 }
 
-/// Keep the concrete policy accessible for assertions on ownership and obligations.
-struct InspectedOpf {
-    policy: Arc<Mutex<OverprovisionFallback>>,
-    failures: Arc<Mutex<Vec<FailKind>>>,
-}
+/// A shared handle on a policy, so the test can inspect it after the run.
+struct Shared<P>(Arc<Mutex<P>>);
 
-impl RecoveryPolicy for InspectedOpf {
+impl<P: RecoveryPolicy> RecoveryPolicy for Shared<P> {
     fn name(&self) -> &'static str {
-        "overprovision_fallback"
+        self.0.lock().unwrap().name()
     }
-    fn on_notice(&mut self, c: &mut dyn Ctx, id: InstanceId, t: Time) {
-        self.policy.lock().unwrap().on_notice(c, id, t);
+    fn on_member_notice(&mut self, c: &mut dyn Ctx, e: Option<ExecutionKey>, i: InstanceId, t: Time) {
+        self.0.lock().unwrap().on_member_notice(c, e, i, t)
     }
-    fn on_kill(&mut self, c: &mut dyn Ctx, id: InstanceId, f: &[RequestId], zero: bool) {
-        self.policy.lock().unwrap().on_kill(c, id, f, zero);
+    fn on_replica_lost(&mut self, c: &mut dyn Ctx, l: &ReplicaLost) {
+        self.0.lock().unwrap().on_replica_lost(c, l)
     }
-    fn on_ready(&mut self, c: &mut dyn Ctx, id: InstanceId) {
-        self.policy.lock().unwrap().on_ready(c, id);
+    fn on_request_failed(&mut self, c: &mut dyn Ctx, f: &[FailedInfo]) {
+        self.0.lock().unwrap().on_request_failed(c, f)
+    }
+    fn on_replica_ready(&mut self, c: &mut dyn Ctx, e: Option<ExecutionKey>, s: Option<InstanceId>) {
+        self.0.lock().unwrap().on_replica_ready(c, e, s)
+    }
+    fn on_replica_drained(&mut self, c: &mut dyn Ctx, e: ExecutionKey) {
+        self.0.lock().unwrap().on_replica_drained(c, e)
     }
     fn on_timer(&mut self, c: &mut dyn Ctx, tag: u64) {
-        self.policy.lock().unwrap().on_timer(c, tag);
+        self.0.lock().unwrap().on_timer(c, tag)
     }
-    fn on_drained(&mut self, c: &mut dyn Ctx, id: InstanceId) {
-        self.policy.lock().unwrap().on_drained(c, id);
+    fn on_migration(&mut self, c: &mut dyn Ctx, ev: &MigrationReport) {
+        self.0.lock().unwrap().on_migration(c, ev)
     }
-    fn on_failed(&mut self, c: &mut dyn Ctx, failed: &[FailedInfo]) {
-        self.failures
-            .lock()
-            .unwrap()
-            .extend(failed.iter().map(|f| f.reason));
-        self.policy.lock().unwrap().on_failed(c, failed);
+    fn on_action(&mut self, c: &mut dyn Ctx, id: ActionId, o: &ActionOutcome) {
+        self.0.lock().unwrap().on_action(c, id, o)
     }
-    fn wants_drained(&self) -> bool {
-        self.policy.lock().unwrap().wants_drained()
+    fn set_role_targets(&mut self, t: &BTreeMap<Role, u32>) {
+        self.0.lock().unwrap().set_role_targets(t)
     }
-    fn set_role_targets(&mut self, targets: &BTreeMap<Role, u32>) {
-        self.policy.lock().unwrap().set_role_targets(targets);
+    fn probe_deferrals(&self, role: Role) -> spotlab_core::ProbeDeferrals {
+        self.0.lock().unwrap().probe_deferrals(role)
     }
 }
 
-fn run_inspected(
-    f: Fx,
-    params: OpfParams,
-) -> (Driver, Arc<Mutex<OverprovisionFallback>>, Vec<FailKind>) {
-    let p = Arc::new(Mutex::new(OverprovisionFallback::with_params(
-        true,
-        ReplaceAt::Notice,
-        params,
-    )));
-    let failures = Arc::new(Mutex::new(Vec::new()));
-    let d = driver(
-        f,
-        Box::new(InspectedOpf {
-            policy: p.clone(),
-            failures: failures.clone(),
-        }),
-    );
-    let d = d.run().unwrap().driver;
-    let failures = failures.lock().unwrap().clone();
+/// The run, the policy (for its bookkeeping assertions), and the request failures by reason in
+/// callback order: kill-time and window failures reach the policy inside `on_replica_lost`,
+/// request-only ones through `on_request_failed` (the legacy `on_failed` heard both).
+fn run_inspected(f: Fx, params: OpfParams) -> (Driver, Arc<Mutex<OverprovisionFallback>>, Vec<FailKind>) {
+    let p = Arc::new(Mutex::new(OverprovisionFallback::new(true, ReplaceAt::Notice, params)));
+    let (policy, _, calls) = recorded(Shared(p.clone()), false);
+    let d = driver(f, policy).run().unwrap().driver;
+    let failures = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .flat_map(|c| match c {
+            Call::Lost { lost, .. } => lost.failures.iter().map(|f| f.reason).collect::<Vec<_>>(),
+            Call::Failed { failed, .. } => failed.iter().map(|f| f.reason).collect(),
+            _ => Vec::new(),
+        })
+        .collect();
     (d, p, failures)
 }
 
@@ -204,6 +201,13 @@ fn bill(d: &Driver, id: u64) -> spotlab_core::Bill {
 
 fn legacy_params() -> OpfParams {
     OpfParams::default()
+}
+
+/// Position of the policy's loss callback for the kill `kill:{id}` (the legacy `on_kill:{id}`;
+/// v3 traces `on_replica_lost:*` after the kill).
+fn loss_callback(trace: &[String], id: u64) -> usize {
+    let kill = pos(trace, &format!("kill:{id}"));
+    kill + trace[kill..].iter().position(|e| e.starts_with("on_replica_lost:")).unwrap_or_else(|| panic!("no loss callback after kill:{id}: {trace:#?}"))
 }
 
 /// Tests 1–3 and 18. The kill occurs at 15 while the obligation awaits its timer at 40.
@@ -321,7 +325,10 @@ fn opf_interrupted_replacement_has_own_obligation() {
     );
     assert_eq!(launch_rows(&d), [(1, 10.0), (2, 11.0)]);
     assert_eq!(recovery_rows(&d, 0), [("notice", "launched", 10.0)]);
-    assert_eq!(recovery_rows(&d, 1), [("notice", "launched", 11.0)]);
+    // converge: the noticed pending replacement ends its rebuild (StartupNotice), so the loss
+    // (spec §3.1 Phase 5a) precedes the notice (5c) and the recovery is labelled "kill"; the
+    // launch time is unchanged.
+    assert_eq!(recovery_rows(&d, 1), [("kill", "launched", 11.0)]);
 }
 
 /// Test 5. The warm standby serves capacity before the kill; replenish only at the kill.
@@ -373,8 +380,14 @@ fn opf_commits_drains_and_fences_timeout() {
         d.insts[&InstanceId(1)].end,
         Some((43.0, EndKind::UserTerminate))
     );
-    assert!(pos(&d.trace, "on_drained:1") < pos(&d.trace, "terminate:1"));
-    assert!(pos(&d.trace, "terminate:1") < pos(&d.trace, "timer:1"));
+    // converge: the drain completes in the engine at 43 and `on_replica_drained` follows at
+    // that same t (replica-keyed trace); the drain-timeout timer (the last timer) fires later,
+    // fenced.
+    let drained = pos(&d.trace, "on_replica_drained:0");
+    assert!(pos(&d.trace, "engine:WorkerRemoved@43") < drained);
+    assert!(drained < pos(&d.trace, "terminate:1"));
+    let last_timer = d.trace.iter().rposition(|s| s.starts_with("timer:")).unwrap();
+    assert!(pos(&d.trace, "terminate:1") < last_timer);
 }
 
 fn check_abandoned(lead: Time) {
@@ -401,7 +414,8 @@ fn check_abandoned(lead: Time) {
     );
     assert!(bill(&d, 2).refunded > 0.0);
     assert!(recovery_rows(&d, 2).is_empty());
-    assert!(d.trace.iter().any(|e| e == "on_kill:2"));
+    // The pre-spin's kill reaches the policy (legacy `on_kill:2`).
+    loss_callback(&d.trace, 2);
     let close = d
         .instance_events()
         .iter()
@@ -435,7 +449,10 @@ fn opf_committed_spot_has_ordinary_recovery() {
         hedge(),
     );
     assert_eq!(launch_rows(&d), [(1, 10.0), (2, 30.0), (3, 50.0)]);
-    assert_eq!(recovery_rows(&d, 2), [("notice", "launched", 50.0)]);
+    // converge: 2 is still initializing in the replica when noticed, so the notice ends that
+    // rebuild (StartupNotice); the loss (spec §3.1 Phase 5a) precedes the notice (5c) and the
+    // recovery is labelled "kill"; the launch time is unchanged.
+    assert_eq!(recovery_rows(&d, 2), [("kill", "launched", 50.0)]);
     assert_eq!(
         d.insts[&InstanceId(1)].end,
         Some((43.0, EndKind::UserTerminate))
@@ -484,7 +501,7 @@ fn opf_recovery_priority_applies_only_at_probe() {
         }));
         let mut d = driver(
             f,
-            Box::new(OverprovisionFallback::with_params(
+            Box::new(OverprovisionFallback::new(
                 true,
                 ReplaceAt::Notice,
                 hedge(),
@@ -683,7 +700,8 @@ fn opf_interruption_of_serving_or_prespin_fallback() {
         assert_eq!(d.instances().filter(|i| i.alive()).count(), 1);
         let rows = recovery_rows(&d, 1);
         if t < 30.0 {
-            assert!(pos(&d.trace, "on_notice:1") < pos(&d.trace, "timer:0"));
+            // The first probe (legacy `timer:0`; TagAlloc tags start at 1).
+            assert!(pos(&d.trace, "on_notice:1") < pos(&d.trace, "timer:1"));
             assert_eq!(rows, [("notice", "launched", t)]);
         } else {
             assert_eq!(rows, [("notice", "adopted", t)]);
@@ -742,13 +760,15 @@ fn opf_legacy_same_time_retry_order_preserves_subjects() {
         },
     );
     f.fleet.push(standby(Market::Spot));
-    let d = driver(f, Box::new(OverprovisionFallback::new(true)))
+    let d = driver(f, Box::new(OverprovisionFallback::new(true, ReplaceAt::default(), OpfParams::default())))
         .run()
         .unwrap()
         .driver;
     assert_eq!(launch_rows(&d), [(2, 20.0), (3, 20.0)]);
-    assert!(pos(&d.trace, "timer:0") < pos(&d.trace, "launch:2"));
-    assert!(pos(&d.trace, "launch:2") < pos(&d.trace, "timer:1"));
+    // Legacy `timer:0` / `timer:1` (TagAlloc tags start at 1): the active retry, then the
+    // standby retry.
+    assert!(pos(&d.trace, "timer:1") < pos(&d.trace, "launch:2"));
+    assert!(pos(&d.trace, "launch:2") < pos(&d.trace, "timer:2"));
     assert_eq!(d.insts[&InstanceId(2)].cause_instance, Some(InstanceId(0)));
     assert_eq!(d.insts[&InstanceId(3)].cause_instance, Some(InstanceId(1)));
     assert!(!d.insts[&InstanceId(2)].standby && d.insts[&InstanceId(3)].standby);
@@ -787,11 +807,11 @@ fn opf_same_time_fallback_interruption_wins_over_commit() {
         assert!(d.insts[&InstanceId(1)].draining_since.is_none());
         assert_eq!(bill(&d, 1), bill(&baseline, 1));
         let cb = if lead > 0.0 {
-            "on_notice:1"
+            pos(&d.trace, "on_notice:1")
         } else {
-            "on_kill:1"
+            loss_callback(&d.trace, 1)
         };
-        assert!(pos(&d.trace, "on_ready:2") < pos(&d.trace, cb));
+        assert!(pos(&d.trace, "on_ready:2") < cb);
     }
 }
 
@@ -809,7 +829,7 @@ fn opf_arm_rejects_rounded_delay_and_nan_at_3600() {
         );
         let mut d = driver(
             Fx { t_end: 4000.0, ..f },
-            Box::new(OverprovisionFallback::with_params(
+            Box::new(OverprovisionFallback::new(
                 true,
                 ReplaceAt::Notice,
                 OpfParams {
@@ -847,7 +867,7 @@ fn opf_arm_rejects_rounded_drain_timeout_at_3600() {
     );
     let result = driver(
         Fx { t_end: 4000.0, ..f },
-        Box::new(OverprovisionFallback::with_params(
+        Box::new(OverprovisionFallback::new(
             true,
             ReplaceAt::Notice,
             OpfParams {
@@ -978,7 +998,8 @@ fn opf_simultaneous_fallback_kill_and_prespin_notice() {
     assert_eq!(launch_rows(&d), [(1, 10.0), (2, 30.0), (3, 31.0)]);
     assert_eq!(recovery_rows(&d, 1), [("kill", "launched", 31.0)]);
     assert!(recovery_rows(&d, 2).is_empty());
-    assert!(!d.trace.iter().any(|s| s == "timer:1"));
+    // Only the first probe fires (legacy `timer:0`; TagAlloc tags start at 1).
+    assert!(!d.trace.iter().any(|s| s == "timer:2"));
     assert_eq!(
         d.insts[&InstanceId(2)].end,
         Some((151.0, EndKind::ProviderKill))

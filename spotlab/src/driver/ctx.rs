@@ -12,15 +12,14 @@ use spotlab_core::{
     Endpoint, InstanceId, InstanceView, KeyNs, LaunchDecision, LaunchKey, LaunchOutcome,
     LaunchPurpose, LaunchRequest, Market, MigrationId, Phase, PolicyNote, PoolKey, RequestId, RequestProgress, Role, RunningView, Time, UnavailReason, WorkerRef,
 };
-use spotlab_core::legacy::{Ctx, ReplicaView};
 
-use spotlab_core::{
-    PpActionError, PpActionId, PpPlan, PpReplicaView, PpStandbyAssignment,
-    ReplicaId, ReplicaTarget, RoleEpoch,
-};
 
 use super::buffer::Status;
 use super::Driver;
+
+#[path = "ctx_v3.rs"]
+mod v3;
+pub use v3::PlanLaunch;
 
 /// A launch approved by the availability model.
 #[derive(Clone, Debug)]
@@ -42,13 +41,8 @@ pub struct LaunchAction {
 /// A deferred policy action.
 #[derive(Clone, Debug)]
 pub enum Action {
-    Drain(InstanceId),
-    KillWorkers(InstanceId),
     Terminate(InstanceId),
     Launch(LaunchAction),
-    ReconfigurePp(PpActionId, PpPlan),
-    AssignPpStandby(PpActionId, PpStandbyAssignment),
-    Promote(InstanceId),
     /// Buffer indices.
     Resubmit(Vec<usize>, Time),
     Drop(Vec<usize>),
@@ -61,6 +55,12 @@ pub enum Action {
     },
     CancelMigration(MigrationId),
     Evict(RequestId),
+    /// `spotlab_core::Ctx::reconfigure`: the plan and the launches reserved at the call.
+    Reconfigure(spotlab_core::ActionId, spotlab_core::Plan, Vec<PlanLaunch>),
+    /// `spotlab_core::Ctx::drain_replica`.
+    DrainReplica(spotlab_core::ExecutionKey),
+    /// `spotlab_core::Ctx::kill_workers`.
+    KillReplica(spotlab_core::ExecutionKey),
     /// A typed OPF note (availability.md §3.5.3): an `opf_note` row when applied (with
     /// `[outputs] policy_notes`); never a `policy_action` row.
     Note(PolicyNote),
@@ -116,13 +116,8 @@ impl<'a> DriverCtx<'a> {
     fn resolve_flow_endpoint(&self, endpoint: &Endpoint) -> Option<IlEndpoint> {
         match endpoint {
             Endpoint::Instance(id) => {
-                let inst = self.d.insts.get(id).filter(|i| i.alive())?;
-                if self.d.is_pp_instance(*id) {
-                    return inst.node.map(IlEndpoint::Node);
-                }
-                self.d.instance_workers(*id)
-                    .next()
-                    .map(|w| IlEndpoint::Gpu(w.0 as usize))
+                self.d.insts.get(id).filter(|i| i.alive())?;
+                self.d.rt_flow_endpoint(*id)
             }
             Endpoint::External(name) => Some(IlEndpoint::External(name.clone())),
             Endpoint::Worker(w) => self.d
@@ -167,7 +162,7 @@ impl<'a> DriverCtx<'a> {
     fn view(&self, id: InstanceId) -> Option<InstanceView> {
         let i = self.d.insts.get(&id)?;
         let (mut q, mut r, mut kv, mut n) = (0, 0, 0.0, 0);
-        for w in self.d.instance_workers(id) {
+        for w in self.d.inst_workers(id) {
             if let Some(&(wq, wr, wk)) = self.load.get(&w.0) {
                 q += wq;
                 r += wr;
@@ -325,81 +320,17 @@ impl DriverCtx<'_> {
 
 }
 
-impl Ctx for DriverCtx<'_> {
-    fn now(&self) -> Time {
-        self.d.now
-    }
-
+impl DriverCtx<'_> {
+    // Shared bodies of reads and actions; `ctx_v3.rs` exposes them through the trait
+    // (masked by `ControllerView` where the spec says so).
     /// Live (not ended) instances, sorted by id.
-    fn instances(&self) -> Vec<InstanceView> {
-        self.d
-            .insts
-            .values()
-            .filter(|i| i.alive())
-            .filter_map(|i| self.view(i.id()))
-            .collect()
-    }
-
     /// Any known instance, ended ones included (state `Ended`); `None` for ids launched in this
     /// callback.
-    fn instance(&self, id: InstanceId) -> Option<InstanceView> {
-        self.view(id)
+    pub(super) fn base_pp_planned_placement(&self, role: Role) -> Vec<((String, spotlab_core::Market), usize)> {
+        self.d.rt.warm.get(&role).map_or_else(Vec::new, |w| w.1.iter().map(|(k, &n)| (k.clone(), n)).collect())
     }
 
-    fn pp_replica(&self, id: ReplicaId) -> Option<PpReplicaView> {
-        self.d.pp_view(id)
-    }
-
-    fn pp_role_replicas(&self, role: Role) -> Vec<PpReplicaView> {
-        self.d.pp.groups.keys().filter_map(|&id| self.d.pp_view(id))
-            .filter(|v| v.role == role).collect()
-    }
-
-    fn pp_role_epoch(&self, role: Role) -> Option<RoleEpoch> {
-        self.d.pp.epochs.get(&role).copied()
-    }
-
-    fn pp_layouts(&self, role: Role) -> Vec<(spotlab_core::LayoutId, usize)> {
-        self.d.role_spec(role).and_then(|s| s.pp.as_ref()).map_or_else(Vec::new, |pp| pp.layouts())
-    }
-
-    fn pp_layout_stages(&self, role: Role, layout: spotlab_core::LayoutId) -> Vec<spotlab_core::PpStageInfo> {
-        self.d.pp_layout_stage_info(role, layout)
-    }
-
-    fn pp_resident(&self, inst: InstanceId) -> Option<(spotlab_core::LayoutId, usize)> {
-        self.d.pp_resident_of(inst)
-    }
-
-    fn pp_replica_kv_bytes(&self, id: ReplicaId) -> u64 {
-        self.d.pp_replica_context_bytes(id)
-    }
-
-    fn pp_transaction(&self, role: Role) -> Option<spotlab_core::PpRoleTxnId> {
-        self.d.pp_txn_of(role)
-    }
-
-    fn pp_planned_placement(&self, role: Role) -> Vec<((String, spotlab_core::Market), usize)> {
-        self.d.pp.warm.get(&role).map_or_else(Vec::new, |w| w.1.iter().map(|(k, &n)| (k.clone(), n)).collect())
-    }
-
-    fn reconfigure_pp(&mut self, plan: PpPlan) -> Result<PpActionId, PpActionError> {
-        let key = plan.replicas.first().and_then(|plan| match plan.target {
-            ReplicaTarget::Existing(key) => Some(key),
-            ReplicaTarget::New => None,
-        });
-        let id = self.d.pp_action_id(key);
-        self.actions.push(Action::ReconfigurePp(id, plan));
-        Ok(id)
-    }
-
-    fn assign_pp_standby(&mut self, assignment: PpStandbyAssignment) -> Result<PpActionId, PpActionError> {
-        let id = self.d.pp_action_id(Some(assignment.execution));
-        self.actions.push(Action::AssignPpStandby(id, assignment));
-        Ok(id)
-    }
-
-    fn request_progress(&self, r: &RequestId) -> Option<RequestProgress> {
+    pub(super) fn base_request_progress(&self, r: &RequestId) -> Option<RequestProgress> {
         let q = self.d.buf.get(r)?;
         Some(RequestProgress {
             id: q.id.clone(),
@@ -423,14 +354,14 @@ impl Ctx for DriverCtx<'_> {
     /// IL's estimate (patch 4 `MemoryGraph::estimate_flow`) for a new flow at the share it would
     /// get now: an instance maps to the GPU of its first live IL replica (`None` without one),
     /// an external endpoint to IL's external vertex of that name (`None` if unknown).
-    fn flow_estimate_s(&self, bytes: u64, src: &Endpoint, dst: &Endpoint) -> Option<f64> {
+    pub(super) fn base_flow_estimate_s(&self, bytes: u64, src: &Endpoint, dst: &Endpoint) -> Option<f64> {
         let (s, d) = (self.resolve_flow_endpoint(src)?, self.resolve_flow_endpoint(dst)?);
         let g = self.d.engine.memory();
         let g = g.lock().unwrap();
         g.estimate_flow(&s, &d, bytes, self.d.p.rec_flow_cap).ok()
     }
 
-    fn migration_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
+    pub(super) fn base_migration_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
         self.d.engine.worker_state(WorkerId(src.0))?;
         self.d.engine.worker_state(WorkerId(dst.0))?;
         // On the path `submit_migration` takes (node NICs, or the hand-off route with its core
@@ -442,57 +373,15 @@ impl Ctx for DriverCtx<'_> {
             .ok()
     }
 
-    fn drain(&mut self, inst: InstanceId) {
-        if self.check_instance(inst, "drain") {
-            self.actions.push(Action::Drain(inst));
-        }
-    }
-
-    fn kill_workers(&mut self, inst: InstanceId) {
-        if self.check_instance(inst, "kill_workers") {
-            if self.d.wants_drained && self.d.insts[&inst].draining_since.is_some() {
-                self.errors.push(format!("kill_workers({}): instance is draining or drained", inst.0));
-                return;
-            }
-            self.actions.push(Action::KillWorkers(inst));
-        }
-    }
-
-    fn terminate(&mut self, inst: InstanceId) {
+    pub(super) fn base_terminate(&mut self, inst: InstanceId) {
         if self.check_instance(inst, "terminate") {
             self.actions.push(Action::Terminate(inst));
         }
     }
 
-    fn launch(&mut self, r: LaunchRequest) -> LaunchOutcome {
-        if self.d.pp.epochs.contains_key(&r.role) && (!r.standby || r.weights_resident) {
-            self.errors.push("PP active launches require a typed slot plan and standbys must be nonresident".into());
-            return LaunchOutcome::Unavailable { until: f64::INFINITY };
-        }
-        self.reserve_launch(r)
-    }
-
-    fn promote_standby(&mut self, inst: InstanceId) {
-        if self.d.is_pp_instance(inst) {
-            self.errors.push("PP standbys require a typed slot assignment".into());
-            return;
-        }
-        if self.check_instance(inst, "promote_standby") {
-            // availability.md §3.5.4: once a tracked drain has started, the instance is terminal
-            // except for `terminate` (a drain buffered in this callback is caught when applied).
-            if self.d.wants_drained && self.d.insts[&inst].draining_since.is_some() {
-                self.errors.push(format!(
-                    "promote_standby({inst}): instance is draining (a tracked drain is terminal except for terminate)"
-                ));
-                return;
-            }
-            self.actions.push(Action::Promote(inst));
-        }
-    }
-
-    fn resubmit(&mut self, reqs: &[RequestId], at: Time) {
+    pub(super) fn base_resubmit(&mut self, reqs: &[RequestId], at: Time) {
         let eligible: Vec<_> = reqs.iter().filter(|req| {
-            self.d.buf.index.get(*req).is_none_or(|&i| !self.d.pp_has_hold(i) && !self.d.detect_has_hold(i))
+            self.d.buf.index.get(*req).is_none_or(|&i| !self.d.loss_has_hold(i))
         }).cloned().collect();
         if eligible.is_empty() && !reqs.is_empty() {
             return;
@@ -502,13 +391,13 @@ impl Ctx for DriverCtx<'_> {
         }
     }
 
-    fn drop_requests(&mut self, reqs: &[RequestId]) {
+    pub(super) fn base_drop_requests(&mut self, reqs: &[RequestId]) {
         if let Some(idx) = self.held_failed(reqs, "drop_requests") {
             self.actions.push(Action::Drop(idx));
         }
     }
 
-    fn set_timer(&mut self, t: Time, tag: u64) {
+    pub(super) fn base_set_timer(&mut self, t: Time, tag: u64) {
         // availability.md §3.5.3 (rev. 7): NaN passed the old `t < now` check; t == now stays
         // accepted (legacy `hybrid.rs` arms `t.max(now)`).
         if !t.is_finite() || t < self.d.now {
@@ -519,46 +408,15 @@ impl Ctx for DriverCtx<'_> {
         self.actions.push(Action::Timer(t, tag));
     }
 
-    fn note(&mut self, n: PolicyNote) {
+    pub(super) fn base_note(&mut self, n: PolicyNote) {
         self.actions.push(Action::Note(n));
     }
 
-    fn fail(&mut self, msg: String) {
+    pub(super) fn base_fail(&mut self, msg: String) {
         self.errors.push(msg);
     }
 
-    fn replicas(&self, inst: InstanceId) -> Vec<ReplicaView> {
-        let Some(i) = self.d.insts.get(&inst) else {
-            return Vec::new();
-        };
-        i.replicas
-            .iter()
-            .filter_map(|id| {
-                let view = &self.d.replicas[id.0].view;
-                if !self.d.pp.groups.contains_key(id) || view.members.iter().any(|m| m.instance == inst) {
-                    Some(view.clone())
-                } else {
-                    self.d.pp_historical_view(*id, inst)
-                }
-            })
-            .collect()
-    }
-
-    fn workers(&self, inst: InstanceId) -> Vec<WorkerRef> {
-        if !self.d.insts.get(&inst).is_some_and(|i| i.alive()) {
-            return Vec::new();
-        }
-        let mut out: Vec<WorkerRef> = self
-            .d
-            .instance_workers(inst)
-            .filter(|w| self.d.engine.worker_state(*w).is_some())
-            .map(|w| WorkerRef(w.0))
-            .collect();
-        out.sort();
-        out
-    }
-
-    fn worker_requests(&self, w: WorkerRef) -> Vec<RunningView> {
+    pub(super) fn base_worker_requests(&self, w: WorkerRef) -> Vec<RunningView> {
         let Some(held) = self.d.engine.worker_requests(WorkerId(w.0)) else {
             return Vec::new();
         };
@@ -588,37 +446,37 @@ impl Ctx for DriverCtx<'_> {
         out
     }
 
-    fn worker_free_blocks(&self, w: WorkerRef) -> Option<u64> {
+    pub(super) fn base_worker_free_blocks(&self, w: WorkerRef) -> Option<u64> {
         let free = self.d.engine.worker_free_blocks(WorkerId(w.0))?;
         Some(free.saturating_sub(self.ledger.get(&w.0).copied().unwrap_or(0)))
     }
 
-    fn worker_free_seq_slots(&self, w: WorkerRef) -> Option<u32> {
+    pub(super) fn base_worker_free_seq_slots(&self, w: WorkerRef) -> Option<u32> {
         let free = self.d.engine.worker_free_seq_slots(WorkerId(w.0))?;
         Some(free.saturating_sub(self.seq_ledger.get(&w.0).copied().unwrap_or(0)))
     }
 
-    fn migration_blocks(&self, req: &RequestId) -> Option<u64> {
+    pub(super) fn base_migration_blocks(&self, req: &RequestId) -> Option<u64> {
         self.d.engine.migration_blocks(&req.0)
     }
 
-    fn migration_bytes(&self, req: &RequestId) -> Option<u64> {
+    pub(super) fn base_migration_bytes(&self, req: &RequestId) -> Option<u64> {
         self.d.engine.migration_bytes(&req.0)
     }
 
-    fn prefill_estimate_s(&self, tokens: u32, w: WorkerRef) -> Option<f64> {
+    pub(super) fn base_prefill_estimate_s(&self, tokens: u32, w: WorkerRef) -> Option<f64> {
         self.d.engine.prefill_estimate_s(tokens, WorkerId(w.0))
     }
 
-    fn decode_step_estimate_s(&self, w: WorkerRef) -> Option<f64> {
+    pub(super) fn base_decode_step_estimate_s(&self, w: WorkerRef) -> Option<f64> {
         self.d.engine.decode_step_estimate_s(WorkerId(w.0))
     }
 
-    fn expected_commits_per_pass(&self, w: WorkerRef) -> Option<f64> {
+    pub(super) fn base_expected_commits_per_pass(&self, w: WorkerRef) -> Option<f64> {
         self.d.engine.expected_commits_per_pass(WorkerId(w.0))
     }
 
-    fn migrate(&mut self, req: &RequestId, dst: WorkerRef) -> MigrationId {
+    pub(super) fn base_migrate(&mut self, req: &RequestId, dst: WorkerRef) -> MigrationId {
         let id = self.d.alloc_mig_id();
         let need = self.d.engine.migration_blocks(&req.0).unwrap_or(0);
         *self.ledger.entry(dst.0).or_default() += need;
@@ -631,31 +489,31 @@ impl Ctx for DriverCtx<'_> {
         id
     }
 
-    fn cancel_migration(&mut self, id: MigrationId) {
+    pub(super) fn base_cancel_migration(&mut self, id: MigrationId) {
         self.actions.push(Action::CancelMigration(id));
     }
 
-    fn evict(&mut self, req: &RequestId) {
+    pub(super) fn base_evict(&mut self, req: &RequestId) {
         self.actions.push(Action::Evict(req.clone()));
     }
 
     /// The workload's target output length of `req`: `oracle_*` policies only (review M2);
     /// `None` for any other.
-    fn oracle_target_output_tokens(&self, req: &RequestId) -> Option<u32> {
+    pub(super) fn base_oracle_target_output_tokens(&self, req: &RequestId) -> Option<u32> {
         if !self.oracle {
             return None;
         }
         self.d.buf.get(req).map(|q| q.output_tokens)
     }
 
-    fn migration_after_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
-        self.migration_after_projection(bytes, src, dst).map(|p| p.1)
+    pub(super) fn base_migration_after_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
+        self.base_migration_after_projection(bytes, src, dst).map(|p| p.1)
     }
 
     /// The engine's own admission rule, projected (`Engine::project_migration`): the copy starts
     /// when its source queue gives it a slot, then shares the network with every live flow.
     /// `start` is when it first moves bytes; the seconds exclude the setup latency.
-    fn migration_after_projection(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<(Time, f64)> {
+    pub(super) fn base_migration_after_projection(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<(Time, f64)> {
         let a = self
             .d
             .engine
@@ -663,22 +521,22 @@ impl Ctx for DriverCtx<'_> {
         Some(admitted_projection(a, self.d.engine.migration_setup_s()))
     }
 
-    fn migration_copying(&self, req: &RequestId) -> bool {
+    pub(super) fn base_migration_copying(&self, req: &RequestId) -> bool {
         self.d.engine.migration_copying(&req.0)
     }
 
-    fn handoff_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
+    pub(super) fn base_handoff_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
         self.d.engine.worker_state(WorkerId(src.0))?;
         self.d.engine.worker_state(WorkerId(dst.0))?;
         // SPOTLAB: PP package 4. Layer-aware: a PP prefill's hand-off is its legs' last landing.
         self.d.engine.handoff_estimate_s(WorkerId(src.0), WorkerId(dst.0), bytes).ok()
     }
 
-    fn worker_gpus(&self, w: WorkerRef) -> Option<u32> {
+    pub(super) fn base_worker_gpus(&self, w: WorkerRef) -> Option<u32> {
         self.d.engine.worker_gpus(WorkerId(w.0))
     }
 
-    fn kv_bytes_for_tokens(&self, w: WorkerRef, tokens: u32) -> Option<u64> {
+    pub(super) fn base_kv_bytes_for_tokens(&self, w: WorkerRef, tokens: u32) -> Option<u64> {
         self.d.engine.worker_transfer_bytes(WorkerId(w.0), tokens)
     }
 }

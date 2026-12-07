@@ -670,7 +670,7 @@ impl Driver {
         // outputs.v3 (convergence.md §2(g)): every role's replica summary; detection counters
         // whenever some role has a detection delay (arch §8.9).
         let readout = self.readout();
-        s.insert("replicas".into(), super::outputs::replicas_summary(&readout, self.p.t_end));
+        s.insert("replicas".into(), super::outputs::replicas_summary(readout, self.p.t_end));
         if let Some(d) = super::outputs::detection_summary(&readout.detect_stats()) {
             s.insert("detection".into(), d);
         }

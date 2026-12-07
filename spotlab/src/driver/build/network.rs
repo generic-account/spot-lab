@@ -3,96 +3,57 @@
 use inference_lab::kv_cache::Endpoint;
 
 use super::*;
-use crate::driver::{instances::Inst, LoadKind, LoadPlan, LoadReadiness, LoadStage, PpMemberKey, WEIGHT_SOURCE};
+use crate::driver::{instances::{Inst, MemberKey}, LoadKind, LoadPlan, LoadReadiness, LoadStage, WEIGHT_SOURCE};
 
 impl WeightLoad {
-    /// Resolve the current loaders for the one-member replica layout.
-    pub(in crate::driver) fn single_member_plan(&self, inst: &Inst) -> Result<LoadPlan, String> {
-        let (stages, deser_s) = match *self {
-            #[cfg(test)]
-            Self::Fixed { s } => (Vec::new(), s),
-            Self::Flow {
-                bytes,
-                fetches,
-                cap_bytes_per_s,
-                deser_s,
-            } => {
-                let count = fetches.max(1) as usize;
-                let workers = inst.workers();
-                let stages: Vec<_> = if !workers.is_empty() {
-                    workers
-                        .iter()
-                        .cycle()
-                        .take(count)
-                        .map(|w| LoadStage {
-                            bytes,
-                            src: Endpoint::External(WEIGHT_SOURCE.into()),
-                            dst: Endpoint::Gpu(w.0 as usize),
-                            cap_bytes_per_s,
-                            kind: LoadKind::Weights,
-                        })
-                        .collect()
-                } else if let Some(node) = inst.node {
-                    (0..count)
-                        .map(|_| LoadStage {
-                            bytes,
-                            src: Endpoint::External(WEIGHT_SOURCE.into()),
-                            dst: Endpoint::Node(node),
-                            cap_bytes_per_s,
-                            kind: LoadKind::Weights,
-                        })
-                        .collect()
-                } else {
-                    return Err(format!("instance {} loads weights without a worker or node", inst.id()));
-                };
-                (stages, deser_s)
-            }
-        };
-        Ok(LoadPlan {
-            readiness: LoadReadiness {
-                pp: None,
-                required_stages: (0..stages.len()).collect(),
-                replicas: inst.replicas.clone(),
-                deser_s,
-            },
-            stages,
-        })
-    }
-    pub(in crate::driver) fn pp_member_plan(
+    /// The weight-load plan of `members` (replicas bound to one stage of one layout) on
+    /// `inst`'s node, for every width: a local reload from a confirmed checkpoint
+    /// (`local_rate`, no flow), else `fetches` flows (one per packed replica when streaming,
+    /// one shared fetch for download-then-deserialize) from `source` (a re-shard donor) or the
+    /// weight source, then deserialization.
+    pub(in crate::driver) fn member_plan(
         &self,
         inst: &Inst,
-        member: PpMemberKey,
+        members: &[MemberKey],
         local_rate: Option<f64>,
         deserialize_rate: f64,
         source: Option<Endpoint>,
     ) -> Result<LoadPlan, String> {
-        let node = inst.node.ok_or_else(|| format!("PP member {} has no node", inst.id()))?;
+        let node = inst.node.ok_or_else(|| format!("instance {} loads weights without a node", inst.id()))?;
         let (stages, deser_s) = match *self {
             #[cfg(test)]
             Self::Fixed { s } => (Vec::new(), s),
-            Self::Flow { bytes, cap_bytes_per_s, deser_s, .. } => match local_rate {
+            Self::Flow { bytes, fetches, cap_bytes_per_s, deser_s } => match local_rate {
                 Some(rate) if source.is_none() => (Vec::new(), bytes as f64 / rate.min(deserialize_rate)),
                 _ if bytes == 0 => (Vec::new(), deser_s),
-                _ => (vec![LoadStage {
-                    bytes,
-                    src: source.unwrap_or_else(|| Endpoint::External(WEIGHT_SOURCE.into())),
-                    dst: Endpoint::Node(node),
-                    cap_bytes_per_s,
-                    kind: LoadKind::Weights,
-                }], deser_s),
-            }
+                _ => {
+                    // The instance's whole fetch set (k copies when streaming), as configured: a packed
+                    // instance's members bind together at launch, so this load is the instance's.
+                    let n = fetches.max(1) as usize;
+                    let src = source.unwrap_or_else(|| Endpoint::External(WEIGHT_SOURCE.into()));
+                    let stages = (0..n)
+                        .map(|_| LoadStage {
+                            bytes,
+                            src: src.clone(),
+                            dst: Endpoint::Node(node),
+                            cap_bytes_per_s,
+                            kind: LoadKind::Weights,
+                        })
+                        .collect();
+                    (stages, deser_s)
+                }
+            },
         };
         Ok(LoadPlan {
             readiness: LoadReadiness {
-                pp: Some(member),
+                members: members.to_vec(),
                 required_stages: (0..stages.len()).collect(),
-                replicas: vec![member.execution.replica],
                 deser_s,
+                keep_state: false,
             },
             stages,
         })
     }
-
 }
 
 /// The NIC of `ty` as IL's node-shared `[memory.nic]` (arch §8.6), in bytes/s scaled by the

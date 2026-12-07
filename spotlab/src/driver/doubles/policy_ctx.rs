@@ -62,6 +62,10 @@ pub struct MockCtx {
     /// Target output lengths, answered to `oracle_target_output_tokens`.
     pub targets: BTreeMap<RequestId, u32>,
     staged: BTreeMap<ReplicaId, Vec<SlotOccupancy>>,
+    /// Replicas a role-wide plan retired (orphaned for good, off every instance).
+    retired: BTreeSet<ReplicaId>,
+    /// Standbys a plan promoted (a packed neighbour may promote the same one again).
+    promoted: BTreeSet<InstanceId>,
     next_inst: u64,
     next_replica: usize,
     next_worker: u32,
@@ -184,7 +188,7 @@ impl MockCtx {
     fn replicas_on(&self, inst: InstanceId) -> Vec<ReplicaId> {
         self.replicas
             .values()
-            .filter(|r| r.state != ReplicaState::Orphaned)
+            .filter(|r| !self.retired.contains(&r.key.replica))
             .filter(|r| r.slots.iter().any(|s| slot_instance(s) == Some(inst)))
             .map(|r| r.key.replica)
             .collect()
@@ -203,7 +207,21 @@ impl MockCtx {
                 return Err(ActionError::StaleRoleEpoch);
             }
         }
+        // As the driver: a single-scope plan names exactly one replica, and a promotion takes
+        // a booted standby (or one already promoted, for a packed neighbour).
+        if plan.scope == PlanScope::Single && plan.replicas.len() != 1 {
+            return Err(ActionError::InvalidPlan);
+        }
         for rp in &plan.replicas {
+            for t in &rp.slots {
+                if let SlotTarget::PromoteStandby(i) = t {
+                    let ok = self.promoted.contains(i)
+                        || self.insts.get(i).is_some_and(|v| v.standby && v.state == LifecycleState::Standby);
+                    if !ok {
+                        return Err(ActionError::InvalidPlan);
+                    }
+                }
+            }
             if let ReplicaTarget::Existing(key) = rp.target {
                 match self.replicas.get(&key.replica) {
                     Some(v) if v.key == key => {}
@@ -236,6 +254,7 @@ impl MockCtx {
                         if let Some(v) = self.insts.get_mut(i) {
                             v.standby = false;
                         }
+                        self.promoted.insert(*i);
                         SlotOccupancy::PendingLaunch(*i)
                     }
                     SlotTarget::Use(i) => {
@@ -256,9 +275,13 @@ impl MockCtx {
                     let v = self.replicas.get_mut(&key.replica).unwrap();
                     if v.state == ReplicaState::Serving {
                         self.staged.insert(key.replica, slots);
-                    } else {
+                    } else if slots.iter().any(|s| *s != SlotOccupancy::Vacant) {
+                        // An orphaned execution starts rebuilding once a slot has an occupant
+                        // (pp.md §6.2). Every slot vacant (every launch refused): it stays
+                        // orphaned; the policy saw the refusals on the ticket and owns the retry.
                         v.slots = slots;
                         v.layout = rp.layout;
+                        v.state = ReplicaState::Reconfiguring;
                     }
                     keys.push(key);
                 }
@@ -295,6 +318,7 @@ impl MockCtx {
                 if let Some(v) = self.replicas.get_mut(&k.replica) {
                     v.state = ReplicaState::Orphaned;
                     v.workers.clear();
+                    self.retired.insert(k.replica);
                 }
             }
             self.epochs.entry(plan.role).or_default().0 += 1;
@@ -327,7 +351,8 @@ impl MockCtx {
         let v = self.replicas.get_mut(&r).unwrap();
         let failed = v.key;
         v.key.generation += 1;
-        v.state = ReplicaState::Reconfiguring;
+        // Lost or stopped: orphaned, awaiting repair (pp.md §6.2).
+        v.state = ReplicaState::Orphaned;
         v.workers.clear();
         v.draining_since = None;
         if let Some(s) = staged {
@@ -478,6 +503,7 @@ impl MockCtx {
         self.now = self.now.max(until);
     }
 
+
     pub fn deliver_outcomes(&mut self, p: &mut dyn RecoveryPolicy) {
         for (id, o) in std::mem::take(&mut self.outcomes) {
             p.on_action(self, id, &o);
@@ -526,7 +552,9 @@ impl MockCtx {
                         }
                     }
                 }
-                Act::LaunchStandby(req, o) => out.push((req.market, launched_id(o).is_some())),
+                Act::LaunchStandby(req, o) => {
+                    out.push((req.market, launched_id(o).is_some()))
+                }
                 _ => {}
             }
         }

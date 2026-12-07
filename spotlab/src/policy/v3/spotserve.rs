@@ -265,9 +265,10 @@ impl SpotServe {
         let mut old: Vec<OldReplica> = Vec::new();
         for v in &views {
             let intact = match v.state {
+                // A reported loss awaiting repair; any other orphaned execution was retired.
+                ReplicaState::Orphaned if known.contains(&v.key) => false,
                 ReplicaState::Orphaned => continue,
-                ReplicaState::Reconfiguring if known.contains(&v.key) => false,
-                // A replica mid-restart (not a reported stop) is left to finish first.
+                // A replica being rebuilt is left to finish first.
                 ReplicaState::Reconfiguring => return,
                 ReplicaState::Serving => {
                     // A draining or noticed member: wait for the drain to stop it.

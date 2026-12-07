@@ -14,9 +14,11 @@
 //! at `sim_end` (if `sim_end` was already a closed boundary, that interval is re-opened and
 //! merged, so the grid stays the §6.7.3 grid).
 //!
-//! **Passes** (IterationInfo, emitted at pass start): start-attributed counters go to the open
-//! interval; pass time `[start, min(end, removal, sim_end))` is split pro rata, settled up to each
-//! boundary as it closes (a later removal can only cut time after it).
+//! **Passes** (IterationInfo, reported at the pass's retirement): start-attributed counters go to
+//! the interval holding the start, closed or open; pass time `[start, min(end, removal, sim_end))`
+//! is split pro rata: the part before the open interval is added to the closed intervals it
+//! covers at once, the rest is settled up to each boundary as it closes (a later removal can only
+//! cut time after it).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -445,26 +447,80 @@ impl Observer {
             }
         }
         let batch = it.batch_size as u64;
+        let (start, end) = (it.start_time, it.end_time);
         let rep = self.reps.get_mut(&leader).unwrap();
-        rep.pass = Some(Pass {
-            start: it.start_time,
-            end: it.end_time,
-            batch,
-        });
+        rep.pass = Some(Pass { start, end, batch });
         let role = rep.role;
         self.passes_seen += 1;
-        let r = &mut self.role_open[role];
+        // Start-attributed counters: the interval holding the start, which may already be
+        // closed (a pass is reported at its retirement).
+        let closed_role = (start < self.g_role.lo)
+            .then(|| bin(self.role_rows.iter().map(|r| (r.t_lo, r.t_hi)), start))
+            .flatten();
+        let r = match closed_role {
+            Some(k) => &mut self.role_rows[k].acc[role],
+            None => &mut self.role_open[role],
+        };
         r.prefill += prefill;
         r.output += output;
-        if self.g_rep.is_some() {
-            let a = self.rep_open.entry(leader).or_default();
-            a.iters += 1;
-            a.batch_sum += batch;
-            a.batch_max = a.batch_max.max(batch);
-            a.prefill += prefill;
-            a.output += output;
-            a.verify += verify;
+        if let Some(g) = &self.g_rep {
+            let add = |a: &mut RepAcc| {
+                a.iters += 1;
+                a.batch_sum += batch;
+                a.batch_max = a.batch_max.max(batch);
+                a.prefill += prefill;
+                a.output += output;
+                a.verify += verify;
+            };
+            let closed = (start < g.lo)
+                .then(|| bin(self.rep_rows.iter().map(|iv| (iv.t_lo, iv.t_hi)), start))
+                .flatten();
+            let rows: Vec<&mut RepRow> = match closed {
+                Some(k) => self.rep_rows[k].rows.iter_mut().filter(|row| row.worker == leader).collect(),
+                None => Vec::new(),
+            };
+            if rows.is_empty() {
+                add(self.rep_open.entry(leader).or_default());
+            } else {
+                for row in rows {
+                    add(&mut row.acc);
+                }
+            }
         }
+        self.backfill_busy(leader, role, start, end);
+    }
+
+    /// The part of a pass `[start, end)` before the series' open interval goes to the closed
+    /// intervals it covers; the rest is settled as the open intervals close.
+    fn backfill_busy(&mut self, leader: u32, role: usize, start: f64, end: f64) {
+        let lo = self.g_role.lo;
+        if start < lo {
+            for row in self.role_rows.iter_mut().filter(|r| r.t_hi > start && r.t_lo < end.min(lo)) {
+                row.acc[role].busy += end.min(lo).min(row.t_hi) - start.max(row.t_lo);
+            }
+        }
+        let rep = self.reps.get_mut(&leader).unwrap();
+        rep.settled[0] = rep.settled[0].max(lo);
+        let Some(g) = &self.g_rep else { return };
+        let lo = g.lo;
+        if start < lo {
+            let mut missed = 0.0;
+            for iv in self.rep_rows.iter_mut().filter(|iv| iv.t_hi > start && iv.t_lo < end.min(lo)) {
+                let x = end.min(lo).min(iv.t_hi) - start.max(iv.t_lo);
+                let mut rows = iv.rows.iter_mut().filter(|row| row.worker == leader).peekable();
+                if rows.peek().is_none() {
+                    missed += x;
+                }
+                for row in rows {
+                    row.acc.busy += x;
+                }
+            }
+            if missed > 0.0 {
+                self.rep_open.entry(leader).or_default().busy += missed;
+            }
+        }
+        let rep = self.reps.get_mut(&leader).unwrap();
+        rep.settled[1] = rep.settled[1].max(lo);
     }
 
     /// A request's first prefill pass of an attempt started on `leader`.

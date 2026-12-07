@@ -1983,14 +1983,26 @@
       "provider_losses": 1
     }
   },
+  "replicas": {
+    "aggregated": {
+      "degraded_replica_s": 142.3764748073914,
+      "detect_s": 0.0,
+      "init_s": 5.0,
+      "orphaned_replica_s": 136.3764748073914,
+      "planned_width": 1,
+      "reconfiguring_replica_s": 6.0,
+      "reload": "remote_all",
+      "serving_replica_s_by_p": {
+        "1": 357.6235251926086
+      }
+    }
+  },
   "router": {
     "aggregated": {
       "per_worker": [
         80,
         0,
         160,
-        0,
-        0,
         0,
         0,
         0
