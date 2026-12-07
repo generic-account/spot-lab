@@ -1,4 +1,11 @@
-"""Run outputs v1 and v2 loaders (docs/design/outputs.md §7; contract docs/schemas.md §6.7).
+"""Run outputs loaders (docs/design/outputs.md §7; contract docs/schemas.md §6.7).
+
+Every frame has the `outputs.v3` shape, whichever binary wrote the run. Directories of the older
+schemas are presented in it: `outputs.v2` PP history (`pp_replica_events.parquet`) loads as
+``replica_events``, `pp_stages.parquet` as ``pass_stages``, `passes.v1` columns ``pp_seq`` /
+``pp_step`` as ``seq`` / ``step``, and a `ts_replica.v1` row (one per replica, attributed to its
+leader's instance) as member slot 0 with a null ``replica_id``. `outputs.v1` runs have no replica
+history. `load_pp_replica_events` remains as an alias of `load_replica_events`.
 
 Read-only, lazy pyarrow loaders over the run dirs of a runs directory, in place, in the spirit of
 `analysis.ledger.load_ledger`. Every frame carries ``run_id`` (the run dir holding the data);
@@ -6,7 +13,7 @@ Read-only, lazy pyarrow loaders over the run dirs of a runs directory, in place,
 
 * **The level** of a run is taken from its ``outputs.json`` (missing = ``legacy``), never from
   ``index.jsonl`` ``outputs_level`` (stale after ``backfill-outputs``).
-* **v1 runs** (``outputs.json``) are read as one `pyarrow.dataset` per table, with the column
+* **Runs with ``outputs.json``** are read as one `pyarrow.dataset` per table, with the column
   types of `tools.common.outputs_schema` (dictionary columns as strings, every column nullable,
   ``slo_fail_{L}`` / ``released_slo_{L}`` for the union of the runs' SLO names; a run without
   an SLO has nulls there).
@@ -125,6 +132,15 @@ class _Run:
         return self.outputs["level"] if self.outputs else "legacy"
 
     @property
+    def schema(self) -> Optional[str]:
+        """The run's outputs schema (None for a legacy run without ``outputs.json``)."""
+        return self.outputs.get("schema", S.V1_OUTPUTS_SCHEMA) if self.outputs else None
+
+    def file(self, table: str) -> str:
+        """The file name of ``table`` under this run's outputs schema."""
+        return S.table_file(table, self.schema)[0]
+
+    @property
     def slo_names(self) -> List[str]:
         if self.outputs:
             return list(self.outputs["slo_names"])
@@ -132,7 +148,7 @@ class _Run:
 
     def has(self, table: str) -> bool:
         if self.outputs:
-            return S.TABLES[table][0] in self.outputs["files"]
+            return self.file(table) in self.outputs["files"]
         return table in LEGACY_FILES and (self.dir / LEGACY_FILES[table]).is_file()
 
     def window(self) -> Tuple[float, float]:
@@ -521,21 +537,23 @@ def table_dataset(runs_dir, table: str, runs: RunsArg = None, *, legacy: bool = 
     from the path (`view_schema` plus ``run_id``). Legacy runs are converted in memory
     (``requests``/``sessions``/``flows`` only). Units selected twice (ff_rebill siblings) appear
     once: the dataset is keyed by run_id."""
-    if table not in S.TABLES:
-        raise ValueError(f"unknown table {table!r}; one of {sorted(S.TABLES)}")
+    table = S.table_name(table)
     runs_dir = Path(runs_dir).resolve()  # unit dirs are resolved too (relative / absolute / symlinked)
     units = _units if _units is not None else _resolve(runs_dir, runs, plan_dir)[0]
     uniq = list({u.run_id: u for u in units}.values())
     slos = (_slos if _slos is not None else _union_slos(uniq)) if any(c.per_slo for c in S.COLUMNS[table]) else []
     sch = _with_run_id(view_schema(table, slos))
-    fname = S.TABLES[table][0]
     direct, other, mem = [], [], []
     for u in uniq:
         if u.outputs is not None:
             if not u.has(table):
                 continue
-            p = u.dir / fname
-            (direct if u.dir.parent == runs_dir and u.dir.name == u.run_id else other).append((u, p))
+            p = u.dir / u.file(table)
+            # Files whose columns were renamed since (passes.v1) cannot be scanned under the v3
+            # schema: they are read eagerly and renamed. Columns only added since read as null.
+            lazy = (u.dir.parent == runs_dir and u.dir.name == u.run_id
+                    and (u.schema == S.OUTPUTS_SCHEMA or table not in S.LEGACY_RENAMES))
+            (direct if lazy else other).append((u, p))
         elif legacy and table in _LEGACY:
             if not u.has(table):
                 if table == "requests":
@@ -548,8 +566,13 @@ def table_dataset(runs_dir, table: str, runs: RunsArg = None, *, legacy: bool = 
         parts.append(ds.dataset([str(p) for _, p in direct], schema=sch, format="parquet",
                                 partitioning=ds.DirectoryPartitioning(pa.schema([("run_id", pa.string())])),
                                 partition_base_dir=str(runs_dir)))
-    for u, p in other:  # run dir not named by its run id (hand-made layouts): read eagerly
-        t = ds.dataset(str(p), schema=view_schema(table, slos), format="parquet").to_table()
+    for u, p in other:  # hand-made layouts (dir not named by its run id), renamed columns: read eagerly
+        if u.schema != S.OUTPUTS_SCHEMA and table in S.LEGACY_RENAMES:
+            old = {v: k for k, v in S.LEGACY_RENAMES[table].items()}
+            t = _conform(pq.read_table(p).rename_columns([old.get(n, n) for n in pq.read_schema(p).names]),
+                         view_schema(table, slos))
+        else:
+            t = ds.dataset(str(p), schema=view_schema(table, slos), format="parquet").to_table()
         mem.append(_append_run_id(t, u.run_id))
     if mem:
         parts.append(ds.dataset(pa.concat_tables(mem)))
@@ -646,16 +669,25 @@ def load_flows(runs_dir, run_ids: RunsArg = None, columns=None, filter=None, *, 
     return _load(runs_dir, "flows", run_ids, columns, filter, join, legacy, plan_dir)
 
 
-def load_pp_replica_events(runs_dir, run_ids: RunsArg = None, columns=None, filter=None, *,
-                           join=None, plan_dir=None) -> pd.DataFrame:
-    """PP execution history. Join worker attribution within each run on ``(run_id, worker)``."""
-    return _load(runs_dir, "pp_replica_events", run_ids, columns, filter, join, False, plan_dir)
+def load_replica_events(runs_dir, run_ids: RunsArg = None, columns=None, filter=None, *,
+                        join=None, plan_dir=None) -> pd.DataFrame:
+    """Replica execution history (``replica_events``; every role of an `outputs.v3` run, the PP
+    roles of an `outputs.v2` run, nothing for older runs). Join worker attribution within each
+    run on ``(run_id, worker)``. ``failure_json`` is as written: `outputs_schema.failure_record`
+    parses a cell of either schema into the v3 shape."""
+    return _load(runs_dir, "replica_events", run_ids, columns, filter, join, False, plan_dir)
+
+
+load_pp_replica_events = load_replica_events  # pre-convergence name
 
 
 def load_timeseries(runs_dir, scope: str = "fleet", run_ids: RunsArg = None, columns=None, filter=None, *,
                     join=None, window_only: bool = False, plan_dir=None) -> pd.DataFrame:
     """``ts_fleet`` / ``ts_role`` / ``ts_replica`` (``scope`` fleet / role / replica) of the
-    selected v1 runs (legacy runs have none). ``ts_role`` and ``ts_replica`` gain the derived
+    selected runs (legacy runs have none). ``ts_replica`` has one row per member of a replica
+    (``member_slot``); the execution's gauges and counters repeat on each member row, so take
+    ``member_slot == 0`` for per-replica or fleet totals (`replica_rows`). Runs older than
+    `outputs.v3` have one row per replica: they read as ``member_slot`` 0, ``replica_id`` null. ``ts_role`` and ``ts_replica`` gain the derived
     ``dt_s`` and ``in_window`` of ``ts_fleet`` (from the run's window); ``window_only`` keeps
     in-window rows. Keyed ff_rebill siblings get their ``ts_role`` cost columns rescaled
     (``cost_total_usd`` recomputed); everything else is the representative's."""
@@ -693,6 +725,8 @@ def load_timeseries(runs_dir, scope: str = "fleet", run_ids: RunsArg = None, col
     elif table != "ts_fleet":
         df["dt_s"] = pd.Series(dtype="float32")
         df["in_window"] = pd.Series(dtype=bool)
+    if "member_slot" in df.columns:  # ts_replica.v1 rows: the replica's one row
+        df["member_slot"] = df["member_slot"].fillna(0).astype("uint16")
     df = _key(df, units, keyed)
     if rescale and len(df):
         df = _rescale_costs(df, units)
@@ -707,6 +741,12 @@ def load_timeseries(runs_dir, scope: str = "fleet", run_ids: RunsArg = None, col
 
 
 _DERIVED = ("dt_s", "in_window")
+
+
+def replica_rows(ts_replica: pd.DataFrame) -> pd.DataFrame:
+    """One row per (interval, replica) of a ``ts_replica`` frame: the member-slot-0 rows, which
+    carry the execution's gauges and counters once."""
+    return ts_replica[ts_replica["member_slot"] == 0].reset_index(drop=True)
 
 
 def _apply_filter(df: pd.DataFrame, expr) -> pd.DataFrame:
@@ -1082,7 +1122,8 @@ def write_index(runs_dir, out: Optional[Path] = None, plan_dir=None) -> Path:
         if u.outputs is None:
             rows.append(dict(base, file=None, table=None, schema=None, rows=None, bytes=None, num_row_groups=None, stats=None))
             continue
-        for t, (fname, sid) in S.TABLES.items():
+        for t in S.TABLES:
+            fname, sid = S.table_file(t, u.schema)
             if fname not in u.outputs["files"]:
                 continue
             p = u.dir / fname
@@ -1139,8 +1180,7 @@ def compact(runs_dir, out_dir, tables: Optional[Sequence[str]] = None, *, legacy
     units, _ = _resolve(runs_dir, None, plan_dir)
     opts = ds.ParquetFileFormat().make_write_options(compression="zstd")
     for t in tables or list(S.TABLES):
-        if t not in S.TABLES:
-            raise ValueError(f"unknown table {t!r}")
+        t = S.table_name(t)
         slos = _union_slos(units) if any(c.per_slo for c in S.COLUMNS[t]) else []
         sch = _with_run_id(view_schema(t, slos))
         dest = out_dir / t

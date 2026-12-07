@@ -35,13 +35,17 @@ from tools.common import outputs_schema as S
 LEVELS = S.LEVELS
 LEVEL_RANK = S.LEVEL_RANK
 CORE_FILES = S.CORE_FILES
-SUMMARY_V1_KEYS = S.SUMMARY_V1_KEYS
+SUMMARY_V1_KEYS = S.SUMMARY_V1_KEYS + S.SUMMARY_REPLICA_KEYS
 OUTPUTS_JSON = "outputs.json"
 # outputs.json keys that differ between two executions of the same run at the same level:
 # `backfilled_from` and the producing binary's sha `spotlab` (as manifest `commits`; schemas §6.7.1).
 OUTPUTS_JSON_VOLATILE = ("backfilled_from", "spotlab")
-# All file names a level can write (TABLES); used to recognise stale output files on backfill.
-OUTPUT_TABLE_FILES = tuple(f for f, _ in S.TABLES.values())
+# All file names a level can write under any outputs schema; used to recognise stale output
+# files on backfill (a re-run by a newer binary renames some: pp_replica_events -> replica_events).
+OUTPUT_TABLE_FILES = tuple(S.all_table_files())
+# The replica history: a lifecycle artifact written identically at every level (as
+# `replica_events.parquet` by outputs.v3, `pp_replica_events.parquet` by outputs.v2).
+REPLICA_HISTORY_FILES = tuple(sorted({S.table_file("replica_events", v)[0] for v in S.OUTPUTS_SCHEMAS}))
 
 
 def check_level(level: Optional[str]) -> Optional[str]:
@@ -220,13 +224,12 @@ def compare_core(a: Path, b: Path, level_a: Optional[str] = None, level_b: Optio
             continue
         if not same:
             diffs.append(f"{name}: differs")
-    # PP history is a lifecycle artifact written identically at every v2 level.
-    pp_name = S.TABLES["pp_replica_events"][0]
-    pp_a, pp_b = a / pp_name, b / pp_name
-    if la != "legacy" and lb != "legacy" and pp_a.is_file() != pp_b.is_file():
-        diffs.append(f"{pp_name}: present in one run only")
-    elif pp_a.is_file() and pp_b.is_file() and pp_a.read_bytes() != pp_b.read_bytes():
-        diffs.append(f"{pp_name}: differs")
+    for name in REPLICA_HISTORY_FILES:
+        ha, hb = a / name, b / name
+        if la != "legacy" and lb != "legacy" and ha.is_file() != hb.is_file():
+            diffs.append(f"{name}: present in one run only")
+        elif ha.is_file() and hb.is_file() and ha.read_bytes() != hb.read_bytes():
+            diffs.append(f"{name}: differs")
     return diffs
 
 
@@ -262,7 +265,7 @@ def compare_run_dirs(a: Path, b: Path, volatile: Sequence[str] = ()) -> List[str
         for rel in sorted(outs - fs):
             diffs.append(f"{rel}: listed in outputs.json but missing in {side} run dir")
     if la == lb and la != "legacy":
-        for rel in sorted(((fa & oa) | (fb & ob)) - {S.TABLES["pp_replica_events"][0]}):
+        for rel in sorted(((fa & oa) | (fb & ob)) - set(REPLICA_HISTORY_FILES)):
             if (rel in fa) != (rel in fb):
                 diffs.append(f"{rel}: present in {'first' if rel in fa else 'second'} only (same level {la})")
             elif rel == OUTPUTS_JSON:

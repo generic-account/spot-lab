@@ -78,10 +78,12 @@ enum Allowed {
 /// - `InstanceEventsUsedPools`: `instance_events.jsonl` is written filtered (`used_pools.v2`).
 ///   The fresh file must be a fixed point of the filter; the filtered goldens must equal it.
 /// - `ExtraFiles`: the default (`standard`) level adds `outputs.json` and its Parquet tables.
+/// - outputs.v3 (convergence.md §2(g)): `summary.replicas` on every run (and `detection` on
+///   runs with a detection delay, which no golden has); `replica_events.parquet` at every level.
 /// `RequestsInstanceFromNull` is NOT enabled: the rank → leader map is observer-only, so the
 /// legacy `requests.jsonl` `instance` is unchanged (bit-identical simulation).
 const ALLOWED: &[Allowed] = &[
-    Allowed::SummaryAddedKeys(&["slo_fail", "session_slo_fail", "hist_by", "occupancy", "router"]),
+    Allowed::SummaryAddedKeys(&["slo_fail", "session_slo_fail", "hist_by", "occupancy", "router", "replicas"]),
     Allowed::InstanceEventsUsedPools,
     Allowed::ExtraFiles(&[
         "outputs.json",
@@ -89,6 +91,7 @@ const ALLOWED: &[Allowed] = &[
         "ts_fleet.parquet",
         "ts_role.parquet",
         "ts_replica.parquet",
+        "replica_events.parquet",
         "requests.parquet",
         "sessions.parquet",
     ]),

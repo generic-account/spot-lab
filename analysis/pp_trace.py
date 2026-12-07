@@ -68,7 +68,7 @@ RATE_TOL = 0.01
 
 PASSES = "passes.parquet"
 ENTRIES = "pass_entries.parquet"
-STAGES = "pp_stages.parquet"
+STAGES = "pass_stages.parquet"  # `pp_stages.parquet` in runs older than outputs.v3 (`_pass_tables`)
 PRICED = "pp_passes.priced.json"
 
 # Published hidden sizes (the models' Hugging Face configs), keyed by the engine model file stem.
@@ -109,9 +109,25 @@ def wire_model(cfg: dict) -> Callable[[int], int]:
     return f
 
 
+def _pass_tables(run_dir: Path):
+    """``(passes, pass_entries, read_stages)`` of a ``--passes`` run in the `outputs.v3` shape,
+    whichever schema the run was written with: older runs name the stage table
+    ``pp_stages.parquet`` and the pass columns ``pp_seq`` / ``pp_step``."""
+    from tools.common import outputs_schema as S
+
+    schema = S.V1_OUTPUTS_SCHEMA
+    if (run_dir / "outputs.json").exists():
+        schema = json.loads((run_dir / "outputs.json").read_text()).get("schema", schema)
+    ps = pd.read_parquet(run_dir / S.table_file("passes", schema)[0])
+    if schema != S.OUTPUTS_SCHEMA:
+        ps = ps.rename(columns={old: new for new, old in S.LEGACY_RENAMES["passes"].items()})
+    e = pd.read_parquet(run_dir / S.table_file("pass_entries", schema)[0])
+    return ps, e, lambda: pd.read_parquet(run_dir / S.table_file("pass_stages", schema)[0])
+
+
 def load_run(run_dir) -> dict:
     """Passes (one row per pass, report order), requests and, for P > 1, the recorded stages of a
-    ``--passes`` run (schemas §6.7.9: ``passes``, ``pass_entries``, ``pp_stages``). Raises on
+    ``--passes`` run (schemas §6.7.9: ``passes``, ``pass_entries``, ``pass_stages``). Raises on
     anything the replay cannot take: no per-pass tables, more than one pool or worker, entries not
     matching their passes, an entry without a request row, stages not matching passes."""
     run_dir = Path(run_dir)
@@ -120,8 +136,7 @@ def load_run(run_dir) -> dict:
                                 f"`[outputs] passes = true` or `run --passes`)")
     cfg = tomllib.loads((run_dir / "run.toml").read_text())
     _check_replayable(run_dir, cfg)
-    ps = pd.read_parquet(run_dir / PASSES)
-    e = pd.read_parquet(run_dir / ENTRIES)
+    ps, e, read_stages = _pass_tables(run_dir)
     if ps[["pool", "worker"]].drop_duplicates().shape[0] > 1:
         raise ValueError(f"{run_dir}: passes on more than one pool/worker (several replicas, or a replica replaced or re-formed after a kill, e.g. pp_shrink_restart at another width); the replay checks one fixed-width execution only")
     n = len(ps)
@@ -151,7 +166,7 @@ def load_run(run_dir) -> dict:
         "rows": ps["rows"].to_numpy(np.int64), "n_entries": ps["entries"].to_numpy(np.int64),
         "n_prefill": full(g["prefill"].sum()), "prefill_tokens": full(g["pt"].sum()), "prefill_kv": full(g["pk"].sum()),
         "n_decode": full(g.size() - g["prefill"].sum()), "decode_ctx_sum": full(g["dc"].sum()),
-        "out_rows": full(g["num_output"].sum()), "pp_seq": ps["pp_seq"],
+        "out_rows": full(g["num_output"].sum()), "seq": ps["seq"],
     })
     if not np.array_equal(full(g["num_tokens"].sum()), passes["rows"].to_numpy()):
         raise ValueError(f"{run_dir}: passes.rows != the sum of its entries' num_tokens")
@@ -161,12 +176,12 @@ def load_run(run_dir) -> dict:
     passes["req"], passes["nout"], passes["pre"], passes["live"] = (
         [v if v is not None else [] for v in lists(c)] for c in ("r", "num_output", "prefill", "live"))
     P = int(((cfg.get("candidate") or {}).get("aggregated") or {}).get("pp", 1))
-    if "pp_step" in ps and ps["pp_step"].notna().any():
-        raise ValueError(f"{run_dir}: async PP runner (pp_step recorded): the pass replay models the "
+    if "step" in ps and ps["step"].notna().any():
+        raise ValueError(f"{run_dir}: async runner (step recorded): the pass replay models the "
                          "sync V1 Q = P loop only; it does not check async_v2 runs")
     out = {"run_dir": run_dir, "cfg": cfg, "P": P, "passes": passes, "requests": req, "stages": None}
     if P > 1:
-        out["stages"] = _stage_lists(pd.read_parquet(run_dir / STAGES), passes, P, run_dir)
+        out["stages"] = _stage_lists(read_stages(), passes, P, run_dir)
     return out
 
 
@@ -198,9 +213,9 @@ def _check_replayable(run_dir: Path, cfg: dict) -> None:
 
 
 def _stage_lists(st: pd.DataFrame, passes: pd.DataFrame, P: int, run_dir) -> pd.DataFrame:
-    """Per pass: the recorded per-stage compute and per-hop times (``pp_stages`` joined by pass)."""
+    """Per pass: the recorded per-stage compute and per-hop times (``pass_stages`` joined by pass)."""
     n = len(passes)
-    if passes["pp_seq"].isna().any():
+    if passes["seq"].isna().any():  # passes.v1 only: a pass that did not go through the pipeline
         raise ValueError(f"{run_dir}: a P = {P} run with a pass that is not a pipelined PP pass")
     if "stages" in st and (st["stages"] != P).any():
         w = sorted(set(int(v) for v in st["stages"]))
@@ -210,7 +225,7 @@ def _stage_lists(st: pd.DataFrame, passes: pd.DataFrame, P: int, run_dir) -> pd.
     if len(st) != n * P or not np.array_equal(key, np.arange(n * P)):
         raise ValueError(f"{run_dir}: {STAGES}: {P} stage rows per pass, in (pass, stage) order, expected")
     m = lambda c: st[c].to_numpy(float).reshape(n, P)  # noqa: E731
-    out = pd.DataFrame({"seq": passes["pp_seq"].to_numpy(np.int64), "tau": list(m("tau_s")),
+    out = pd.DataFrame({"seq": passes["seq"].to_numpy(np.int64), "tau": list(m("tau_s")),
                         "c_start": list(m("compute_start_s")), "c_end": list(m("compute_end_s"))})
     out["h_start"] = list(m("hop_start_s")[:, :-1])
     out["h_end"] = list(m("hop_end_s")[:, :-1])

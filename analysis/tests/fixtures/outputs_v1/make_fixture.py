@@ -1,4 +1,4 @@
-"""Synthetic outputs-v1 run directories (WP S fixture for WP P and WP A).
+"""Synthetic run-output directories (`outputs.v3`; the directory keeps its historical name).
 
 A tiny deterministic "toy simulation" whose files obey the frozen contract in
 `tools/common/outputs_schema.py` (docs/schemas.md §6.7) and its cross-file invariants. The
@@ -21,7 +21,12 @@ replacement 2 is pending until 61 s, so `ts_replica` has no rows in [50, 60) (re
 a request released at 35 s waits in the driver buffer until 70 s.
 
 `write_run(runs_dir, name, level, window=..., drop_requests=...)` writes a scenario at any level
-(e.g. `minimal` for merge tests; a zero-length window; no requests).
+(e.g. `minimal` for merge tests; a zero-length window; no requests). `schema="outputs.v1"` writes
+the directory as a pre-convergence binary did (no replica history, `ts_replica.v1`), for the
+readers' compatibility tests.
+
+Every worker is one width-1 replica (`replica_id` = its worker id, generation 0): `attached` when
+the worker is added, `joined` when ready, `invalidated` by a provider kill, else `drained`.
 
 Billing is AWS-like (`aws_linux_v1` toy): per-second price by lifecycle category, a 60 s
 minimum (top-up to `startup`, only when the end is in the window) and a refund of every in-window
@@ -416,7 +421,7 @@ def rep_state(wr, lo, hi):
     return "standby" if i["standby"] else "starting"
 
 
-def series(sc, level):
+def series(sc, level, schema=S.OUTPUTS_SCHEMA):
     dts = S.DT_S[level]
     ivs = boundaries(dts["fleet"], sc["window"], sc["sim_end"])
     w0, w1 = sc["window"]
@@ -479,7 +484,7 @@ def series(sc, level):
                 role[k].append(v)
     out = {"ts_fleet": fleet, "ts_role": role}
     if dts["replica"]:
-        rep = {c.name: [] for c in S.columns("ts_replica", [])}
+        rep = {c.name: [] for c in S.columns("ts_replica", [], schema)}
         ivs_r = boundaries(dts["replica"], sc["window"], sc["sim_end"])
         for n, (lo, hi) in enumerate(ivs_r):
             for wr in workers:
@@ -491,6 +496,8 @@ def series(sc, level):
                 row = {"t_lo": lo, "t_hi": hi, "worker": wr["worker"], "instance": wr["inst"]["id"],
                        "role": wr["inst"]["role"], "state": state, "running": g[0], "waiting": g[1],
                        "inbound": None if state == "ended" else 0, "kv_util": g[2], **c}
+                if "replica_id" in rep:
+                    row.update(replica_id=wr["worker"], member_slot=0)
                 for k, v in row.items():
                     rep[k].append(v)
         out["ts_replica"] = rep
@@ -580,8 +587,48 @@ def actions_table(sc):
     return {k: [a.get(k) for a in sc["actions"]] for k in names}
 
 
-def write_parquet(path, table, d):
-    schema = S.arrow_schema(table, list(SLOS))
+def replica_events(sc):
+    """`replica_events` of the toy run (module doc): one width-1 replica per worker."""
+    rows = []
+    for wr in worker_rows(sc):
+        i, w = wr["inst"], wr["worker"]
+        base = {"role": i["role"], "replica_id": w, "generation": 0, "layout_id": 0, "p": 1, "worker": w,
+                "member_ids": [i["id"]], "causal_instance_ids": [], "causal_event_ids": [], "failure_json": None}
+        rows.append((wr["t_add"], w, 0, dict(base, transition="attached", state="reconfiguring")))
+        if wr["t_ready"] is not None:
+            rows.append((wr["t_ready"], w, 1, dict(base, transition="joined", state="serving")))
+        if wr["t_rm"] is not None:
+            t = wr["t_rm"]
+            if i["end"] and i["end"] == (t, "provider_kill"):
+                event = i.get("cause", 7 if i["noticed"] else None)
+                lead_zero = not i["noticed"]
+                failure = {"role": i["role"], "failed_execution": {"replica": w, "generation": 0},
+                           "expected_repair": {"replica": w, "generation": 1},
+                           "cause": {"physical_loss": {"victims": [{"instance": i["id"], "event": event, "kind": "provider_kill"}],
+                                                       "head_lost": True}},
+                           "failures": [], "lead_zero": lead_zero, "occurred_at": t, "detect_at": t}
+                rows.append((t, w, 2, dict(base, transition="invalidated", state="orphaned", causal_instance_ids=[i["id"]],
+                                           causal_event_ids=[event], failure_json=json.dumps(failure, sort_keys=True))))
+            else:
+                rows.append((t, w, 2, dict(base, transition="drained", state="orphaned")))
+    rows.sort(key=lambda r: r[:3])
+    names = [c.name for c in S.columns("replica_events", [])]
+    out = {k: [] for k in names}
+    for seq, (t, _, _, row) in enumerate(rows):
+        row.update(t_s=float(t), seq=seq)
+        for k in names:
+            out[k].append(row[k])
+    return out
+
+
+def replica_summary(sc):
+    """`summary.replicas`: every role at planned width 1, integrated from `replica_events`."""
+    tot = S.replica_seconds(replica_events(sc), sc["window"], {r: 1 for r in sc["roles"]})
+    return {r: dict(tot[r], planned_width=1, detect_s=0.0, init_s=2.0, reload="remote_all") for r in sc["roles"]}
+
+
+def write_parquet(path, table, d, schema=S.OUTPUTS_SCHEMA):
+    schema = S.arrow_schema(table, list(SLOS), schema)
     pq.write_table(pa.Table.from_pydict(d, schema=schema), path, compression="zstd", compression_level=3)
 
 
@@ -723,9 +770,12 @@ def write_jsonl(path, rows):
     Path(path).write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
 
 
-def write_run(runs_dir: Path, name: str, level: Optional[str], window=None, drop_requests=False) -> Path:
+def write_run(runs_dir: Path, name: str, level: Optional[str], window=None, drop_requests=False,
+              schema: str = S.OUTPUTS_SCHEMA) -> Path:
     """Writes scenario `name` at `level` (None = legacy) into runs_dir/<run_id>/; returns the dir.
-    `window` overrides the costed/counted window (request form); `drop_requests` empties the workload."""
+    `window` overrides the costed/counted window (request form); `drop_requests` empties the workload.
+    `schema`: the outputs schema to write (`outputs.v3`, or `outputs.v1` as older binaries wrote it)."""
+    assert schema in (S.OUTPUTS_SCHEMA, S.V1_OUTPUTS_SCHEMA), schema
     sc = SCENARIOS[name]()
     if window is not None:
         sc["window"] = tuple(window)
@@ -743,7 +793,10 @@ def write_run(runs_dir: Path, name: str, level: Optional[str], window=None, drop
     events = sc["events"] if level is None else S.filter_instance_events(sc["events"], insts)
     write_jsonl(d / "instances.jsonl", insts)
     write_jsonl(d / "instance_events.jsonl", events)
-    (d / "summary.json").write_text(json.dumps(summary(sc, with_v1=level is not None), indent=2, sort_keys=True) + "\n")
+    summ = summary(sc, with_v1=level is not None)
+    if level is not None and schema == S.OUTPUTS_SCHEMA:
+        summ["replicas"] = replica_summary(sc)
+    (d / "summary.json").write_text(json.dumps(summ, indent=2, sort_keys=True) + "\n")
     (d / "manifest.json").write_text(json.dumps({
         "schema": "run.v2", "run_id": run_id, "experiment": "outputs-v1-fixture", "candidate_id": f"cand{name}",
         "env_id": "env0", "mode": "long_horizon", "rep": 0, "split": "selection", "status": "ok",
@@ -760,15 +813,16 @@ def write_run(runs_dir: Path, name: str, level: Optional[str], window=None, drop
         (d / "requests.jsonl.zst").write_bytes(zstandard.ZstdCompressor(level=3).compress(lines.encode()))
         return d
     files = {}
-    ser = series(sc, level)
-    for t in S.tables_for(level, sc["form"]):
-        fname, sid = S.TABLES[t]
+    ser = series(sc, level, schema)
+    for t in S.tables_for(level, sc["form"], schema):
+        fname, sid = S.table_file(t, schema)
         data = {"requests": lambda: requests_table(sc), "sessions": lambda: sessions_table(sc),
-                "flows": lambda: flows_table(sc), "actions": lambda: actions_table(sc)}.get(t, lambda: ser[t])()
-        write_parquet(d / fname, t, data)
+                "flows": lambda: flows_table(sc), "actions": lambda: actions_table(sc),
+                "replica_events": lambda: replica_events(sc)}.get(t, lambda: ser[t])()
+        write_parquet(d / fname, t, data, schema)
         files[fname] = {"rows": pq.read_metadata(d / fname).num_rows, "bytes": (d / fname).stat().st_size, "schema": sid}
     (d / "outputs.json").write_text(json.dumps({
-        "schema": S.OUTPUTS_SCHEMA, "level": level, "workload_form": sc["form"], "roles": sc["roles"],
+        "schema": schema, "level": level, "workload_form": sc["form"], "roles": sc["roles"],
         "slo_names": list(SLOS), "dt_s": S.DT_S[level], "files": files,
         "instance_events_filter": S.INSTANCE_EVENTS_FILTER, "cost_attribution": S.COST_ATTRIBUTION,
         "spotlab": "fixture", "backfilled_from": None}, indent=2, sort_keys=True) + "\n")

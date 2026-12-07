@@ -2029,6 +2029,20 @@
   },
   "offered_tokens": 546431,
   "per_pool": {},
+  "replicas": {
+    "aggregated": {
+      "degraded_replica_s": 54.0,
+      "detect_s": 0.0,
+      "init_s": 2.0,
+      "orphaned_replica_s": 35.0,
+      "planned_width": 1,
+      "reconfiguring_replica_s": 19.0,
+      "reload": "remote_all",
+      "serving_replica_s_by_p": {
+        "1": 120.0
+      }
+    }
+  },
   "schema": "summary.v1",
   "secondary": {
     "usd_per_completed_unit": null,
