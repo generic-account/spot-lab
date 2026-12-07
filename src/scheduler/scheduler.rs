@@ -807,11 +807,21 @@ impl Scheduler {
     /// and (defensively) any finished request not reaped at retirement
     /// (normally none): both complete now.
     pub(crate) fn form_batch(&mut self, current_time: f64, opts: FormOptions) -> FormedBatch {
+        let mut out = FormedBatch::default();
+        self.form_batch_into(current_time, opts, &mut out);
+        out
+    }
+
+    /// [`Self::form_batch`] into `out` (cleared first), reusing its buffers.
+    pub(crate) fn form_batch_into(&mut self, current_time: f64, opts: FormOptions, out: &mut FormedBatch) {
+        out.entries.clear();
+        out.rejected.clear();
+        out.preempted = 0;
+        out.step = 0;
         let stages = opts.stages.max(1);
         self.stages = stages;
         let asynch = opts.async_v2;
         let pipelined = stages > 1 || asynch;
-        let mut out = FormedBatch::default();
         // The pass path collects landed promotions every pass; a pipeline
         // (no tiers at P > 1) only when it has tier work.
         if !pipelined
@@ -864,7 +874,7 @@ impl Scheduler {
             StepPlan::Prefill { .. } => RunningRows::Prefill,
             StepPlan::Decode => RunningRows::Decode,
         };
-        self.form_running(current_time, &mut out, &mut token_budget, rows, pipelined, asynch);
+        self.form_running(current_time, out, &mut token_budget, rows, pipelined, asynch);
         let running_scheduled = !out.entries.is_empty();
         let admit = match opts.plan {
             StepPlan::Auto => true,
@@ -902,14 +912,13 @@ impl Scheduler {
         // Admit waiting requests, unless something was preempted (KV is
         // full: an admission would just be preempted again).
         if admit && out.preempted == 0 {
-            self.form_admissions(current_time, &mut out, &mut token_budget, running_scheduled, pipelined, asynch);
+            self.form_admissions(current_time, out, &mut token_budget, running_scheduled, pipelined, asynch);
         }
 
         // No prefill could be formed: this step decodes.
         if opts.plan == StepPlan::Auto && alternate && out.entries.is_empty() {
-            self.form_running(current_time, &mut out, &mut token_budget, RunningRows::Decode, pipelined, asynch);
+            self.form_running(current_time, out, &mut token_budget, RunningRows::Decode, pipelined, asynch);
         }
-        out
     }
 
     /// The running rows of [`Self::form_batch`]: give the running requests
@@ -1376,6 +1385,19 @@ impl Scheduler {
     /// output arrival (async V2), and reap finished requests.
     pub(crate) fn retire_batch(&mut self, entries: &[BatchEntry], spec_commits: &[SpecCommit], now: f64) -> RetiredBatch {
         let mut out = RetiredBatch::default();
+        self.retire_batch_into(entries, spec_commits, now, &mut out);
+        out
+    }
+
+    /// [`Self::retire_batch`], appending to `out`'s buffers (reused by the caller).
+    pub(crate) fn retire_batch_into(
+        &mut self,
+        entries: &[BatchEntry],
+        spec_commits: &[SpecCommit],
+        now: f64,
+        out: &mut RetiredBatch,
+    ) {
+        let completed_before = out.completed.len();
         out.outcomes.reserve(entries.len());
         let asynch = self.is_async_v2();
         let mut hint = 0usize;
@@ -1474,10 +1496,9 @@ impl Scheduler {
             }
             self.reap_finished(now, &mut out.completed);
         }
-        if asynch && !out.completed.is_empty() {
+        if asynch && out.completed.len() > completed_before {
             self.pending_free = true;
         }
-        out
     }
 
     /// vLLM free-now cancellation of running `request_id` (pp.md §3.3 A5),

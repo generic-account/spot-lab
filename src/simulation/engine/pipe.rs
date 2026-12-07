@@ -47,7 +47,7 @@ use serde::Serialize;
 
 use super::*;
 use crate::config::{transmitted_rows, AsyncStop, CudaGraphMode};
-use crate::scheduler::{BatchEntry, EntryOutcome, FormOptions, FormedBatch, SpecCommit};
+use crate::scheduler::{BatchEntry, EntryOutcome, FormOptions, FormedBatch, RetiredBatch, SpecCommit};
 
 // ---------------------------------------------------------------------------------------------
 // §2(b) types
@@ -418,8 +418,10 @@ struct Batch {
     entries: Vec<BatchEntry>,
     /// One per entry when the pool speculates; empty otherwise.
     spec: Vec<SpecCommit>,
-    /// Per-stage compute times `τ_s` (`[t]` at P = 1).
+    /// Per-stage compute times `τ_s` (`Stages`; empty under `Pass`, whose one time is `tau`).
     taus: Vec<f64>,
+    /// The batch's whole compute time `t`.
+    tau: f64,
     wire_bytes: u64,
     /// `Pass`: when the replica starts executing it (`max(submitted, busy_until)`).
     start: f64,
@@ -566,6 +568,39 @@ impl BatchPipe {
 
 /// One formed member batch: `(member position, formed)`.
 type MemberForm = (usize, FormedBatch);
+
+/// Per-pass buffers reused across passes (perf: the P = 1 hot path allocates nothing it can
+/// recycle). Each user takes what it needs with `mem::take` and puts it back cleared.
+#[derive(Debug, Default)]
+pub(crate) struct PassScratch {
+    /// Member lists, a stack (formation and retirement may nest).
+    members: Vec<Vec<usize>>,
+    formed: Vec<MemberForm>,
+    spare_formed: Vec<FormedBatch>,
+    spare_entries: Vec<Vec<BatchEntry>>,
+    retired: RetiredBatch,
+    committed: Vec<(usize, Arc<str>, u32)>,
+    prefilled: Vec<(usize, Arc<str>)>,
+    completed: Vec<Request>,
+    outcomes: Vec<EntryOutcome>,
+    items: Vec<(usize, usize, u32, bool)>,
+    cost_tokens: Vec<u32>,
+    was_prefill: Vec<bool>,
+}
+
+impl Engine {
+    /// `leader`'s replica members, in a recycled buffer ([`Self::put_members`] it back).
+    fn take_members(&mut self, pool: PoolId, leader: usize) -> Vec<usize> {
+        let mut m = self.scratch.members.pop().unwrap_or_default();
+        m.clear();
+        m.extend_from_slice(self.topology.pools[pool].members_of(leader));
+        m
+    }
+
+    fn put_members(&mut self, m: Vec<usize>) {
+        self.scratch.members.push(m);
+    }
+}
 
 impl Engine {
     // -----------------------------------------------------------------------------------------
@@ -797,7 +832,6 @@ impl Engine {
     /// One Form (shared by the inline chain and the flush): boundary hooks, then form, price and
     /// submit a batch (or an empty entry), then queue the next Form or block on the oldest batch.
     pub(super) fn form_step(&mut self, pool: PoolId, leader: usize) -> Result<(), String> {
-        let now = self.current_time;
         let Some(pipe) = self.pipe_mut(pool, leader) else {
             return Ok(());
         };
@@ -805,16 +839,36 @@ impl Engine {
         if !pipe.can_form() {
             return Ok(());
         }
-        let members: Vec<usize> = self.topology.pools[pool].members_of(leader).to_vec();
+        let members = self.take_members(pool, leader);
+        let mut formed = std::mem::take(&mut self.scratch.formed);
+        let r = self.form_step_with(pool, leader, &members, &mut formed);
+        for (_, mut f) in formed.drain(..) {
+            f.entries.clear();
+            f.rejected.clear();
+            self.scratch.spare_formed.push(f);
+        }
+        self.scratch.formed = formed;
+        self.put_members(members);
+        r
+    }
+
+    fn form_step_with(
+        &mut self,
+        pool: PoolId,
+        leader: usize,
+        members: &[usize],
+        formed: &mut Vec<MemberForm>,
+    ) -> Result<(), String> {
+        let now = self.current_time;
         // Stepping rule 4: boundary hooks first, in every Form. Wakes they cause are this very
         // Form (absorbed), or a second chain would run on one replica.
         if !self.cancelling.is_empty() || !self.mig.is_empty() {
             self.pipe_mut(pool, leader).unwrap().start_queued = true;
             if !self.cancelling.is_empty() {
-                self.remove_cancelled(pool, &members);
+                self.remove_cancelled(pool, members);
             }
             if !self.mig.is_empty() {
-                self.migration_boundary(pool, &members);
+                self.migration_boundary(pool, members);
             }
             match self.pipe_mut(pool, leader) {
                 Some(p) => p.start_queued = false,
@@ -834,7 +888,7 @@ impl Engine {
         if asynch && !has_requests(self) {
             // A8: vLLM calls `schedule()` only with requests (no step).
             let mut rejected = Vec::new();
-            for &m in &members {
+            for &m in members {
                 rejected.extend(self.topology.pools[pool].worker_mut(m).scheduler.take_rejected());
             }
             let t = self.finish_worker_requests(pool, role, now, rejected);
@@ -855,23 +909,24 @@ impl Engine {
         let replica_plans =
             grouped && !self.topology.pools[pool].worker(leader).scheduler.mixes_prefill_with_decode();
         let (plans, spins) = if replica_plans {
-            self.replica_step_plans(pool, leader, &members)
+            self.replica_step_plans(pool, leader, members)
         } else {
             (vec![StepPlan::Auto], false)
         };
-        let shell_preemptions = (!self.mig.is_empty() && self.mig.shells_on(pool, &members))
-            .then(|| self.group_preemptions(pool, &members));
-        let mut formed: Vec<MemberForm> = Vec::new();
+        let shell_preemptions = (!self.mig.is_empty() && self.mig.shells_on(pool, members))
+            .then(|| self.group_preemptions(pool, members));
         let mut rejected = Vec::new();
         let mut preempted = false;
         let mut step = 0;
         for plan in plans {
             for (k, &m) in members.iter().enumerate() {
+                let mut f = self.scratch.spare_formed.pop().unwrap_or_default();
                 let w = self.topology.pools[pool].worker_mut(m);
                 if grouped && w.can_skip_schedule(now, &completed_owners) {
+                    self.scratch.spare_formed.push(f);
                     continue;
                 }
-                let mut f = w.scheduler.form_batch(now, FormOptions { plan, async_v2: asynch, stages });
+                w.scheduler.form_batch_into(now, FormOptions { plan, async_v2: asynch, stages }, &mut f);
                 rejected.append(&mut f.rejected);
                 preempted |= f.preempted > 0;
                 step = f.step;
@@ -880,6 +935,8 @@ impl Engine {
                         e.rank = k as u16;
                     }
                     formed.push((k, f));
+                } else {
+                    self.scratch.spare_formed.push(f);
                 }
             }
             if !formed.is_empty() {
@@ -887,18 +944,18 @@ impl Engine {
             }
         }
         if let Some(before) = shell_preemptions {
-            self.mig.dst_preemptions += self.group_preemptions(pool, &members) - before;
+            self.mig.dst_preemptions += self.group_preemptions(pool, members) - before;
         }
         if !rejected.is_empty() {
             let t = self.finish_worker_requests(pool, role, now, rejected);
             self.completed.extend(t);
         }
-        for &m in &members {
+        for &m in members {
             self.flush_kv_events(pool, m);
         }
         // Each member's next prefetch plan fires as its own event, busy or not (as legacy armed
         // it after every scheduling pass, empty ones included).
-        self.arm_prefetch(pool, &members);
+        self.arm_prefetch(pool, members);
 
         if formed.is_empty() {
             if !is_stages {
@@ -945,23 +1002,28 @@ impl Engine {
         }
 
         // ---- pricing (from the requests as they stand at formation) ----
-        let (t, bw, fl, spec) = self.price_formed(pool, leader, &members, &formed, now);
-        let mut entries: Vec<BatchEntry> = Vec::with_capacity(formed.iter().map(|f| f.1.entries.len()).sum());
-        for (k, f) in &formed {
+        let (t, bw, fl, spec) = self.price_formed(pool, leader, members, formed, now);
+        for (k, f) in formed.iter() {
             let w = self.topology.pools[pool].worker_mut(members[*k]);
             w.scheduler.submit_batch(f, now);
-            entries.extend(f.entries.iter().map(|(_, e)| e.clone()));
         }
         let tracing = is_stages && self.pp_trace.is_some();
-        let record = if tracing { Some(self.trace_record(pool, leader, &formed, t, step, asynch)) } else { None };
+        let record = if tracing { Some(self.trace_record(pool, leader, formed, t, step, asynch)) } else { None };
+        let mut entries = self.scratch.spare_entries.pop().unwrap_or_default();
+        for (_, f) in formed.iter_mut() {
+            entries.extend(f.entries.drain(..).map(|(_, e)| e));
+        }
         let worker_id = self.topology.pools[pool].worker(leader).global_id;
         let pipe = self.pipe_mut(pool, leader).unwrap();
         let seq = pipe.next_seq;
         pipe.next_seq += 1;
-        let rows: u32 = entries.iter().map(|e| e.tokens).sum();
+        // `Pass`: the one stage time is `tau` (no per-batch stage vectors).
         let (taus, wire_bytes) = match &pipe.cfg.timeline {
-            Timeline::Pass => (vec![t], 0),
-            Timeline::Stages(st) => (st.split.stage_times(stages, t), st.wire_bytes(rows)),
+            Timeline::Pass => (Vec::new(), 0),
+            Timeline::Stages(st) => {
+                let rows: u32 = entries.iter().map(|e| e.tokens).sum();
+                (st.split.stage_times(stages, t), st.wire_bytes(rows))
+            }
         };
         let dep = if asynch && is_stages {
             pipe.batches
@@ -978,12 +1040,18 @@ impl Engine {
             pipe.busy_until = end;
         }
         let deferred = if is_stages { Vec::new() } else { std::mem::take(&mut pipe.deferred_first_tokens) };
+        let (compute_log, hop_log) = if is_stages {
+            (vec![(f64::NAN, f64::NAN); stages as usize], vec![(f64::NAN, f64::NAN); stages as usize - 1])
+        } else {
+            (Vec::new(), Vec::new())
+        };
         pipe.slots.push_back(Some(seq));
         pipe.batches.push_back(Batch {
             seq,
             entries,
             spec,
             taus,
+            tau: t,
             wire_bytes,
             start,
             at: At::Queued,
@@ -991,21 +1059,24 @@ impl Engine {
             bandwidth_util: bw,
             flops_util: fl,
             trace: None,
-            compute_log: vec![(f64::NAN, f64::NAN); stages as usize],
-            hop_log: vec![(f64::NAN, f64::NAN); stages as usize - 1],
+            compute_log,
+            hop_log,
             step,
             dep,
             ring_live: false,
             deferred,
         });
         // SGLang overlap: the client sees the previous batch's first tokens when this one ends.
-        let moved: Vec<(usize, String)> = self
-            .pipe(pool, leader)
-            .and_then(|p| p.batches.back())
-            .map(|b| b.deferred.iter().map(|(m, id, _)| (*m, id.clone())).collect())
-            .unwrap_or_default();
-        for (m, id) in moved {
-            self.topology.pools[pool].worker_mut(m).scheduler.defer_first_token(&id, end);
+        let has_moved = self.pipe(pool, leader).and_then(|p| p.batches.back()).is_some_and(|b| !b.deferred.is_empty());
+        if has_moved {
+            let moved: Vec<(usize, String)> = self
+                .pipe(pool, leader)
+                .and_then(|p| p.batches.back())
+                .map(|b| b.deferred.iter().map(|(m, id, _)| (*m, id.clone())).collect())
+                .unwrap_or_default();
+            for (m, id) in moved {
+                self.topology.pools[pool].worker_mut(m).scheduler.defer_first_token(&id, end);
+            }
         }
         if let (Some((mut rec, arrivals, meta)), Some(trace)) = (record, self.pp_trace.as_mut()) {
             rec.seq = seq;
@@ -1105,19 +1176,26 @@ impl Engine {
         let correction = self.time_correction;
         let grouped = members.len() > 1;
         // `(member, running idx, tokens, prefill)` per entry, in batch order.
-        let items: Vec<(usize, usize, u32, bool)> = formed
-            .iter()
-            .flat_map(|(k, f)| f.entries.iter().map(move |(i, e)| (members[*k], *i, e.tokens, e.prefill)))
-            .collect();
-        let active_members: Vec<usize> = formed.iter().map(|(k, _)| members[*k]).collect();
+        let mut items = std::mem::take(&mut self.scratch.items);
+        let mut cost_tokens = std::mem::take(&mut self.scratch.cost_tokens);
+        let mut was_prefill = std::mem::take(&mut self.scratch.was_prefill);
+        items.clear();
+        cost_tokens.clear();
+        was_prefill.clear();
+        for (k, f) in formed {
+            for (i, e) in &f.entries {
+                items.push((members[*k], *i, e.tokens, e.prefill));
+                cost_tokens.push(e.tokens);
+                was_prefill.push(e.prefill);
+            }
+        }
+        let active_members = formed.len();
         let mut draft_widths: Vec<u32> = Vec::new();
         let mut spec_commits: Vec<SpecCommit> = Vec::new();
         let (mut iter_time, calibrated, bw_util, fl_util) = {
             let ws = &self.topology.pools[pool];
             let batch_refs: Vec<&Request> =
                 items.iter().map(|&(m, idx, _, _)| &ws.worker(m).scheduler.running()[idx]).collect();
-            let cost_tokens: Vec<u32> = items.iter().map(|e| e.2).collect();
-            let was_prefill: Vec<bool> = items.iter().map(|e| e.3).collect();
             if let Some(spec) = &self.spec[pool] {
                 for (k, f) in formed {
                     let _ = k;
@@ -1158,13 +1236,13 @@ impl Engine {
             if grouped && !calibrated {
                 // Attention skew across the ranks: max own-GPU attention time minus the mean
                 // the union pricing already charged. Empty ranks contribute zero.
-                let (max, sum) = if active_members.len() == 1 {
+                let (max, sum) = if active_members == 1 {
                     let a = ce.attention_seconds_on_one_gpu(&batch_refs, &cost_tokens);
                     (a, a)
                 } else {
                     let mut max = 0.0_f64;
                     let mut sum = 0.0_f64;
-                    for &m in &active_members {
+                    for m in formed.iter().map(|(k, _)| members[*k]) {
                         let refs: Vec<&Request> = items
                             .iter()
                             .filter(|e| e.0 == m)
@@ -1205,6 +1283,9 @@ impl Engine {
             // Constrained-GatedAggregate per-switch stall.
             iter_time += spec.take_pending_switch_cost((pool, leader));
         }
+        self.scratch.items = items;
+        self.scratch.cost_tokens = cost_tokens;
+        self.scratch.was_prefill = was_prefill;
         (iter_time, bw_util, fl_util, spec_commits)
     }
 
@@ -1308,9 +1389,38 @@ impl Engine {
     /// Commit a retired batch: outputs, completions, router reports, hand-offs, next-step
     /// draft plans, batch accounting.
     fn retire_common(&mut self, pool: PoolId, leader: usize, b: Batch) -> Result<IterationInfo, String> {
+        let members = self.take_members(pool, leader);
+        let mut committed = std::mem::take(&mut self.scratch.committed);
+        let mut prefilled = std::mem::take(&mut self.scratch.prefilled);
+        let mut completed = std::mem::take(&mut self.scratch.completed);
+        let mut outcomes = std::mem::take(&mut self.scratch.outcomes);
+        let r = self.retire_with(pool, leader, b, &members, &mut committed, &mut prefilled, &mut completed, &mut outcomes);
+        committed.clear();
+        prefilled.clear();
+        completed.clear();
+        outcomes.clear();
+        self.scratch.committed = committed;
+        self.scratch.prefilled = prefilled;
+        self.scratch.completed = completed;
+        self.scratch.outcomes = outcomes;
+        self.put_members(members);
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retire_with(
+        &mut self,
+        pool: PoolId,
+        leader: usize,
+        b: Batch,
+        members: &[usize],
+        committed: &mut Vec<(usize, Arc<str>, u32)>,
+        prefilled: &mut Vec<(usize, Arc<str>)>,
+        completed: &mut Vec<Request>,
+        outcomes: &mut Vec<EntryOutcome>,
+    ) -> Result<IterationInfo, String> {
         let now = self.current_time;
         let role = self.topology.role_for_pool(pool);
-        let members: Vec<usize> = self.topology.pools[pool].members_of(leader).to_vec();
         let is_stages = self.pipe(pool, leader).is_some_and(BatchPipe::is_stages);
         let asynch = self.pipe(pool, leader).is_some_and(BatchPipe::asynch);
         // SGLang overlap: the previous batch's first tokens reach the client with this one.
@@ -1318,33 +1428,29 @@ impl Engine {
             self.commit_first_token(pool, *m, id, *n);
         }
         // Retire on every member, entries grouped by rank.
-        let mut committed: Vec<(usize, Arc<str>, u32)> = Vec::new();
-        let mut prefilled: Vec<(usize, Arc<str>)> = Vec::new();
-        let mut completed: Vec<Request> = Vec::new();
         let mut progress: Vec<RequestProgress> = Vec::with_capacity(b.entries.len());
-        let mut outcomes: Vec<EntryOutcome> = Vec::with_capacity(b.entries.len());
+        let mut r = std::mem::take(&mut self.scratch.retired);
         let mut i = 0;
         while i < b.entries.len() {
             let rank = b.entries[i].rank;
             let j = i + b.entries[i..].iter().take_while(|e| e.rank == rank).count();
             let m = members[rank as usize];
             let spec = if b.spec.is_empty() { &[][..] } else { &b.spec[i..j] };
-            let r = self.topology.pools[pool].worker_mut(m).scheduler.retire_batch(&b.entries[i..j], spec, now);
-            committed.extend(r.committed_tokens.into_iter().map(|(id, n)| (m, id, n)));
-            prefilled.extend(r.prefilled.into_iter().map(|id| (m, id)));
-            completed.extend(r.completed);
-            progress.extend(r.progress.into_iter().map(|(id, was_prefill, start, tokens, out)| {
-                RequestProgress {
-                    request_id: id.to_string(),
-                    was_prefill,
-                    context_tokens: start,
-                    num_tokens: tokens,
-                    num_output: out,
-                }
+            self.topology.pools[pool].worker_mut(m).scheduler.retire_batch_into(&b.entries[i..j], spec, now, &mut r);
+            committed.extend(r.committed_tokens.drain(..).map(|(id, n)| (m, id, n)));
+            prefilled.extend(r.prefilled.drain(..).map(|id| (m, id)));
+            completed.append(&mut r.completed);
+            progress.extend(r.progress.drain(..).map(|(id, was_prefill, start, tokens, out)| RequestProgress {
+                request_id: String::from(&*id),
+                was_prefill,
+                context_tokens: start,
+                num_tokens: tokens,
+                num_output: out,
             }));
-            outcomes.extend(r.outcomes);
+            outcomes.append(&mut r.outcomes);
             i = j;
         }
+        self.scratch.retired = r;
         let finished = |id: &str| completed.iter().any(|r| r.request_id == id);
         // P/D: a prefill pool's tokens are not the client's. NIXL: internal. First-token-with-KV:
         // a finished request's commit here; the rest travel with the hand-off (an already
@@ -1380,7 +1486,7 @@ impl Engine {
         // request's first token waits for the next batch (stepping rule 6 on a kill).
         let overlap = !is_stages && self.topology.pools[pool].worker(leader).scheduler.overlap_schedule();
         let mut deferred = Vec::new();
-        for (m, id) in prefilled {
+        for (m, id) in prefilled.drain(..) {
             if overlap && !finished(&id) {
                 if let Some(k) = committed.iter().position(|(_, c, _)| *c == id) {
                     let (_, _, n) = committed.remove(k);
@@ -1398,25 +1504,27 @@ impl Engine {
             if let Some(k) = b.trace {
                 trace.batches[k].retire = Some(now);
             }
-            for (_, id, n) in &committed {
+            for (_, id, n) in committed.iter() {
                 let r = trace.requests.entry(id.to_string()).or_default();
                 r.token_times.extend(std::iter::repeat_n(now, *n as usize));
             }
         }
         self.committed.extend(committed.iter().map(|(_, id, n)| CommittedTokens {
-            request_id: id.to_string(),
+            request_id: String::from(&**id),
             tokens: *n,
             t_end: now,
         }));
         let retired_completed: Vec<String> = completed.iter().map(|r| r.request_id.clone()).collect();
-        let timings = self.finish_worker_requests(pool, role, now, completed);
-        self.completed.extend(timings);
+        if !completed.is_empty() {
+            let timings = self.finish_worker_requests(pool, role, now, std::mem::take(completed));
+            self.completed.extend(timings);
+        }
         // Entries whose attempt was not live at retirement (schemas §6.7.9): stale (preempted
         // in flight), wasted (async V2: finished with this entry in flight) or cancelled.
         let mut dropped = Vec::new();
         {
             let pipe = self.pipe_mut(pool, leader).unwrap();
-            for (e, o) in b.entries.iter().zip(&outcomes) {
+            for (e, o) in b.entries.iter().zip(outcomes.iter()) {
                 let (end, out) = match *o {
                     EntryOutcome::Live => continue,
                     EntryOutcome::Stale { delivered } => (PassEntryEnd::Stale, delivered),
@@ -1427,7 +1535,7 @@ impl Engine {
                 };
                 dropped.push((
                     RequestProgress {
-                        request_id: e.request_id.to_string(),
+                        request_id: String::from(&*e.request_id),
                         was_prefill: e.prefill,
                         context_tokens: e.start,
                         num_tokens: e.tokens,
@@ -1436,7 +1544,7 @@ impl Engine {
                     end,
                 ));
             }
-            for (e, o) in b.entries.iter().zip(&outcomes) {
+            for (e, o) in b.entries.iter().zip(outcomes.iter()) {
                 if *o == EntryOutcome::Gone {
                     if let Some(n) = pipe.finished_inflight.get_mut(&*e.request_id) {
                         *n -= 1;
@@ -1459,7 +1567,7 @@ impl Engine {
         }
         // P/D: completed prefills leave for their hand-off now (emitted at retirement).
         if matches!(role, PoolRole::DisaggPrefill) {
-            for &m in &members {
+            for &m in members {
                 let w = self.topology.pools[pool].worker_mut(m);
                 let gid = w.global_id;
                 for req in w.scheduler.take_handoff_ready() {
@@ -1490,44 +1598,47 @@ impl Engine {
         }
         // Spec decode: the drafter plans the decode set's next depths now, over the committed
         // state (decision 2).
-        self.plan_drafts(pool, leader, &members, now);
+        self.plan_drafts(pool, leader, members, now);
         // Time-weighted batch accumulator.
         let batch_size = b.entries.len();
         let dt = (now - b.start).max(0.0);
         let acc = &mut self.pool_batch_acc[pool];
         acc.0 += batch_size as f64 * dt;
         acc.1 += dt;
-        for &m in &members {
+        for &m in members {
             self.flush_kv_events(pool, m);
         }
         self.pass_stats.passes_retired += 1;
         let worker_id = self.topology.pools[pool].worker(leader).id();
+        let Batch { mut entries, taus, tau, compute_log, hop_log, seq, step, wire_bytes, start, bandwidth_util, flops_util, .. } = b;
         let stages = if is_stages || self.record_pass_stages {
-            let mut compute = b.compute_log;
-            if !is_stages {
-                compute = vec![(b.start, now)];
-            }
+            let (taus, compute) = if is_stages { (taus, compute_log) } else { (vec![tau], vec![(start, now)]) };
             Some(Box::new(PassStageTimes {
-                seq: b.seq,
-                step: asynch.then_some(b.step),
-                taus: b.taus,
+                seq,
+                step: asynch.then_some(step),
+                taus,
                 compute,
-                hops: b.hop_log,
-                wire_bytes: b.wire_bytes,
+                hops: hop_log,
+                wire_bytes,
             }))
         } else {
             None
         };
+        // Recycle the entries buffer for the next formation.
+        entries.clear();
+        if self.scratch.spare_entries.len() < 8 {
+            self.scratch.spare_entries.push(entries);
+        }
         Ok(IterationInfo {
             pool,
             worker: leader,
             worker_id,
-            start_time: b.start,
+            start_time: start,
             end_time: now,
-            iteration_time: now - b.start,
+            iteration_time: now - start,
             batch_size,
-            bandwidth_util: b.bandwidth_util,
-            flops_util: b.flops_util,
+            bandwidth_util,
+            flops_util,
             progress,
             dropped,
             stages,
@@ -1659,7 +1770,7 @@ impl Engine {
             Box::new(PassStageTimes {
                 seq: head.seq,
                 step: (head.step > 0).then_some(head.step),
-                taus: head.taus.clone(),
+                taus: if is_stages { head.taus.clone() } else { vec![head.tau] },
                 compute,
                 hops,
                 wire_bytes: head.wire_bytes,

@@ -1408,6 +1408,8 @@ pub struct Engine {
     external_fence: Option<f64>,
     /// Perf-gate counters.
     pass_stats: PassEventStats,
+    /// Reused per-pass buffers (perf).
+    scratch: pipe::PassScratch,
     /// Report `IterationInfo::stages` for P = 1 passes too.
     record_pass_stages: bool,
     /// Passes cut by a kill, each reported (as the step's `iteration`) by the next step without
@@ -1485,6 +1487,7 @@ impl Engine {
             pending_starts: VecDeque::new(),
             external_fence: None,
             pass_stats: PassEventStats::default(),
+            scratch: Default::default(),
             record_pass_stages: false,
             cut_passes: Default::default(),
             pp_trace: None,
