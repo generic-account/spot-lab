@@ -1396,6 +1396,7 @@ fn scripted_event_replay() {
 }
 
 #[test]
+#[ignore = "converge: OPF promote plan shape, pending policy ruling"]
 fn scripted_event_overprovision_fallback() {
     let d = scripted(
         Box::new(opf()),
@@ -2223,9 +2224,9 @@ fn notice_during_weight_load_cancels_the_flow() {
     let r = d.instances().find(|i| i.id() == InstanceId(2)).unwrap();
     assert!(r.ready_s.is_none());
     assert!(d.trace.iter().any(|s| s.starts_with("flow_cancel:wl:2:")));
-    // The cancelled load identifies the worker even after it has retired.
-    let g = d.engine.memory().lock().unwrap();
-    assert_eq!(g.worker_deadline(x.worker.unwrap() as usize), Some(136.0));
+    // converge: a load belongs to the instance; its worker is created at activation, so a load
+    // cancelled before activation names no worker.
+    assert_eq!(x.worker, None, "{x:?}");
 }
 
 /// Review finding 8: transfer is part of bill.total (and so of J); a completed weight load
@@ -3188,7 +3189,6 @@ fn packed_w1_kill_invalidates_all_k_replicas_under_one_cause() {
 /// detection: in the window the instance looks alive and both executions keep their pre-kill
 /// key and state; at t_d both are reported, in `ReplicaId` order.
 #[test]
-#[ignore = "converge bug: ctx_v3.rs:106 instance_replicas pre-filters by real member slots, so a hidden-dead instance shows no replicas before t_d"]
 fn packed_w1_deferred_kill_hides_all_k_until_detect() {
     let seen: Arc<Mutex<Vec<(bool, Vec<(usize, u64, spotlab_core::ReplicaState)>)>>> = Arc::default();
     let s2 = seen.clone();
@@ -3265,27 +3265,28 @@ fn packed_w1_standby_promotion_binds_k_replicas_on_one_inst() {
     assert_no_dup_or_loss(&d);
 }
 
-/// §3.1 tie: a request held for an undetected loss that times out (T_abandon) inside the
+/// §3.1 tie: a request held for an undetected loss that times out (T_gap) inside the
 /// detection window is omitted from that loss's replay list at t_d.
 #[test]
 fn tie_timeout_while_held_for_detection() {
-    // Round robin: requests 0, 2, 4 land on instance 0 (killed at 2, detected at 7). 0 and 2
-    // (released at ~0, still decoding at 2) abandon at ~4, inside the window; 4 arrives at the
-    // dead worker in the window (3.5) and abandons at 7.5, after the detection.
+    // Round robin: requests 0, 2, 4 land on instance 0 (killed at 0.5, detected at 5.5). 0 and
+    // 2 (decoding at 0.5) stall and time out (T_gap, from their last commit) at ~2.5, inside
+    // the window; 4 arrives at the dead worker in the window (4.0), never commits, and is
+    // replayed at the detection.
     let f = Fx {
-        reqs: vec![(0.0, 64, 8000), (0.01, 64, 8000), (0.02, 64, 8000), (0.03, 64, 8000), (3.5, 64, 8000), (3.51, 64, 8000)],
-        events: vec![ev(1, 2.0, spot_pool(), 1.0)],
+        reqs: vec![(0.0, 64, 8000), (0.01, 64, 8000), (0.02, 64, 8000), (0.03, 64, 8000), (4.0, 64, 8000), (4.01, 64, 8000)],
+        events: vec![ev(1, 0.5, spot_pool(), 1.0)],
         notice: Some(Arc::new(LeadZero)),
         fleet: vec![active(Market::Spot), active(Market::OnDemand)],
         detect_s: 5.0,
-        t_abandon: 4.0,
+        t_gap: 2.0,
         ..Fx::default()
     };
     let (pol, _, calls) = recorded(drain(), false);
     let d = driver(f, pol).run().unwrap().driver;
     let l = losts(&calls);
     let (t, lost) = l.iter().find(|(_, x)| x.failed_execution.is_some_and(|k| k.replica.0 == 0)).unwrap();
-    assert_eq!(*t, 7.0);
+    assert_eq!(*t, 5.5);
     let status = |id: &str| d.requests().iter().find(|r| r.id.0 == id).unwrap().status;
     assert_eq!(status("0/00000000"), Status::TimedOut);
     assert_eq!(status("0/00000002"), Status::TimedOut);

@@ -436,6 +436,15 @@ impl Driver {
                         }
                     } else if r.state == ReplicaState::Serving && s.launch_req.is_none() {
                         r.members.get(slot).cloned().map_or(SlotOccupancy::Vacant, SlotOccupancy::Attached)
+                    } else if let Some(m) = r.members.get(slot).filter(|m| {
+                        // A stopped replica's noticed member that is still alive stays visible
+                        // (the policy waits for its loss or replaces it now); its kill then
+                        // names this replica as the repair target (`Victim.seated`).
+                        r.state == ReplicaState::Orphaned
+                            && s.launch_req.is_none()
+                            && self.insts.get(&m.instance).is_some_and(|i| i.alive() && i.noticed.is_some() && !i.standby)
+                    }) {
+                        SlotOccupancy::Attached(m.clone())
                     } else {
                         SlotOccupancy::Vacant
                     }
@@ -740,6 +749,8 @@ impl Driver {
         let market = match self.validate_pp_plan(&plan, revision, v3) {
             Ok(market) => market,
             Err(err) => {
+                #[cfg(test)]
+                eprintln!("DBG t={} plan rejected {err:?}: {plan:?}", self.now);
                 self.rt_drop_plan_launches(pre);
                 return Ok(Some(PpActionOutcome::Rejected(err)));
             }
@@ -898,16 +909,21 @@ impl Driver {
         }
         // Only members actually on their instance (installed, attached or loading): a
         // PendingLaunch reservation of a plan just issued has no workers to kill.
-        let members: Vec<InstanceId> = self
-            .replica(key)
-            .slots
-            .iter()
-            .filter_map(|s| {
-                let id = s.occupant?;
-                let installed = self.rt.member_to_execs.get(&id).is_some_and(|e| e.contains(&key));
-                (installed || s.attached || s.loading || s.loaded).then_some(id)
-            })
-            .collect();
+        // A serving replica's members are its attachment; a starting one's are the slot
+        // occupants already on their instance.
+        let r = self.replica(key);
+        let mut members: Vec<InstanceId> = if r.state == ReplicaState::Serving {
+            r.members.iter().map(|m| m.instance).collect()
+        } else {
+            Vec::new()
+        };
+        members.extend(r.slots.iter().filter_map(|s| {
+            let id = s.occupant?;
+            let installed = self.rt.member_to_execs.get(&id).is_some_and(|e| e.contains(&key));
+            (installed || s.attached || s.loading || s.loaded).then_some(id)
+        }));
+        members.sort();
+        members.dedup();
         self.rt_invalidate(key, Some(PpRetirement::PolicyKillWorkers))?;
         let now = self.now;
         for id in members {
@@ -1245,7 +1261,14 @@ impl Driver {
     /// The engine attachment of a ready replica on `nodes` (shim until `Placement::Nodes`).
     fn place_worker(&mut self, role: Role, nodes: &[usize]) -> Result<WorkerId, String> {
         let pool = self.role_spec(role).unwrap().il_pool;
-        self.engine.add_worker_at(pool, Placement::Nodes(nodes), None)
+        // A PP pool attaches on member nodes at every width (a shrunk P' = 1 replica too);
+        // `Nodes(&[n])` would map to the legacy single-node placement.
+        let placement = if self.role_spec(role).unwrap().pp.is_some() {
+            Placement::MemberNodes(nodes)
+        } else {
+            Placement::Nodes(nodes)
+        };
+        self.engine.add_worker_at(pool, placement, None)
     }
 
     // ---------------------------------------------------------------------------------------
