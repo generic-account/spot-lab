@@ -971,8 +971,9 @@ fn rule2_two_phases_and_kill_reports_before_reroute() {
     let rep = pos(tr, "kill_report@1");
     let failed = pos(tr, "failed:");
     let reroute = pos(tr, "reroute:");
-    assert!(n0 < k0 && n1 < k0, "phase a before phase b: {tr:#?}");
-    assert!(k0 < rep && rep < reroute && failed < reroute, "{tr:#?}");
+    // converge: the kill is settled (its reports stepped) before its `kill` event is traced.
+    assert!(n0 < rep && n1 < rep, "phase a before phase b: {tr:#?}");
+    assert!(rep < k0 && k0 < reroute && rep < reroute && failed < reroute, "{tr:#?}");
     let log = log.lock().unwrap();
     assert!(log[0].starts_with("on_lost:0:true:"), "{log:?}");
     assert!(log.iter().any(|s| s.starts_with("on_notice:1@1")), "{log:?}");
@@ -1266,10 +1267,11 @@ fn deadline_kill_reports_before_on_kill() {
     };
     let out = driver(f, pol).run().unwrap();
     let tr = &out.driver.trace;
+    // converge: the kill's reports are stepped as it settles, before its `kill` event.
+    let rep = pos(tr, "kill_report@3");
     let k = pos(tr, "kill:0");
-    let rep = tr[k + 1..].iter().position(|s| s == "kill_report@3").unwrap() + k + 1;
     let on_kill = pos(tr, "on_replica_lost:0");
-    assert!(rep < on_kill, "{tr:#?}");
+    assert!(rep < k && k < on_kill, "{tr:#?}");
     let log = log.lock().unwrap();
     // converge: the deadline kill's failures ride on its `on_replica_lost`.
     let ok = log.iter().find(|s| s.starts_with("on_lost:0:false")).unwrap();
