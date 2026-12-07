@@ -7,7 +7,7 @@
   },
   "bill": {
     "idle": 0.0,
-    "noticed": 0.1834666666666667,
+    "noticed": 0.18346666666666667,
     "refunded": 0.0,
     "serving": 1.498311111111111,
     "standby": 0.0,
@@ -2005,6 +2005,20 @@
       "provider_losses": 1
     }
   },
+  "replicas": {
+    "aggregated": {
+      "degraded_replica_s": 136.97713718192077,
+      "detect_s": 0.0,
+      "init_s": 5.0,
+      "orphaned_replica_s": 56.97713718192077,
+      "planned_width": 1,
+      "reconfiguring_replica_s": 80.0,
+      "reload": "remote_all",
+      "serving_replica_s_by_p": {
+        "1": 223.02286281807923
+      }
+    }
+  },
   "router": {
     "aggregated": {
       "per_worker": [
@@ -2017,14 +2031,6 @@
         0,
         0,
         160,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
         0,
         0,
         0,

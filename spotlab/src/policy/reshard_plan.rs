@@ -15,7 +15,7 @@
 //! crosses old replica boundaries within a group.
 //!
 //! **Byte map** (shared with the driver's staging check and transfer plans): embedding, each
-//! decoder layer and lm_head are stable units across layouts ([`PpStageInfo`]). A device
+//! decoder layer and lm_head are stable units across layouts ([`StageInfo`]). A device
 //! retains the units of its target stage it already holds; the rest come from a peer holding
 //! them or the checkpoint ([`supply`]).
 //!
@@ -29,7 +29,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use spotlab_core::{ExecutionKey, InstanceId, LayoutId, Market, PpStageInfo};
+use spotlab_core::{ExecutionKey, InstanceId, LayoutId, Market, StageInfo};
 
 /// Largest weight [`kuhn_munkres`] accepts: costs, the forbidden-pair cost and the potentials
 /// stay far inside `i128`.
@@ -174,7 +174,7 @@ impl Choice {
 }
 
 /// Layer range `[a, b)` of `slot` in `stages`.
-pub fn range(stages: &[PpStageInfo], slot: usize) -> (u32, u32) {
+pub fn range(stages: &[StageInfo], slot: usize) -> (u32, u32) {
     let a: u32 = stages[..slot].iter().map(|s| s.layers).sum();
     (a, a + stages[slot].layers)
 }
@@ -185,7 +185,7 @@ fn overlap((a, b): (u32, u32), (c, d): (u32, u32)) -> u32 {
 
 /// Bytes of decoder layers `[x, y)` within stage `slot` of `stages`: the stage's layer bytes
 /// (weights less embedding and lm_head), split exactly so a stage's pieces sum to them.
-pub fn layer_bytes(stages: &[PpStageInfo], slot: usize, (x, y): (u32, u32)) -> u64 {
+pub fn layer_bytes(stages: &[StageInfo], slot: usize, (x, y): (u32, u32)) -> u64 {
     let (a, b) = range(stages, slot);
     let s = &stages[slot];
     let n = u128::from(b - a);
@@ -206,7 +206,7 @@ pub struct Held {
 }
 
 /// What a device holding stage `(layout, slot)` holds (`None` if the layout is unknown).
-pub fn held(layouts: &BTreeMap<LayoutId, Vec<PpStageInfo>>, resident: Option<(LayoutId, usize)>) -> Option<Held> {
+pub fn held(layouts: &BTreeMap<LayoutId, Vec<StageInfo>>, resident: Option<(LayoutId, usize)>) -> Option<Held> {
     let (l, s) = resident?;
     let st = layouts.get(&l)?;
     (s < st.len()).then(|| Held { layers: range(st, s), embed: s == 0, head: s + 1 == st.len() })
@@ -214,7 +214,7 @@ pub fn held(layouts: &BTreeMap<LayoutId, Vec<PpStageInfo>>, resident: Option<(La
 
 /// Retained weight bytes if a device holding `own` takes stage `slot` of `layout`: the target
 /// stage's units it already holds, priced by the target layout's byte map.
-pub fn retained(layouts: &BTreeMap<LayoutId, Vec<PpStageInfo>>, own: Option<Held>, layout: LayoutId, slot: usize) -> u64 {
+pub fn retained(layouts: &BTreeMap<LayoutId, Vec<StageInfo>>, own: Option<Held>, layout: LayoutId, slot: usize) -> u64 {
     let (Some(h), Some(st)) = (own, layouts.get(&layout)) else { return 0 };
     let t = range(st, slot);
     let (x, y) = (h.layers.0.max(t.0), h.layers.1.min(t.1));
@@ -230,7 +230,7 @@ pub fn retained(layouts: &BTreeMap<LayoutId, Vec<PpStageInfo>>, own: Option<Held
 
 /// Retained weight bytes if `device` takes stage `slot` of `layout`.
 pub fn weight_reuse(
-    layouts: &BTreeMap<LayoutId, Vec<PpStageInfo>>,
+    layouts: &BTreeMap<LayoutId, Vec<StageInfo>>,
     resident: Option<(LayoutId, usize)>,
     layout: LayoutId,
     slot: usize,
@@ -252,7 +252,7 @@ pub struct Supply {
 /// (then the lowest id), the embedding and lm_head from the lowest-id donor holding them; the
 /// rest from the checkpoint. Donors exclude the device itself.
 pub fn supply(
-    layouts: &BTreeMap<LayoutId, Vec<PpStageInfo>>,
+    layouts: &BTreeMap<LayoutId, Vec<StageInfo>>,
     layout: LayoutId,
     slot: usize,
     own: Option<Held>,
@@ -324,7 +324,7 @@ pub fn supply(
 /// Retained KV bytes if a device at `old_slot` of `source` takes stage `slot` of `layout` in the
 /// replica that takes over `source`'s contexts (the layers both stages own, pro rata).
 fn kv_reuse(
-    layouts: &BTreeMap<LayoutId, Vec<PpStageInfo>>,
+    layouts: &BTreeMap<LayoutId, Vec<StageInfo>>,
     source: &OldReplica,
     old_slot: usize,
     layout: LayoutId,
@@ -340,12 +340,12 @@ fn kv_reuse(
 }
 
 /// Plan the role: the best `(D, P)` over `layouts` (planned first, then narrower, as
-/// [`spotlab_core::Ctx::pp_layouts`] lists them) for `devices`, with targets and mapping.
+/// [`Ctx::layouts`](super::api::Ctx::layouts) lists them) for `devices`, with targets and mapping.
 /// `planned` is the planned device count per `(zone, market)` (the warm fleet's replica
 /// members); a group never serves on more. `None` when no layout of width ≥ 2 fits one replica.
 pub fn plan(
     layouts: &[(LayoutId, usize)],
-    stages: &BTreeMap<LayoutId, Vec<PpStageInfo>>,
+    stages: &BTreeMap<LayoutId, Vec<StageInfo>>,
     planned: &BTreeMap<(String, Market), usize>,
     devices: &[Device],
     old: &[OldReplica],
@@ -458,8 +458,8 @@ mod tests {
     use super::*;
     use spotlab_core::ReplicaId;
 
-    fn st(layers: &[u32]) -> Vec<PpStageInfo> {
-        layers.iter().map(|&l| PpStageInfo { layers: l, weight_bytes: u64::from(l) * 100, ..Default::default() }).collect()
+    fn st(layers: &[u32]) -> Vec<StageInfo> {
+        layers.iter().map(|&l| StageInfo { layers: l, weight_bytes: u64::from(l) * 100, ..Default::default() }).collect()
     }
 
     /// Planned devices per zone (spot market).
@@ -546,7 +546,7 @@ mod tests {
     /// Exhaustive optimum of the same positions (`c`'s targets and sources) over all mappings.
     fn brute_force(
         _: &[(LayoutId, usize)],
-        stages: &BTreeMap<LayoutId, Vec<PpStageInfo>>,
+        stages: &BTreeMap<LayoutId, Vec<StageInfo>>,
         devices: &[Device],
         old: &[OldReplica],
         c: &Choice,
@@ -561,7 +561,7 @@ mod tests {
             .collect();
         fn go(
             k: usize, used: &mut Vec<bool>, positions: &[(Option<&OldReplica>, usize)],
-            devices: &[Device], stages: &BTreeMap<LayoutId, Vec<PpStageInfo>>, layout: LayoutId,
+            devices: &[Device], stages: &BTreeMap<LayoutId, Vec<StageInfo>>, layout: LayoutId,
         ) -> u128 {
             if k == positions.len() {
                 return 0;
@@ -660,7 +660,7 @@ mod tests {
     #[test]
     fn eighty_layers_pp4_to_pp3_prices_embedding_by_its_holder() {
         let (l, e) = (100u64, 5_000u64);
-        let stage = |layers: u32, embed: bool, head: bool| PpStageInfo {
+        let stage = |layers: u32, embed: bool, head: bool| StageInfo {
             layers,
             weight_bytes: u64::from(layers) * l + if embed { e } else { 0 } + if head { e } else { 0 },
             embed_bytes: if embed { e } else { 0 },

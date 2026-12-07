@@ -228,6 +228,8 @@ fn build_driver_with(
         None
     };
     handoff.cap = flow_cap;
+    // One per-role detection delay (`pp_detect_s` is an alias of `detect_s`).
+    let detect_s = cfg.policy.resolved_detect_s()?;
     for (k, p) in plans.iter().enumerate() {
         let (role, rc, ty) = (p.role, &p.cfg, &p.ty);
         let re = cfg.role_engine(role, engines_by_role)?;
@@ -417,7 +419,7 @@ fn build_driver_with(
                     let embed = planned.embed_bytes.round() as u64;
                     let info = |l: &PpLayout| {
                         (0..l.stages.len())
-                            .map(|s| spotlab_core::PpStageInfo {
+                            .map(|s| spotlab_core::StageInfo {
                                 layers: l.stages[s].layers(),
                                 weight_bytes: l.stage_weight_bytes(s),
                                 embed_bytes: if l.stages[s].embedding { embed } else { 0 },
@@ -470,7 +472,6 @@ fn build_driver_with(
                 layout: spotlab_core::LayoutId(k as u64),
                 gpus_per_member: rc.tp,
                 stages,
-                detect_s: policy.pp_detect_s.unwrap_or(0.0),
                 restart_s: policy.pp_restart_s.unwrap_or(60.0),
                 reload: policy.pp_reload.unwrap_or_default(),
                 local_bytes_per_s: policy.pp_local_reload_gbps.map(gbps_to_bytes),
@@ -491,6 +492,7 @@ fn build_driver_with(
             load,
             nic_burst,
             pp,
+            detect_s,
         });
         clusters.push(cluster);
         scheds.push(sched);
@@ -636,7 +638,7 @@ fn build_driver_with(
         },
         max_gap_g_s: stall_g_s,
     };
-    let policy = crate::policy::by_name(
+    let policy = crate::policy::build(
         &policy_name,
         &crate::policy::PolicyParams {
             standby_weights_resident: cfg.lifecycle.standby_weights_resident,
@@ -713,7 +715,6 @@ fn build_driver_with(
         rec_flow_cap: flow_cap,
         probe_s,
         avail_out,
-        detect_s: cfg.policy.detect_s.unwrap_or(0.0),
     };
     // SPOTLAB: PP package 4. A PP prefill role hands off over NIXL (layer-sliced
     // legs, the decoder's recomputed row sets the first token); labeled only then,

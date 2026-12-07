@@ -953,6 +953,36 @@
      "env_id": "00fb9cafe65aa165",
      "candidate_id": "16c1dd5973abeac3"
     }
+   },
+   {
+    "id": "handoff_connector_non_default",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "engine",
+       "handoff_connector"
+      ],
+      "value": "first_token_with_kv"
+     }
+    ],
+    "compare_ops": [
+     {
+      "op": "set",
+      "path": [
+       "engine",
+       "handoff_connector"
+      ],
+      "value": "nixl"
+     }
+    ],
+    "expect": {
+     "run_id": "changes",
+     "env_id": "same",
+     "candidate_id": "same"
+    },
+    "why": "review finding 5: the P/D hand-off connector changes timing, so first_token_with_kv and nixl runs must not share a run id"
    }
   ],
   "non_mutations": [
@@ -1506,6 +1536,31 @@
      "run_id": "83f8674419890301",
      "env_id": "00fb9cafe65aa165",
      "candidate_id": "16c1dd5973abeac3"
+    }
+   },
+   {
+    "id": "explicit_default_handoff_connector",
+    "base": "pd",
+    "ops": [
+     {
+      "op": "set",
+      "path": [
+       "engine",
+       "handoff_connector"
+      ],
+      "value": "nixl"
+     }
+    ],
+    "expect": {
+     "run_id": "same",
+     "env_id": "same",
+     "candidate_id": "same"
+    },
+    "why": "nixl is the default connector; only a non-default connector enters R, so pre-existing ids are unchanged",
+    "expected_ids": {
+     "run_id": "b383e9c1aaaf49d4",
+     "env_id": "00fb9cafe65aa165",
+     "candidate_id": "73283bdf1ecb97b3"
     }
    }
   ],

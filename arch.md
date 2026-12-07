@@ -188,7 +188,7 @@ flowchart LR
 
 | ID | Artifact | Contents |
 |---|---|---|
-| O1 | Run directory (`docs/schemas.md` §6) | `run.toml`, `manifest.json`, `summary.json`, `timing.json`, `instances.jsonl`, `instance_events.jsonl`, and opt-in `requests` / `sessions` / `flows` `.jsonl.zst`. With `--outputs minimal\|standard\|full` (default `standard`) also Parquet per-request, time-series and action tables plus `outputs.json` (outputs.v1; outputs.v2 when a PP role is configured). The point is to record once and analyse many times (`docs/design/outputs.md`, `docs/schemas.md` §6.7). `--passes` adds per-pass tables |
+| O1 | Run directory (`docs/schemas.md` §6) | `run.toml`, `manifest.json`, `summary.json`, `timing.json`, `instances.jsonl`, `instance_events.jsonl`, and opt-in `requests` / `sessions` / `flows` `.jsonl.zst`. With `--outputs minimal\|standard\|full` (default `standard`) also Parquet per-request, time-series, action and `replica_events` tables plus `outputs.json` (`outputs.v3` for every run, whatever its width; analysis still reads older `outputs.v1` / `outputs.v2` directories). The point is to record once and analyse many times (`docs/design/outputs.md`, `docs/schemas.md` §6.7). `--passes` adds per-pass tables |
 | O2 | Ledger (`analysis/ledger.py`) | One row per (candidate, cell, seed, mode): itemized costed-window bill, units counted, $/SLO-unit, Q, work-weighted completion, latency quantiles, refunded share, realized hazard, ΔC_k for event-conditioned pairs; status `ok` / `infeasible(reason)` (failure-free only, §10.1) / `error` |
 | O3 | Figures F1–F7 and the validation report | §3, §9 |
 
@@ -254,7 +254,7 @@ IL calls the pricer once per engine step with one `RankBatch` per attention rank
 
 ### 5.5 Recovery policy
 
-Policies react to notices, kills, readiness, timers and migration reports, acting through the driver (`Ctx`): drain, kill an IL worker, launch, promote standby, migrate, evict, set resubmission rules. **The request buffer owns failed requests**; the policy decides resubmission. Policies see the clock, deadlines, request progress, flow estimates and memory, never target output lengths or future events; any oracle is named `oracle_*`.
+Policies are keyed by replica (a single-instance replica is the width-1 case). They react to member notices, replica losses, readiness, drain completions, timers, plan outcomes and migration reports, acting through the driver (`Ctx`): `reconfigure` (one membership action: launch into slots, keep reservations, reuse live instances, promote standbys), launch a standby, drain a replica, kill its engine workers, terminate an instance, migrate, evict, resubmit or drop. Every read goes through the driver's `ControllerView`, which hides a loss until it is detected (§8.9). **The request buffer owns failed requests**; the policy decides resubmission. Policies see the clock, deadlines, request progress, flow estimates and memory, never target output lengths or future events; any oracle is named `oracle_*`.
 
 ---
 
@@ -347,7 +347,7 @@ flowchart TB
     CLK[Clock loop and ordering]:::core
     VIC[Victim mapping]:::core
     AV[Availability]:::core
-    INV[Instance manager]:::core
+    INV[Instances + replica runtime]:::core
     POL[RecoveryPolicy]:::core
     BUF[Request buffer]:::core
     WL[Weight-load orchestrator]:::core
@@ -368,8 +368,8 @@ flowchart TB
   PROV -->|notice, capacity| INV
   INV <--> AV
   INV -->|drain, kill, add/join workers| ENG
-  INV -->|on_notice, on_kill, on_ready| POL
-  POL -->|launch, promote, migrate, evict| INV
+  INV -->|on_member_notice, on_replica_lost, on_replica_ready| POL
+  POL -->|reconfigure, drain, migrate, evict| INV
   POL -->|resubmission| BUF
   WS --> BUF -->|submit| ENG
   ENG -->|failed, progress kept| BUF
@@ -405,18 +405,20 @@ loop:
   else: engine.advance_to(t_ext); process external events at t_ext in the order below
 ```
 
-**Ordering at equal t:**
+**Ordering at equal t** (`Driver::process_external`; convergence.md §3.1):
 
 1. Engine events (IL's `push_first` puts kill reports first).
-1b. Detections due at t (legacy `[policy].detect_s` > 0 only, §8.9), by instance id: finish the removal of the dead replicas and step their removal reports.
-2. Eviction events in `event_id` order: (2a) select victims and mark them noticed; (2b) apply zero-lead kills and step the engine through their kill reports, so failed requests reach the buffer first. With `detect_s` > 0 a legacy zero-lead kill is deferred instead (§8.9): no `on_kill` at t.
-3. Notice re-routes of unstarted requests, only to instances the router sees as live: not noticed and not removed. With `detect_s` > 0 that includes a replica killed without notice but not yet detected (§8.9): the router has not noticed, so a re-route can land on it and fail at its detection.
-4. Ready/join events and NIC capacity changes.
-5. `on_kill` for all kills and detections at t, then `on_notice` for noticed instances still alive (zero-lead victims get `on_kill` only, at detection when `detect_s` > 0).
-6. Timers.
-7. Arrivals, closed-loop releases and resubmissions, submitted lazily.
+2. Detections due at t (`detect_s` > 0, §8.9), in (detect time, cause) order: finish the removal of the dead workers and step their removal reports. Detections run before same-t kills on purpose.
+3. Deadline kills scheduled by earlier notices, by instance id (immediate losses, `lead_zero = false`).
+4. Eviction events in `event_id` order: select victims; a positive lead marks the instance noticed and schedules its deadline kill; a zero lead settles the instance at once and kills its workers, or (with `detect_s` > 0) kills them in place and queues the detection.
+5. Notice drains and re-routes of unstarted requests, only to replicas the router sees as live (a replica killed without notice but not yet detected still counts as live, §8.9).
+6. Ready/join stages (`on_replica_ready`) and NIC capacity changes.
+7. `on_replica_lost` for every loss visible at t (one call per affected execution, in replica-id order), then `on_member_notice` for noticed instances still alive, then `on_replica_drained` for drains that completed.
+8. Timers.
+9. Timeouts, then arrivals, closed-loop releases and resubmissions, submitted lazily.
+10. Start fence: once nothing else is due at t, pending replica activations publish and the engine releases its queued batch formations.
 
-Ties break by (pool, slot, `event_id`) or request id. Each rule has a unit test, as do: a pass spanning a kill does not commit; notice or kill during loading cancels its flows; `kill_worker` on an already-retired worker is a no-op; `advance_to` past a pending engine event is asserted; every kill drains engine events at t before `on_kill`. Migration refusals detected while applying a callback's actions are dispatched right after it, at the same t.
+Ties break by (pool, slot, `event_id`) or request id. Each rule has a unit test, as do: a pass spanning a kill does not commit; notice or kill during loading cancels its flows; `kill_worker` on an already-retired worker is a no-op; `advance_to` past a pending engine event is asserted; every kill drains engine events at t before `on_replica_lost`. Migration refusals detected while applying a callback's actions are dispatched right after it, at the same t.
 
 ### 8.3 Routing, admission and buffering
 
@@ -432,27 +434,27 @@ pending (unbilled) → running (billed) → boot (const) → weight load (flow) 
   → ready → [noticed] → killed (provider) | terminated (user) | censored
 ```
 
-- **Notice:** mark noticed and `drain_worker`; take and re-route unstarted requests; `on_notice`.
-- **Kill:** kill every IL worker on the instance (IL cancels hand-offs, releases KV, rolls back the in-flight pass); the driver cancels its `wl:` flows; failed requests go to the buffer with progress.
-- **Replacement:** `add_worker_at(pool, FreshNode)` [PATCH 3]; boot → weight-load flow → init → `join_worker_at` [PATCH 3]. `replace_at = "kill"` (default) or `"notice"` launches at the kill or at the notice. A replacement noticed before it is ready never joins: its startup is voided (its `drain` row has `cancelled_startup: true`), `ready_s` stays null in `instances.jsonl`, and billing is unchanged (noticed precedence, §5.3).
-- **Standby:** pre-launched, billed and exposed; weights resident or not; promotion = join after a promotion latency.
+- **Notice:** mark noticed and `drain_worker` on every replica with a member there; take and re-route unstarted requests; `on_member_notice` once per affected replica.
+- **Kill:** settle the instance and cancel every flow it touches; kill the engine worker of every replica with a member there (IL cancels hand-offs, releases KV, drops in-flight batches back to the retired frontier); failed requests go to the buffer with progress and reach the policy in one `ReplicaLost` per execution.
+- **Replacement:** one lifecycle for every width (`driver/runtime.rs`, `ReplicaRuntime`): pending → boot → member weight loads (flows) → init barrier → attach/join at the start fence. `replace_at = "kill"` (default) or `"notice"` launches at the kill or at the notice; under `"kill"` a noticed member that is still alive is kept until its kill. A replacement noticed before it is ready never joins: its startup is voided (its `drain` row has `cancelled_startup: true`), `ready_s` stays null in `instances.jsonl`, and billing is unchanged (noticed precedence, §5.3).
+- **Standby:** pre-launched, billed and exposed; weights resident or not; promotion = a `reconfigure` plan that places the replica's slot(s) on it, then join after a promotion latency.
 
-**Policies** (`spotlab::policy`):
+**Policies** (`spotlab::policy`, built by `policy::build`; all replica-keyed and width-generic):
 
 | Policy | Behavior | Status |
 |---|---|---|
-| `drain` | Finish in-flight work until the kill; the remainder is replayed | done |
+| `drain` (alias `vllm_restart`) | Finish in-flight work until the kill; the remainder is replayed; the replica is repaired in place | done |
 | `replay` | At notice, kill the IL worker (not the instance) and resubmit elsewhere; the instance stays provider-terminated and refund-eligible | done |
 | `overprovision_fallback` | N_active + s standby per role, plus on-demand fallback under the availability model | done |
 | `migrate_all` [T2] | At notice, migrate every running decode request (below) | done |
 | `jit_hybrid`, `admission_hybrid`, `oracle_admission` [T2] | Deadline-scheduled (each migration issued just in time at its §4.3 start, re-planned on migration events and every `replan_s`) and SLO-valued (`ΔP_SLO + λ·ΔGPU_s` per byte) migrate/recompute/drain choices; `oracle_admission` is the labeled oracle (reads target lengths; best plan of a restricted class on a single-source replay model) (`docs/design/migration.md` §4.3–4.4) | done |
-| SpotServe-lite [T2] | Re-parallelization arranger | not started |
+| `pp_shrink_restart`, `pp_spotserve` | PP recovery options (c) and (b), §8.8 | done (`pp_spotserve` research-labelled) |
 
 **Decode migration — how it works** (IL patch 8; reference: `docs/design/migration.md` v3 + amendment A1):
 
 - **Mechanism.** `Engine::begin_migration(req, dst, id)` reserves a **shell** in the destination scheduler (`inbound`, sized for the request's context; counted in free blocks, `max_num_seqs`, router load and drain checks; never a prefix-cache landing or preemption victim). The request keeps decoding until it heads its source's FIFO migration queue (`max_concurrent_migrations_per_source`, default 1). At its next pass boundary it is **frozen**: the shell is topped up, the request leaves source `running`, and a `rec:` flow of `KVCacheManager::sequence_transfer_bytes(n)` (content blocks + window bytes + per-sequence state) crosses the hand-off path with latency `migration_setup_s`. On delivery the source hold is freed, the shell released, the request admitted on the destination (cannot fail: the shell held exactly its need) and appended to `running`.
 - **Modes:** `stop_and_copy` (default; pause ≈ bytes / rate, pessimistic vs. Llumnix) or `two_phase` (copy while decoding, then freeze and send the delta); F4 conclusions that hinge on max-gap must hold under both.
-- **Kills and cancels:** source killed before the freeze aborts; after it, the flow is cancelled and the request fails with progress kept. Destination killed while frozen returns the request to source `running`. `cancel_request` and the new `evict_request` handle migrating requests. Reports (`Frozen`, `Completed`, `Aborted{reason}`) reach the policy via `on_migration`.
+- **Kills and cancels:** source killed before the freeze aborts; after it, the flow is cancelled and the request fails with progress kept. Destination killed while frozen returns the request to source `running`. `cancel_request` and the new `evict_request` handle migrating requests. Reports (`Frozen`, `Completed`, `Aborted{reason}`) reach the policy via `on_migration` (one caused by a hidden loss waits for its detection).
 - **`migrate_all`:** per source in value-density order (recompute GPU-seconds avoided per byte), pruned by a deadline schedule (`safety_s`); pruned requests take drain or replay by the in-place finish probability from a workload-level output-length survival (`p_finish`). Destinations: live, non-noticed replicas of the same role, by estimated completion time.
 - **Speculation (A1):** a migrated request's first destination pass is padded (`spec_pad`) and the shell is sized with `nextn + L_ahead` lookahead.
 - **Hand-off bytes** use the same formula minus the destination-resident prefix (`[scheduler] handoff_bytes = "sequence"`, default; `"legacy"` for old timing tests).
@@ -520,49 +522,49 @@ Forward-pass collectives (TP all-reduce, intra-node EP all-to-all) stay inside t
 
 A replica can span P instances, one pipeline stage per instance, each stage running TP equal to the instance's GPU count. This serves models whose weights exceed one cheap instance (Llama-3.1-70B on 1-GPU instances, Llama-3.1-405B, Qwen3-235B-A22B). Losing any member kills the replica. The detailed design, with its decision log in §9, is `docs/design/pp.md`; big-model coverage is `docs/design/pp-big-models.md`; the first experiment is `docs/design/pp-exp1.md`. This section summarizes what is built.
 
-- **Membership and ownership.** The driver owns physical nodes and replica membership: which instances form which replica, readiness, joins, and attribution of a loss to a replica. Billing stays per instance. Runs with a configured PP role write outputs.v2, which adds PP role events and a `summary.pp` block next to per-instance settlement.
-- **Timing: stage events.** IL runs one pipelined worker per replica. A batch occupies each stage in turn, and hops between stages are real transfers priced on the catalog link. A stage's time is its layer share of AISim's PP1 pass time for the same batch (a stage-local TP/EP compute spec); by default the split is per stage, with the embedding and lm_head costs on the end stages. An equal-stage split is available as a labeled sensitivity. Results under different timing modes or runners are never pooled.
+- **Membership and ownership.** The driver owns physical nodes and replica membership: which instances form which replica, readiness, joins, and attribution of a loss to a replica. Billing stays per instance. A physical instance and a logical replica are separate: a packed instance hosts k width-1 replicas, a PP replica spans P instances. Every run writes `outputs.v3`: `replica_events` and `summary.replicas.<role>` for every role, next to per-instance settlement.
+- **Timing: stage events.** IL runs one batch executor per replica leader for every width (`BatchPipe`, `src/simulation/engine/pipe.rs`, vLLM V1's batch queue with depth Q = 1 or 2 at P = 1, P or P + 1 with PP); P = 1 is the one-stage case with one engine event per pass, and outputs commit when a batch retires. A batch occupies each stage in turn, and hops between stages are real transfers priced on the catalog link. A stage's time is its layer share of AISim's PP1 pass time for the same batch (a stage-local TP/EP compute spec); by default the split is per stage, with the embedding and lm_head costs on the end stages. An equal-stage split is available as a labeled sensitivity. Results under different timing modes or runners are never pooled.
 - **Runners.** The synchronous vLLM 0.32 V1 runner (queue depth P) is the default and headline mode. The asynchronous V2 runner (sampled-token ring, zero-row cleanup steps, output-arrival caching) is a labeled comparison.
-- **P/D with PP.** A PP prefill hands its KV to a PP1 decoder over NIXL: one transfer leg per prefill stage, each carrying that stage's layers. The first token comes from the decoder, as in vLLM.
-- **KV transport between PP layouts.** Copies between layered workers go as one group of legs per stage pair. The engine supports it, and `pp_spotserve` uses it. The driver still rejects the migration and hybrid policies on PP roles.
+- **P/D hand-off connector.** `[engine].handoff_connector` selects it for every width: `nixl` (default; the first token comes from the decoder, as in vLLM) or the opt-in `first_token_with_kv` (SGLang / Dynamo). A PP prefill hands its KV to a P = 1 decoder with one transfer leg per prefill stage, each carrying that stage's layers.
+- **KV transport between PP layouts.** Copies between layered workers go as one group of legs per stage pair. The engine supports it, and `pp_spotserve` uses it. The migration, hybrid and overprovision-fallback policies are width-generic and no longer rejected on PP roles; no experiment has used them there yet.
 - **Recovery options.** These are compared options, not one baked-in choice (`[policy]` per role):
   - **(a) `vllm_restart`.** The stock vLLM baseline: restart the whole replica at full width, reloading every stage and running coordinated init.
   - **(c) `pp_shrink_restart`.** Restart the replica smaller (P' < P) on its surviving members, a stock-vLLM mechanism, then restore the full width when the replacements boot. `pp_shrink_grace_s` and `pp_restore` are sweep axes. A role may serve mixed shapes only transiently after a recovery, and the time spent degraded is reported.
   - **(b) `pp_spotserve`.** A SpotServe-style role-wide re-shard: one transaction per role chooses a new `(D, P)` layout, maps devices to stages to retain weights and KV, moves the rest peer to peer, and publishes once. It is labeled a research system. Its cutover is serialized (sources retire before targets load, because IL places one PP worker per node), which is a pessimistic outage sensitivity. **It is not yet fit for comparing policies:** its round-3 fixes are still in progress (HANDOFF §3).
-- **Detection delay.** `[policy].pp_detect_s` (default 0) delays the controller's reaction to a zero-lead loss. The legacy equivalent for non-PP roles is §8.9. Billing and physical settlement happen at the loss; repair starts at detection.
+- **Detection delay.** One `[policy].detect_s` for every role (`pp_detect_s` is an alias), §8.9. Billing and physical settlement happen at the loss; repair starts at detection.
 - **Memory.** Every deployment serves the model's full `max_seq_len`, so the tightest stage must hold one full sequence (a vLLM startup check). This sets the smallest feasible P: for example Llama-3.1-70B BF16 on 1-GPU L40S needs P ≥ 5.
 - **Big models.** Ten PP shapes for Llama-3.1-405B (BF16 headline, FP8 dynamic as a sensitivity) and Qwen3-235B-A22B (EP inside each stage; single-node PP1 baseline on p5) plan and run, with stage-local AISim specs. KV-head and K/V-weight replication when TP exceeds the KV heads follows vLLM.
 - **Per-pass tables.** `spotlab-run --passes` writes one row per engine pass (outputs schema §6.7.9). An independent replay derived from vLLM's sync V1 rules reads them and agrees with the engine exactly on the 19 saturated runs checked.
-- **Validation.** The stage-event gate (a standalone reference scheduler), the PP1 byte-identity guard against legacy results, closed forms for lone and saturated runs, and a scripted-eviction ladder (restart and shrink) all pass. See pp.md §8 and pp-exp1.md §7.
+- **Validation.** The stage-event gate (a standalone reference scheduler), the PP1 byte-identity guard against the pre-convergence single-instance path, closed forms for lone and saturated runs, and a scripted-eviction ladder (restart and shrink) all pass. See pp.md §8 and pp-exp1.md §7.
 
 **Not built or not validated:**
 - Wide (cross-node) EP across stages, and CP combined with PP.
-- Overprovision-and-fallback on PP roles (it needs replica-aware deficits), and mixed on-demand and spot members within one replica.
+- Mixed on-demand and spot members within one replica.
 - Real-hardware PP measurement: nothing here has been compared with a real PP deployment. The gate checks implementation consistency under shared assumptions (§13).
 
-### 8.9 Failure detection delay for legacy roles
+### 8.9 Failure detection delay
 
-**Owner decision (Dec 5; pp.md §9).** Detection delay is a tunable input for every role. Legacy (non-PP) roles take `[policy].detect_s` (s, ≥ 0, default 0), modelling the router's health-check interval: a replica that dies without notice keeps receiving traffic until the router notices. PP roles keep `[policy].pp_detect_s` (pp.md §6.4). Sensitivities: 5, 60 and 300 s, **uncalibrated; real routers may retry or circuit-break earlier** (a failed connection or a 5xx can take a replica out of rotation before the health check does). With `detect_s = 0` nothing below runs and outputs are byte-identical to the previous behaviour.
+**Owner decision (Dec 5; pp.md §9).** Detection delay is a tunable input for every role: `[policy].detect_s` (s, ≥ 0, default 0; `pp_detect_s` is an alias, an error if both are set and differ), modelling the router's health-check interval: a replica that dies without notice keeps receiving traffic until the router notices. One loss → detection → policy pipeline (`driver/loss.rs`) serves every width. Sensitivities: 5, 60 and 300 s, **uncalibrated; real routers may retry or circuit-break earlier** (a failed connection or a 5xx can take a replica out of rotation before the health check does). With `detect_s = 0` nothing below runs and outputs are byte-identical to the previous behaviour.
 
-**Scope.** Only **zero-lead provider kills** of legacy instances are deferred. With a positive notice the instance is already draining and out of routing when its deadline kill lands, so the controller knows the kill time and the graceful paths (§8.4) apply unchanged. User terminations and policy `kill_workers` are known to the controller and are immediate.
+**Scope.** Only **zero-lead provider kills** are deferred; among the victims of one replica that die at the same t, any positive lead makes the loss immediate. With a positive notice the instance is already draining and out of routing when its deadline kill lands, so the controller knows the kill time and the graceful paths (§8.4) apply unchanged. User terminations and policy `kill_workers` are known to the controller and are immediate.
 
 **Timeline of a zero-lead kill at `t_k`, detected at `t_d = t_k + d`:**
 
 | | At the kill `t_k` | During `[t_k, t_d)` | At detection `t_d` |
 |---|---|---|---|
 | Instance | Ends (`end_kind = provider_kill`, `ended_s = t_k`): billing, refund age and the pool slot all end at `t_k`; its `wl:` flows are cancelled | Not alive, not exposed | — |
-| IL replica (`Engine::kill_worker_deferred`) | Passes ended by `t_k` commit, the running pass rolls back; every request it holds fails (`WorkerKilled`); hand-offs to or from it and migrations touching it are cancelled; its HBM leaves the memory graph (no peer reads, no promotions); its pending events are dropped | Still `Active` and **routable but inert**: requests routed to it are parked in an engine inbox and never run | `Engine::finish_removal`: inbox requests fail (`WorkerKilled`, failure time `t_d`); the replica leaves the pool; the router hears `on_worker_removed`; the driver orphans the replica view |
-| Requests | Failures are absorbed (status `HeldFailed`, recovery mark `failed` at `t_k`) and **held for detection**: `Ctx::resubmit` cannot claim them early | Held requests may time out or be dropped (session deadline) and then stay final | Still-held failures from `t_k`, plus the window's failures, reach the policy |
-| Policy | Nothing | Other callbacks see the instance as ended | `on_kill(inst, failed, lead_zero = true)`, then `on_failed` with the same failures (§8.2 step 5) |
+| Replica's engine worker (`Engine::kill_worker_deferred`) | Batches retired by `t_k` commit, batches still in flight are dropped; every request it holds fails (`WorkerKilled`); hand-offs to or from it and migrations touching it are cancelled; its HBM leaves the memory graph (no peer reads, no promotions); its pending events are dropped | Still `Active` and **routable but inert**: requests routed to it are parked in an engine inbox and never run | `Engine::finish_removal`: inbox requests fail (`WorkerKilled`, failure time `t_d`); the replica leaves the pool; the router hears `on_worker_removed`; the execution is reported lost |
+| Requests | Failures are absorbed (status `HeldFailed`, recovery mark `failed` at `t_k`) and **held for detection** per cause: `Ctx::resubmit` and `drop_requests` silently skip them | Held requests may time out or be dropped (session deadline) and then stay final | Still-held failures from `t_k`, plus the window's failures, reach the policy |
+| Policy | Nothing | `ControllerView` shows the instance, replica and worker as before the kill (the worker idle and empty); outcomes caused by the loss are held | `on_replica_lost` with a `ReplicaLost` per execution (`lead_zero = true`; `failures` in replay order: kill-time attempts, then window arrivals), then the held outcomes (§8.2 step 7) |
 
 **Router signal of a dead replica.** The engine offers it like any routable replica, with `running = 0`, `waiting` = inbox length, `queued_prefill_tokens` = the inbox's uncomputed prompt tokens, `kv_util = 0`, all KV free and no cached prefix (its HBM is gone). Load-aware routers (`kv_aware`, `least_loaded`, `kv_aware_decode`) see no running work but a growing queue, so how much they send it depends on the router's score: in the scripted reference scenarios (`s3`, `s8`) `kv_aware` sent it about one request, after which the inbox's queued prompt tokens deterred it; `round_robin` sends it exactly its share. Router-internal state (e.g. KV-event indexes) is untouched until removal. The router choice is a **sensitivity**, recorded in the run config as today.
 
-**Replacement timing.** Repair starts at detection, matching pp.md §6.4 step 2 ("start loss-triggered repair at detection"). Under `replace_at = "kill"` the replacement is launched in the `on_kill` callback at `t_d`. A zero-lead kill has no notice, so `replace_at = "notice"` also launches at `t_d`. A spot launch refused by the availability model at `t_d` retries as today.
+**Replacement timing.** Repair starts at detection, matching pp.md §6.4 step 2 ("start loss-triggered repair at detection"). Under `replace_at = "kill"` the replacement is launched in the `on_replica_lost` callback at `t_d`. A zero-lead kill has no notice, so `replace_at = "notice"` also launches at `t_d`. A launch refused by the availability model is retried by the policy itself at the refusal's `until`; the driver never re-launches.
 
 **Interaction with policies.**
 - `drain`, `replay`: zero-lead victims have nothing to drain or replay early; both replace and resubmit at `t_d`.
 - `overprovision_fallback`: standby promotion (or on-demand fallback) happens at `t_d`; the promotion latency counts from `t_d`.
-- Migration policies (`migrate_all`, `jit_hybrid`, `admission_hybrid`, `oracle_admission`): a zero-lead kill leaves no time to migrate. In-flight migrations from or to the victim are cancelled at `t_k` as in §8.4, and their requests reach the policy at `t_d`. A policy cannot target the dead instance during the window, since it is no longer alive.
+- Migration policies (`migrate_all`, `jit_hybrid`, `admission_hybrid`, `oracle_admission`): a zero-lead kill leaves no time to migrate. In-flight migrations from or to the victim are cancelled at `t_k` as in §8.4, and their requests reach the policy at `t_d`. A migration aimed at the hidden-dead replica during the window aborts, and its report is held until `t_d`.
 - A policy callback during the window (another kill, a timer) that resubmits requests may route them to the dead replica; they fail again at `t_d`.
 
 **P/D.** A dead prefill replica parks its window arrivals like an aggregated one. A hand-off whose decoder pick is a dead decode replica starts no flow: the prefill worker releases its KV at once (simplification: a real NIXL pull would hold the blocks until its abort timeout), and the request parks in the dead decoder's inbox and fails at `t_d` with no first token delivered (patch 1 rule). Hand-offs in flight to or from the victim at `t_k` fail at `t_k`, as today.
@@ -571,17 +573,15 @@ A replica can span P instances, one pipeline stage per instance, each stage runn
 
 **Outputs.**
 - `instance_events.jsonl`: one `detect` row per deferred kill at `t_d`, with details `{kill_s, detect_s, failed_at_kill, routed_to_dead, failed_at_detect}`. The `kill` row stays at `t_k`.
-- `summary.json`: `detection = {detect_s, deferred_kills, routed_to_dead, failed_at_detect}`, present only when `detect_s > 0`.
+- `summary.json`: `detection = {deferred_kills, routed_to_dead, failed_at_detect, by_role}` (per role also `detect_s`), present only when some role has `detect_s > 0`.
 - Per request: the `failed` recovery mark carries the failure time (`t_k` for work held at the kill, `t_d` for window arrivals).
 - `routed_to_dead` counts every request (and P/D hand-off) delivered to a dead replica during the window.
 
-**Alignment with PP (`pp_detect_s`) and deliberate differences.**
-- Same: billing and physical settlement at the loss; failed work held, then replayed and repaired at detection; held requests that time out stay final; the policy hears about the loss once, at detection.
-- Different: (1) a dead PP replica leaves routing at the loss (only the controller is late), whereas a dead legacy replica stays routable until detection (the router is late); (2) `pp_detect_s` also delays the deadline kill that follows a positive notice, while legacy `detect_s` applies to zero-lead kills only. Both differences are flagged for owner review.
+**One rule for every width.** Before the convergence, PP roles removed a dead replica from routing at the loss and also deferred deadline kills after a notice; the converged pipeline applies the rule above to every role.
 
 **Run tail.** A pending detection keeps the run going: the idle refund tail is not skipped while one is pending, and a detection whose kill fell inside `t_end + horizon` runs even when `t_k + d` lands past it (`max_tail_s` still caps the run).
 
-**Identity.** `detect_s` enters the run identity (`config/identity.rs`, planner `run_config`) only when non-zero, so existing IDs are unchanged; an explicit `detect_s = 0` is normalized away on every path (run manifest, `spotlab-run identity` and `identity --batch`, planner candidates and reference-statistics keys). The planner sweeps it as a `[search]` / role-table axis, like `pp_detect_s`.
+**Identity.** `detect_s` enters the run identity (`config/identity.rs`, planner `run_config`) only when non-zero, so existing IDs are unchanged; an explicit `detect_s = 0` is normalized away on every path (run manifest, `spotlab-run identity` and `identity --batch`, planner candidates and reference-statistics keys). The planner sweeps it as a `[search]` / role-table axis (`pp_detect_s` for PP roles).
 
 ---
 
@@ -687,7 +687,7 @@ networks_project/              fork of doublewordai/inference-lab (remote `upstr
 | 6 | `Engine::memory()` accessor | done |
 | 7 | Flow classes, deadlines and sharing modes (§8.6) | done |
 | 8 | Decode migration (§8.4), `evict_request`, `sequence_transfer_bytes`, amendment A1 | done |
-| 9 | Multi-instance replicas + PP (§8.8): stage-event pipelined worker, per-stage layer ownership and KV layouts, layered NIXL hand-off and PP→PP KV transport, deferred kills, per-pass tables | done |
+| 9 | Multi-instance replicas + PP (§8.8): stage-event pipelined worker (since the convergence, the `Timeline::Stages` case of the one `BatchPipe` executor), per-stage layer ownership and KV layouts, layered NIXL hand-off and PP→PP KV transport, deferred kills, per-pass tables | done |
 | 10 | `cancel_request(id)` anywhere in IL, releasing KV (`CancelOutcome::{Removed, Deferred}`) | done |
 | 11 | `StepOutcome.committed` per committed pass (TPOT, max gap, T_gap) | done |
 | 12 | Resume after preemption recomputes prompt + output and samples in the same pass (vLLM 0.32) | done |
@@ -795,7 +795,7 @@ IL also gained `[scheduler] admission` (§8.3) and `handoff_bytes` (§8.4) optio
   - No real-hardware PP measurement exists. The stage-event gate and the pass replay check the implementation against vLLM's rules under shared assumptions; they are not independent accuracy checks.
   - The pass replay covers one fixed-width sync V1 replica in failure-free runs. It refuses async V2 runs, re-formed replicas and width changes. Failures are checked by scripted ladder cases, not by replay.
   - Not modelled: the receive-side all-gather on each hop, sampling and CPU overheads, async scheduling's lookahead on a P' = 1 restart, and a colocated head-node loss. Hops are priced at the catalog link rate (the sustained rate once burst credit is gone); activations are not network flows.
-  - Recovery option (b), `pp_spotserve`, is a research-labelled policy with a serialized cutover (a pessimistic outage sensitivity) and is not yet fit for policy comparison. Migration and hybrid policies and overprovision-and-fallback are rejected on PP roles.
+  - Recovery option (b), `pp_spotserve`, is a research-labelled policy with a serialized cutover (a pessimistic outage sensitivity) and is not yet fit for policy comparison. The migration, hybrid and overprovision-fallback policies accept PP roles since the convergence but are untested there.
   - Every shape serves the model's full `max_seq_len`; there are no reduced-context variants. Same-market PP groups only. Wide EP and CP are not combined with PP.
   - FP8 PP results (405B `fp8dyn`) are a sensitivity, reported apart from BF16.
 
@@ -806,3 +806,5 @@ IL also gained `[scheduler] admission` (§8.3) and `handoff_bytes` (§8.4) optio
 Revision 1 (October) was the course proposal's architecture. Revisions 2–4 followed adversarial reviews (modeling soundness, source verification, internal consistency): they replaced roofline with calibrated AISim timing, made long-horizon direct simulation primary with a rigorous first-order estimator for low hazard, added the closed-loop agentic workload with idle-gap and abandonment rules, brought MoE and EP into scope, and made workloads, environment and provider terms pluggable behind contracts (rev 4). Rev 4.1–4.6 recorded the build: step-0 coverage (pinned AISim dataset; PP not needed), the data adapters and environment fit, patches 1–6, 10–12 and A1 with `AisimPricer` verified bit-exact, the first failure-free validation, and the switch to vLLM ≥ 0.19 full-sequence admission after which the failure-free check agrees with AISim replay within ±0.15% on every aggregate. Later waves merged the driver, policies, planner and analysis pipeline, per-role P/D engines, NIC hand-offs (patch 15), DP-attention (2b), state checkpoints (13), flow sharing (7), decode migration (8), speculative decoding (16) and search v3; step 6.5 then archived one-off tooling, folded `spotlab-ff` into `spotlab-run --mode ff`, dropped deprecated config aliases, split the largest modules and condensed this document.
 
 **December 4–6** added the biggest block since search v3. Multi-instance replicas and pipeline parallelism went in end to end (§8.8): replica membership, stage-event timing, the sync V1 and async V2 runners, NIXL hand-off from a PP prefill, PP→PP KV transport, and the three recovery options (vLLM restart, shrink-and-restore, and a SpotServe-style re-shard that is still being fixed), with a configurable detection delay and per-pass tables. The same days brought 405B and Qwen3-235B enablement, and a gate that compared the legacy path with vLLM and led to four legacy fixes (partial-block prefix publication, hashed output blocks, the long-prefill threshold for a lone request, the prompt−1 hit cap), after which the PP1 byte-identity reference was recaptured. Cleanup rounds (waves R, P, X and M, plus follow-ups) deduplicated helpers and made seams for multi-instance replicas and other clouds. The availability model (trace-fitted launch windows with a bracket, and overprovision-and-fallback recovery obligations), frontier mode and the run-outputs layer (v1 tables, v2 for PP roles) were built. The run.v3 identity (ID0, commit `0207e9c`) and the first pricing steps (trace pricing, price-start selection, NIC token-bucket events in IL) landed, along with the groundwork for context parallelism (an AISim patch A4 for MLA, Kimi artifacts and per-row CP pricing). Owner decisions in the period: the load frontier is the headline view (Dec 6); recovery strategies are compared options; multi-zone placement is wanted; KV tiers and peer weight loading are dropped; an age-dependent hazard is not approved; the rest of context parallelism is parked. The full log is in git history.
+
+**December 7:** the convergence refactor (`docs/design/convergence.md`, branch `converge`) replaced the separate single-instance and PP paths with one replica runtime, one batch executor, one loss pipeline, replica-keyed policies and `outputs.v3`.

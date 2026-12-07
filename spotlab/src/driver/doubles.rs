@@ -9,6 +9,9 @@
 
 use std::collections::VecDeque;
 
+mod policy_ctx;
+pub use policy_ctx::{Act, MockCtx};
+
 use spotlab_core::{EnvironmentProcess, EventStream, PoolEvent, PoolKey, Release, Time};
 
 /// Environment process over a fixed list of pool events (failure-free = empty), sorted by

@@ -111,12 +111,14 @@ pub type StoreId = usize;
 pub type WorkerId = usize;
 pub type VertexId = usize;
 
-/// Physical PP membership is independent of the lifetime of a graph worker.
+/// Physical instance node, independent of logical worker lifetimes. Hosts up
+/// to `per_node` packed width-1 workers, or one stage of a PP worker.
 #[derive(Debug)]
-struct PpNode {
+struct PhysicalNode {
     pool: usize,
     live: bool,
-    worker: Option<WorkerId>,
+    workers: Vec<WorkerId>,
+    pp_pool: bool,
     contributed_to_cluster_stores: bool,
 }
 
@@ -270,8 +272,8 @@ pub struct MemoryGraph {
     gpu_vertex: Vec<VertexId>,
     node_of: Vec<usize>,
     pp_members: HashMap<WorkerId, Vec<usize>>,
-    pp_nodes: BTreeMap<usize, PpNode>,
-    dead_pp_nic_edges: HashSet<EdgeId>,
+    nodes: BTreeMap<usize, PhysicalNode>,
+    dead_nic_edges: HashSet<EdgeId>,
     has_reserved_nodes: bool,
     cluster_store_bandwidth: Option<ClusterStoreBandwidth>,
     /// Hand-off core capacity between the network's ingress and egress
@@ -337,6 +339,9 @@ pub struct MemoryGraph {
     /// SPOTLAB: PP package 4. Layer-sliced KV transfers in flight, by
     /// logical id; each leg's flow id maps to its transfer.
     kv_transfers: HashMap<String, KvTransfer>,
+    /// Fast-path single-leg KV transfers in flight, submitted directly under
+    /// their logical id (no `@0>0` leg flow, no `kv_leg_parent` entry).
+    kv_single: HashMap<String, KvSingle>,
     kv_leg_parent: HashMap<String, String>,
     /// Logical transfers completed (last leg, or zero bytes) and not yet
     /// collected, per owner; their folded completion records.
@@ -479,6 +484,13 @@ struct KvTransfer {
     /// sharing only with each other): the folded record's `alone_s`.
     alone_s: f64,
 }
+
+/// Fast-path 1-leg KV transfer in flight (submitted directly under `id`).
+#[derive(Debug, Clone)]
+struct KvSingle {
+    from: WorkerId,
+    leg: KvLeg,
+}
 /// A graph shared by the topology's workers.
 pub type SharedMemoryGraph = Arc<Mutex<MemoryGraph>>;
 
@@ -506,8 +518,8 @@ impl MemoryGraph {
             gpu_vertex: Vec::new(),
             node_of: Vec::new(),
             pp_members: HashMap::new(),
-            pp_nodes: BTreeMap::new(),
-            dead_pp_nic_edges: HashSet::new(),
+            nodes: BTreeMap::new(),
+            dead_nic_edges: HashSet::new(),
             has_reserved_nodes: false,
             cluster_store_bandwidth: None,
             core_edge: None,
@@ -536,6 +548,7 @@ impl MemoryGraph {
             externals: BTreeMap::new(),
             worker_deadlines: HashMap::new(),
             kv_transfers: HashMap::new(),
+            kv_single: HashMap::new(),
             kv_leg_parent: HashMap::new(),
             kv_done: HashMap::new(),
             kv_stats: HashMap::new(),
@@ -724,10 +737,10 @@ impl MemoryGraph {
                     let nodes: Vec<_> = (0..stages).map(|_| {
                         let node = node_base;
                         node_base += 1;
-                        g.insert_pp_node(pool, node, nic);
+                        g.insert_node(pool, node, Some(nic), true);
                         node
                     }).collect();
-                    g.attach_pp_worker(cluster, &nodes);
+                    g.attach_worker(pool, cluster, &nodes)?;
                 }
                 continue;
             }
@@ -748,9 +761,21 @@ impl MemoryGraph {
             let total_nodes = g.cluster_store_bandwidth.as_ref()
                 .map_or(legacy_nodes, |stores| stores.nodes)
                 .max(1);
+            let contributed = g.cluster_store_bandwidth.is_some();
             for i in 0..num_workers {
                 let node = node_base + i / workers_per_node;
-                g.push_worker(cluster, node, total_nodes, bytes_per_block)?;
+                let w = g.push_worker(cluster, node, total_nodes, bytes_per_block)?;
+                g.nodes
+                    .entry(node)
+                    .or_insert_with(|| PhysicalNode {
+                        pool,
+                        live: true,
+                        workers: Vec::new(),
+                        pp_pool: false,
+                        contributed_to_cluster_stores: contributed,
+                    })
+                    .workers
+                    .push(w);
             }
             node_base += num_workers.div_ceil(workers_per_node).max(1);
         }
@@ -833,37 +858,110 @@ impl MemoryGraph {
             if !seen.insert(node) {
                 return Err(format!("duplicate PP member node {node}"));
             }
-            let entry = self.pp_nodes.get(&node)
+            let entry = self
+                .nodes
+                .get(&node)
+                .filter(|e| e.pp_pool)
                 .ok_or_else(|| format!("node {node} is not a PP node"))?;
             if entry.pool != pool {
                 return Err(format!("node {node} belongs to pool {}, not pool {pool}", entry.pool));
             }
             self.check_node_live(node)?;
-            if entry.worker.is_some() {
+            if !entry.workers.is_empty() {
                 return Err(format!("node {node} has no free PP stage GPU slots"));
             }
         }
         Ok(())
     }
 
-    /// Attach an HBM-only worker after validating all of its member nodes.
-    pub(crate) fn attach_pp_worker(&mut self, cluster: &ClusterSpec, nodes: &[usize]) -> WorkerId {
+    /// Attach a worker across `nodes` (len 1 for `W = 1`, packed up to
+    /// `cluster.graph_workers_per_node()`; len `P` for PP). Validates every
+    /// node before mutating the graph. Returns the allocated `WorkerId`
+    /// (leader rank when DP-attention allocates `ranks` graph workers).
+    pub fn attach_worker(
+        &mut self,
+        pool: usize,
+        cluster: &ClusterSpec,
+        nodes: &[usize],
+    ) -> Result<WorkerId, String> {
+        if nodes.is_empty() {
+            return Err(format!("pool {pool}: attach_worker requires at least one node"));
+        }
+        let mut seen = HashSet::with_capacity(nodes.len());
+        for &node in nodes {
+            if !seen.insert(node) {
+                return Err(format!("duplicate member node {node}"));
+            }
+            let entry = self
+                .nodes
+                .get(&node)
+                .ok_or_else(|| format!("node {node} is not a reserved node"))?;
+            if entry.pool != pool {
+                return Err(format!(
+                    "node {node} belongs to pool {}, not pool {pool}",
+                    entry.pool
+                ));
+            }
+            self.check_node_live(node)?;
+        }
+        if nodes.len() > 1 {
+            if cluster.parallel.dp_attention || !cluster.memory.is_empty() {
+                return Err(format!(
+                    "pool {pool}: multi-node worker requires HBM-only KV without DP-attention"
+                ));
+            }
+            for &node in nodes {
+                if !self.nodes[&node].workers.is_empty() {
+                    return Err(format!("node {node} has no free PP stage GPU slots"));
+                }
+            }
+            return Ok(self.attach_hbm_worker_unchecked(cluster, nodes));
+        }
+        let node = nodes[0];
+        let ranks = cluster.kv_ranks().max(1) as usize;
+        let per_node = cluster.graph_workers_per_node();
+        let entry = &self.nodes[&node];
+        if entry.workers.len() + ranks > per_node {
+            return Err(format!(
+                "node {node} has {} free worker slots, the replica needs {ranks}",
+                per_node.saturating_sub(entry.workers.len())
+            ));
+        }
+        if entry.pp_pool {
+            if cluster.parallel.dp_attention || !cluster.memory.is_empty() {
+                return Err(format!(
+                    "PP pool {pool} requires HBM-only KV without DP-attention"
+                ));
+            }
+            return Ok(self.attach_hbm_worker_unchecked(cluster, nodes));
+        }
+        cluster.memory.validate(cluster.hardware.memory.as_ref())?;
+        let mut leader = None;
+        for _ in 0..ranks {
+            let w = self.add_worker(cluster, node)?;
+            leader.get_or_insert(w);
+        }
+        Ok(leader.expect("ranks >= 1"))
+    }
+
+    fn attach_hbm_worker_unchecked(&mut self, cluster: &ClusterSpec, nodes: &[usize]) -> WorkerId {
         let policies = cluster.memory.policies();
         let w = self.push_worker_vertex(nodes[0], policies.write, policies.hbm_evict_backed_first);
-        let mut new_nodes = 0;
+        let mut new_nodes = 0u64;
+        let track_cluster = self.cluster_store_bandwidth.is_some();
         for node in nodes {
-            let entry = self.pp_nodes.get_mut(node).unwrap();
-            entry.worker = Some(w);
-            if !entry.contributed_to_cluster_stores {
+            let entry = self.nodes.get_mut(node).unwrap();
+            entry.workers.push(w);
+            if track_cluster && !entry.contributed_to_cluster_stores {
                 entry.contributed_to_cluster_stores = true;
                 new_nodes += 1;
             }
         }
         self.pp_members.insert(w, nodes.to_vec());
-        // A physical PP member contributes from its first attachment until it ends.
+        // A physical member contributes from its first attachment until it ends.
         if new_nodes != 0 {
-            let nodes = self.cluster_store_bandwidth.as_ref().unwrap().nodes;
-            self.set_cluster_store_nodes(nodes + new_nodes);
+            let cur = self.cluster_store_bandwidth.as_ref().unwrap().nodes;
+            self.set_cluster_store_nodes(cur + new_nodes);
         }
         w
     }
@@ -883,6 +981,7 @@ impl MemoryGraph {
     /// cluster store whose aggregate is the default `nodes × bandwidth`,
     /// as a topology built with that node would have. Returns its id.
     pub fn add_worker(&mut self, cluster: &ClusterSpec, node: usize) -> Result<WorkerId, String> {
+        self.check_node_live(node)?;
         cluster.memory.validate(cluster.hardware.memory.as_ref())?;
         let bytes_per_block = {
             let r = self.radix.lock().unwrap();
@@ -893,6 +992,12 @@ impl MemoryGraph {
             let new_nodes = if fresh { Self::legacy_nodes_per_placement(cluster) } else { 0 };
             let total_nodes = stores.nodes + new_nodes;
             let w = self.push_worker(cluster, node, total_nodes, bytes_per_block)?;
+            if let Some(entry) = self.nodes.get_mut(&node) {
+                entry.workers.push(w);
+                if fresh {
+                    entry.contributed_to_cluster_stores = true;
+                }
+            }
             self.refresh_peer_tiers(node, w);
             if fresh {
                 self.set_cluster_store_nodes(total_nodes);
@@ -910,6 +1015,9 @@ impl MemoryGraph {
         };
         let stores_before = self.stores.len();
         let w = self.push_worker(cluster, node, total_nodes, bytes_per_block)?;
+        if let Some(entry) = self.nodes.get_mut(&node) {
+            entry.workers.push(w);
+        }
         self.refresh_peer_tiers(node, w);
         if let (true, Some(t)) = (fresh, cluster.hardware.memory.as_ref()) {
             // In a graph with reservations, newly created stores already
@@ -957,79 +1065,108 @@ impl MemoryGraph {
         self.wake_workers.remove(&w);
         if let Some(nodes) = self.pp_members.get(&w) {
             for node in nodes {
-                self.pp_nodes.get_mut(node).unwrap().worker = None;
+                if let Some(entry) = self.nodes.get_mut(node) {
+                    entry.workers.retain(|&id| id != w);
+                }
             }
             return;
         }
-        self.refresh_peer_tiers(self.node_of[w], w);
+        if let Some(&node) = self.node_of.get(w) {
+            if let Some(entry) = self.nodes.get_mut(&node) {
+                entry.workers.retain(|&id| id != w);
+            }
+            self.refresh_peer_tiers(node, w);
+        }
     }
 
     /// The next unallocated node index, including nodes reserved for their NIC.
     pub fn next_node(&self) -> usize {
         let last_nic = self.nics.last_key_value().map(|(&node, _)| node);
+        let last_managed = self.nodes.last_key_value().map(|(&node, _)| node);
         self.node_of
             .iter()
             .copied()
             .max()
             .max(last_nic)
+            .max(last_managed)
             .map_or(0, |n| n + 1)
     }
 
-    /// Allocate a node NIC without instantiating any worker or KV stores.
-    pub(crate) fn add_nic_node(&mut self, template: &NicTemplate) -> usize {
-        let node = self.next_node();
-        self.ensure_nic(node, template);
-        self.has_reserved_nodes = true;
-        node
-    }
-
-    fn insert_pp_node(&mut self, pool: usize, node: usize, template: &NicTemplate) {
-        self.ensure_nic(node, template);
-        self.pp_nodes.insert(
+    fn insert_node(
+        &mut self,
+        pool: usize,
+        node: usize,
+        nic: Option<&NicTemplate>,
+        pp_pool: bool,
+    ) {
+        if let Some(template) = nic {
+            self.ensure_nic(node, template);
+        }
+        self.nodes.insert(
             node,
-            PpNode {
+            PhysicalNode {
                 pool,
                 live: true,
-                worker: None,
+                workers: Vec::new(),
+                pp_pool,
                 contributed_to_cluster_stores: false,
             },
         );
     }
 
-    pub(crate) fn reserve_pp_node(&mut self, pool: usize, template: &NicTemplate) -> usize {
+    /// Reserve one node per physical instance of `pool` with its shared NIC.
+    pub fn reserve_node(&mut self, pool: usize, nic: &NicTemplate) -> usize {
         let node = self.next_node();
-        self.insert_pp_node(pool, node, template);
+        self.insert_node(pool, node, Some(nic), false);
+        self.has_reserved_nodes = true;
         node
     }
 
-    /// `None` for nodes outside the PP lifecycle. A retired PP worker's
-    /// members remain live until the driver ends their physical instances.
-    pub fn pp_node_live(&self, node: usize) -> Option<bool> {
-        self.pp_nodes.get(&node).map(|entry| entry.live)
-    }
-
-    pub(crate) fn end_pp_node(&mut self, node: usize) -> Result<(), String> {
-        let entry = self.pp_nodes.get_mut(&node)
-            .ok_or_else(|| format!("node {node} is not a PP node"))?;
-        if entry.worker.is_some() {
-            return Err(format!("retire the PP worker on node {node} before ending the node"));
+    /// End a physical instance's node after retiring every worker attached to
+    /// it. Retains the node ID and NIC edges for read-only estimates while
+    /// rejecting new placement, routes, flow submission, and capacity updates.
+    pub fn end_node(&mut self, node: usize) -> Result<(), String> {
+        let entry = self
+            .nodes
+            .get_mut(&node)
+            .ok_or_else(|| format!("node {node} is not a managed node"))?;
+        if !entry.workers.is_empty() {
+            return Err(format!(
+                "retire every worker on node {node} before ending the node"
+            ));
         }
         entry.live = false;
         if std::mem::take(&mut entry.contributed_to_cluster_stores) {
-            let nodes = self.cluster_store_bandwidth.as_ref().unwrap().nodes;
-            self.set_cluster_store_nodes(nodes - 1);
+            if let Some(stores) = self.cluster_store_bandwidth.as_ref() {
+                let nodes = stores.nodes;
+                self.set_cluster_store_nodes(nodes.saturating_sub(1));
+            }
         }
-        let nic = &self.nics[&node];
-        for side in [&nic.tx, &nic.rx] {
-            self.dead_pp_nic_edges.insert(side.total);
-            self.dead_pp_nic_edges.extend(side.protocols.values().copied());
+        if let Some(nic) = self.nics.get(&node) {
+            for side in [&nic.tx, &nic.rx] {
+                self.dead_nic_edges.insert(side.total);
+                self.dead_nic_edges.extend(side.protocols.values().copied());
+            }
         }
         Ok(())
     }
 
+    /// Whether managed physical `node` is live (`None` for unmanaged nodes).
+    pub fn node_live(&self, node: usize) -> Option<bool> {
+        self.nodes.get(&node).map(|entry| entry.live)
+    }
+
+    /// Reserve a node for one stage of a multi-node (`P >= 2`) pool: it takes a single
+    /// stage worker through [`Self::attach_worker`]'s member-node path.
+    pub(crate) fn reserve_stage_node(&mut self, pool: usize, template: &NicTemplate) -> usize {
+        let node = self.next_node();
+        self.insert_node(pool, node, Some(template), true);
+        node
+    }
+
     fn check_node_live(&self, node: usize) -> Result<(), String> {
-        if self.pp_node_live(node) == Some(false) {
-            return Err(format!("PP node {node} is dead"));
+        if self.node_live(node) == Some(false) {
+            return Err(format!("node {node} is dead"));
         }
         Ok(())
     }
@@ -2305,14 +2442,14 @@ impl MemoryGraph {
     /// where it enters the network. Falls back to the core alone when the
     /// hardware gives the GPUs no route (no `[memory]` network links).
     pub fn handoff_path(&mut self, from: WorkerId, to: WorkerId) -> Result<Path, String> {
-        self.check_pp_route_workers(from, to)?;
+        self.check_route_workers(from, to, false)?;
         if let Some(p) = self.handoff_paths.get(&(from, to)) {
             return Ok(p.clone());
         }
         // SPOTLAB: patch 4. Opt-in: between nodes whose NICs name a
         // hand-off protocol, the KV crosses both NICs (and the core).
         let via = self.nic_protocol_between(from, to, |n| n.handoff_protocol.clone());
-        let path = self.route_between(from, to, via)?;
+        let path = self.route_between_inner(from, to, via, false)?;
         self.handoff_paths.insert((from, to), path.clone());
         Ok(path)
     }
@@ -2345,28 +2482,39 @@ impl MemoryGraph {
     /// takes: through both NICs on [`Self::migration_protocol`] (so it
     /// contends with every other flow on them), else the hand-off route.
     pub fn migration_path(&mut self, from: WorkerId, to: WorkerId) -> Result<Path, String> {
-        self.check_pp_route_workers(from, to)?;
+        self.check_route_workers(from, to, false)?;
         if let Some(p) = self.migration_paths.get(&(from, to)) {
             return Ok(p.clone());
         }
-        let path = self.migration_route(from, to)?;
+        let path = self.migration_route(from, to, false)?;
         self.migration_paths.insert((from, to), path.clone());
         Ok(path)
     }
 
     /// [`Self::migration_path`] without caching.
-    fn migration_route(&self, from: WorkerId, to: WorkerId) -> Result<Path, String> {
-        self.check_pp_route_workers(from, to)?;
+    fn migration_route(
+        &self,
+        from: WorkerId,
+        to: WorkerId,
+        allow_dead: bool,
+    ) -> Result<Path, String> {
+        self.check_route_workers(from, to, allow_dead)?;
         if let Some(p) = self.migration_paths.get(&(from, to)) {
             return Ok(p.clone());
         }
         let via = self.migration_protocol(from, to);
-        self.route_between(from, to, via)
+        self.route_between_inner(from, to, via, allow_dead)
     }
 
     /// GPU-to-GPU route of a hand-off or migration: across both NICs on
     /// `via` when set, else the shortest template route through the core.
-    fn route_between(&self, from: WorkerId, to: WorkerId, via: Option<String>) -> Result<Path, String> {
+    fn route_between_inner(
+        &self,
+        from: WorkerId,
+        to: WorkerId,
+        via: Option<String>,
+        allow_dead: bool,
+    ) -> Result<Path, String> {
         let (a, b) = (self.gpu_vertex[from], self.gpu_vertex[to]);
         let network = self.vertex_index.get(&VertexKey::Network).copied();
         let (nf, nt) = (self.node_of[from], self.node_of[to]);
@@ -2375,9 +2523,9 @@ impl MemoryGraph {
             Path::default()
         } else if let Some(proto) = via_nics {
             let mut p = Path::default();
-            self.nic_leg(nf, Some(&proto), true, &mut p)?;
+            self.nic_leg_inner(nf, Some(&proto), true, &mut p, allow_dead)?;
             p.edges.extend(self.core_edge);
-            self.nic_leg(nt, Some(&proto), false, &mut p)?;
+            self.nic_leg_inner(nt, Some(&proto), false, &mut p, allow_dead)?;
             p
         } else {
             match self.shortest_path(a, b) {
@@ -2453,14 +2601,17 @@ impl MemoryGraph {
     /// SPOTLAB: patch 4. Append to `path` the crossing of `node`'s NIC, out
     /// of the node (`out`) or into it, on `protocol` (the NIC's default if
     /// `None`; a NIC with no protocols has only its total edge).
-    fn nic_leg(
+    fn nic_leg_inner(
         &self,
         node: usize,
         protocol: Option<&str>,
         out: bool,
         path: &mut Path,
+        allow_dead: bool,
     ) -> Result<(), String> {
-        self.check_node_live(node)?;
+        if !allow_dead {
+            self.check_node_live(node)?;
+        }
         let nic = self
             .nics
             .get(&node)
@@ -2481,16 +2632,17 @@ impl MemoryGraph {
 
     /// SPOTLAB: patch 4. Append the leg from `end` to the network core
     /// (`out`), or from the core to `end`.
-    fn core_leg(
+    fn core_leg_inner(
         &self,
         end: &Endpoint,
         protocol: Option<&str>,
         out: bool,
         path: &mut Path,
+        allow_dead: bool,
     ) -> Result<(), String> {
         match end {
             Endpoint::Network => Ok(()),
-            Endpoint::Node(node) => self.nic_leg(*node, protocol, out, path),
+            Endpoint::Node(node) => self.nic_leg_inner(*node, protocol, out, path, allow_dead),
             Endpoint::External(name) => {
                 let x = self
                     .externals
@@ -2502,10 +2654,10 @@ impl MemoryGraph {
             }
             Endpoint::Gpu(w) => {
                 let w = *w;
-                self.check_gpu(w)?;
+                self.check_gpu_inner(w, allow_dead)?;
                 let node = self.node_of[w];
                 if self.nics.contains_key(&node) {
-                    return self.nic_leg(node, protocol, out, path);
+                    return self.nic_leg_inner(node, protocol, out, path, allow_dead);
                 }
                 // No shared NIC: the template's own links (a per-GPU NIC).
                 let gv = self.gpu_vertex[w];
@@ -2527,8 +2679,15 @@ impl MemoryGraph {
     }
 
     fn check_gpu(&self, w: WorkerId) -> Result<(), String> {
+        self.check_gpu_inner(w, false)
+    }
+
+    fn check_gpu_inner(&self, w: WorkerId, allow_dead: bool) -> Result<(), String> {
         if w >= self.gpu_vertex.len() {
             return Err(format!("no worker {w} in the memory graph"));
+        }
+        if allow_dead {
+            return Ok(());
         }
         if self.retired.contains(&w) {
             return Err(format!("worker {w} has left the memory graph"));
@@ -2537,17 +2696,20 @@ impl MemoryGraph {
             for &node in nodes {
                 self.check_node_live(node)?;
             }
+        } else {
+            self.check_node_live(self.node_of[w])?;
         }
         Ok(())
     }
 
-    fn check_pp_route_workers(&self, from: WorkerId, to: WorkerId) -> Result<(), String> {
-        for w in [from, to] {
-            if self.pp_members.contains_key(&w) {
-                self.check_gpu(w)?;
-            }
-        }
-        Ok(())
+    fn check_route_workers(
+        &self,
+        from: WorkerId,
+        to: WorkerId,
+        allow_dead: bool,
+    ) -> Result<(), String> {
+        self.check_gpu_inner(from, allow_dead)?;
+        self.check_gpu_inner(to, allow_dead)
     }
 
     /// SPOTLAB: patch 4. The route of a driver flow from `src` to `dst`:
@@ -2570,6 +2732,16 @@ impl MemoryGraph {
         dst: &Endpoint,
         protocol: Option<&str>,
     ) -> Result<Path, String> {
+        self.path_via_inner(src, dst, protocol, false)
+    }
+
+    fn path_via_inner(
+        &self,
+        src: &Endpoint,
+        dst: &Endpoint,
+        protocol: Option<&str>,
+        allow_dead: bool,
+    ) -> Result<Path, String> {
         let external_protocol = |e: &Endpoint| match e {
             Endpoint::External(n) => self.externals.get(n).and_then(|x| x.protocol.clone()),
             _ => None,
@@ -2584,8 +2756,8 @@ impl MemoryGraph {
             _ => None,
         });
         if let (Endpoint::Gpu(a), Endpoint::Gpu(b)) = (src, dst) {
-            self.check_gpu(*a)?;
-            self.check_gpu(*b)?;
+            self.check_gpu_inner(*a, allow_dead)?;
+            self.check_gpu_inner(*b, allow_dead)?;
             if self.node_of[*a] == self.node_of[*b] {
                 return self
                     .shortest_path(self.gpu_vertex[*a], self.gpu_vertex[*b])
@@ -2596,8 +2768,8 @@ impl MemoryGraph {
             }
         }
         let mut path = Path { pp_workers, ..Path::default() };
-        self.core_leg(src, protocol, true, &mut path)?;
-        self.core_leg(dst, protocol, false, &mut path)?;
+        self.core_leg_inner(src, protocol, true, &mut path, allow_dead)?;
+        self.core_leg_inner(dst, protocol, false, &mut path, allow_dead)?;
         Ok(path)
     }
 
@@ -2684,8 +2856,8 @@ impl MemoryGraph {
     }
 
     fn check_nic_edge_live(&self, edge: EdgeId) -> Result<(), String> {
-        if self.dead_pp_nic_edges.contains(&edge) {
-            return Err(format!("NIC edge {edge} belongs to a dead PP node"));
+        if self.dead_nic_edges.contains(&edge) {
+            return Err(format!("NIC edge {edge} belongs to a dead node"));
         }
         Ok(())
     }
@@ -2730,6 +2902,7 @@ impl MemoryGraph {
     /// `bytes` from `src` to `dst` would take at the rate the active sharing
     /// mode gives it now, with the in-flight flows held fixed
     /// ([`Flows::estimate_new_alloc`]); honors `cap_bytes_per_s`.
+    /// Read-only: survives [`Self::end_node`] using the retained NIC edges.
     pub fn estimate_flow_as(
         &self,
         src: &Endpoint,
@@ -2739,7 +2912,7 @@ impl MemoryGraph {
         class: FlowClass,
         deadline: Option<f64>,
     ) -> Result<f64, String> {
-        let path = self.path(src, dst)?;
+        let path = self.path_via_inner(src, dst, None, true)?;
         Ok(self.flows.estimate_new_alloc(
             &path.edges,
             bytes as f64,
@@ -2763,158 +2936,11 @@ impl MemoryGraph {
         (cur == vertex).then_some(path.edges.len())
     }
 
-    /// Start a hand-off of `bytes` for `request` from worker `from` to
-    /// worker `to`.
-    pub fn submit_handoff(
-        &mut self,
-        request: &str,
-        from: WorkerId,
-        to: WorkerId,
-        bytes: u64,
-        now: f64,
-    ) -> Result<(), String> {
-        let path = self.handoff_path(from, to)?;
-        // SPOTLAB: patch 15. A hand-off over the NICs carries the source
-        // NIC's per-flow cap (single-flow limit × streams).
-        let cap = self
-            .handoff_via_nics(from, to)
-            .then(|| self.nics.get(&self.node_of[from]))
-            .flatten()
-            .and_then(|n| n.handoff_flow_cap);
-        self.flows.submit_capped(
-            request.to_string(),
-            Owner::Handoff,
-            path.edges,
-            bytes,
-            path.latency,
-            cap,
-            now,
-        );
-        let deadline = self.worker_deadlines.get(&from).copied();
-        self.flows.tag(request, Some(from), deadline);
-        Ok(())
-    }
-
-    /// SPOTLAB: patch 8. Start decode migration `id`'s KV copy of `bytes`
-    /// from worker `from` to worker `to` over the hand-off path, paying
-    /// `setup_s` of control latency on top of the path's own, with an
-    /// optional per-flow cap. Its completion is queued for
-    /// [`Owner::Migration`]. An id already in flight is an error.
-    #[allow(clippy::too_many_arguments)]
-    pub fn submit_migration(
-        &mut self,
-        id: &str,
-        from: WorkerId,
-        to: WorkerId,
-        bytes: u64,
-        setup_s: f64,
-        cap_bytes_per_s: Option<f64>,
-        now: f64,
-    ) -> Result<(), String> {
-        let path = self.migration_path(from, to)?;
-        self.flows.try_submit_capped(
-            id.to_string(),
-            Owner::Migration,
-            path.edges,
-            bytes,
-            path.latency + setup_s.max(0.0),
-            cap_bytes_per_s,
-            now,
-        )?;
-        // Leaving a noticed worker: the worker's deadline (patch 7).
-        let deadline = self.worker_deadlines.get(&from).copied();
-        self.flows.tag(id, Some(from), deadline);
-        Ok(())
-    }
-
-    /// SPOTLAB: patch 8. Seconds the flow part of a decode migration of
-    /// `bytes` from `from` to `to` would take now, on the path
-    /// [`Self::submit_migration`] uses, as a `rec` flow with `cap` and
-    /// `deadline` under the active sharing mode (in-flight flows held
-    /// fixed). Excludes the migration's `setup_s`; exact on an idle path.
-    pub fn estimate_migration(
-        &self,
-        from: WorkerId,
-        to: WorkerId,
-        bytes: u64,
-        cap_bytes_per_s: Option<f64>,
-        deadline: Option<f64>,
-    ) -> Result<f64, String> {
-        self.check_gpu(from)?;
-        self.check_gpu(to)?;
-        let path = self.migration_route(from, to)?;
-        Ok(self.flows.estimate_new_alloc(
-            &path.edges,
-            bytes as f64,
-            path.latency,
-            cap_bytes_per_s,
-            FlowClass::Rec,
-            deadline,
-        ))
-    }
-
-    /// SPOTLAB: patch 8. [`Self::estimate_migration`] of a copy that starts
-    /// only once the decode migrations already leaving `from`'s node are
-    /// done: those flows are left out of the allocation (a policy serializing
-    /// copies on one NIC accounts for their remaining time itself).
-    pub fn estimate_migration_after_node(
-        &self,
-        from: WorkerId,
-        to: WorkerId,
-        bytes: u64,
-        cap_bytes_per_s: Option<f64>,
-        deadline: Option<f64>,
-    ) -> Result<f64, String> {
-        self.check_gpu(from)?;
-        self.check_gpu(to)?;
-        let path = self.migration_route(from, to)?;
-        let node = self.node_of[from];
-        let same_node = |w: usize| self.node_of.get(w) == Some(&node);
-        Ok(self.flows.estimate_new_alloc_without(
-            &path.edges,
-            bytes as f64,
-            path.latency,
-            cap_bytes_per_s,
-            FlowClass::Rec,
-            deadline,
-            Some(&same_node),
-        ))
-    }
-
-    /// SPOTLAB: patch 8. Seconds a new prefill → decode hand-off of `bytes`
-    /// from `from` to `to` would take from now: on the path, with the
-    /// per-flow cap and as the `handoff`-class flow (with `from`'s notice
-    /// deadline) [`Self::submit_handoff`] would submit, the in-flight flows
-    /// projected forward with no new arrivals ([`Flows::project_new_after`]).
-    pub fn estimate_handoff(&self, from: WorkerId, to: WorkerId, bytes: u64) -> Result<f64, String> {
-        self.check_gpu(from)?;
-        self.check_gpu(to)?;
-        let path = match self.handoff_paths.get(&(from, to)) {
-            Some(p) => p.clone(),
-            None => {
-                let via = self.nic_protocol_between(from, to, |n| n.handoff_protocol.clone());
-                self.route_between(from, to, via)?
-            }
-        };
-        let cap = self
-            .handoff_via_nics(from, to)
-            .then(|| self.nics.get(&self.node_of[from]))
-            .flatten()
-            .and_then(|n| n.handoff_flow_cap);
-        let deadline = self.worker_deadlines.get(&from).copied();
-        // Projected, not a snapshot (round 3, M4): under a priority or edf
-        // fill a hand-off queued behind in-flight ones (rate 0 now) waits for
-        // them to complete, a serial queue, instead of reading as never done.
-        let pending = PendingFlow {
-            path: path.edges,
-            bytes: bytes as f64,
-            latency: path.latency,
-            cap,
-            class: FlowClass::Handoff,
-            deadline,
-        };
-        let a = self.flows.project_admission(&|_| false, usize::MAX, &[pending])[0];
-        Ok(if a.end.is_finite() { a.end - self.flows.now() } else { f64::INFINITY })
+    /// Layer split of a whole-context copy from `from` to `to` with every stage holding an
+    /// equal share: each source member sends to every destination member.
+    pub fn uniform_kv_layers(&self, from: WorkerId, to: WorkerId) -> (Vec<u32>, Vec<u32>) {
+        let (sn, dn) = (self.kv_member_count(from), self.kv_member_count(to));
+        (vec![dn as u32; sn], vec![sn as u32; dn])
     }
 
     /// SPOTLAB: patch 8 (round 3). Projected absolute completion times of
@@ -2923,47 +2949,11 @@ impl MemoryGraph {
     /// ([`Flows::project_completions`]: per-flow caps, parallel flows,
     /// priority fills; an unbounded wait is priced uncontended).
     pub fn project_node_migrations(&self, from: WorkerId) -> Result<Vec<(String, f64)>, String> {
-        self.check_gpu(from)?;
+        self.check_gpu_inner(from, true)?;
         let node = self.node_of[from];
         Ok(self.flows.project_completions(&|o, origin| {
             o == Owner::Migration && origin.is_some_and(|w| self.node_of.get(w) == Some(&node))
         }))
-    }
-
-    /// SPOTLAB: patch 8 (round 4). Projected admission of decode-migration
-    /// copies through a source's migration queue ([`Flows::project_admission`]):
-    /// the in-flight flows `active` hold the queue's `slots`; each of
-    /// `pending` (`(from, to, bytes)`, in queue order) starts as a `rec` flow
-    /// on [`Self::submit_migration`]'s path, paying `setup_s` on top of the
-    /// path's latency, with `cap` and `from`'s deadline, once a slot frees.
-    /// Requested at `now` (the caller's clock: the flows' lazy progress is
-    /// brought to it first; round 5, #5).
-    pub fn project_migration_queue(
-        &self,
-        active: &[String],
-        slots: usize,
-        pending: &[(WorkerId, WorkerId, u64)],
-        setup_s: f64,
-        cap_bytes_per_s: Option<f64>,
-        now: f64,
-    ) -> Result<Vec<Admitted>, String> {
-        let mut flows = Vec::with_capacity(pending.len());
-        for &(from, to, bytes) in pending {
-            self.check_gpu(from)?;
-            self.check_gpu(to)?;
-            let path = self.migration_route(from, to)?;
-            flows.push(PendingFlow {
-                path: path.edges,
-                bytes: bytes as f64,
-                latency: path.latency + setup_s.max(0.0),
-                cap: cap_bytes_per_s,
-                class: FlowClass::Rec,
-                deadline: self.worker_deadlines.get(&from).copied(),
-            });
-        }
-        Ok(self
-            .flows
-            .project_admission_at(now, &|id| active.iter().any(|a| a == id), slots, &flows))
     }
 
     /// SPOTLAB: patch 8. Abandon decode migration flow `id`, returning the
@@ -3268,7 +3258,15 @@ impl MemoryGraph {
         cap_bytes_per_s: Option<f64>,
     ) -> Result<(Path, Option<f64>), String> {
         let Some(proto) = protocol else {
-            return self.kv_leg_route(src, dst, KvTransferKind::Migration { setup_s: 0.0, cap_bytes_per_s });
+            return self.kv_leg_route_inner(
+                src,
+                dst,
+                KvTransferKind::Migration {
+                    setup_s: 0.0,
+                    cap_bytes_per_s,
+                },
+                false,
+            );
         };
         for n in [src, dst] {
             if !self.nics.contains_key(&n) {
@@ -3277,21 +3275,22 @@ impl MemoryGraph {
         }
         let mut path = Path::default();
         if src != dst {
-            self.nic_leg(src, Some(proto), true, &mut path)?;
+            self.nic_leg_inner(src, Some(proto), true, &mut path, false)?;
             path.edges.extend(self.core_edge);
-            self.nic_leg(dst, Some(proto), false, &mut path)?;
+            self.nic_leg_inner(dst, Some(proto), false, &mut path, false)?;
         } else {
             self.check_node_live(src)?;
         }
         Ok((path, cap_bytes_per_s))
     }
 
-    /// Route and per-leg cap of a leg from `src` to `dst` node.
-    fn kv_leg_route(
+    /// Route and per-leg cap of a multi-leg KV transfer leg from `src` to `dst` node.
+    fn kv_leg_route_inner(
         &self,
         src: usize,
         dst: usize,
         kind: KvTransferKind,
+        allow_dead: bool,
     ) -> Result<(Path, Option<f64>), String> {
         let nic_off = |n: usize| {
             format!(
@@ -3316,14 +3315,85 @@ impl MemoryGraph {
         })?;
         let mut path = Path::default();
         if src != dst {
-            self.nic_leg(src, Some(&proto), true, &mut path)?;
+            self.nic_leg_inner(src, Some(&proto), true, &mut path, allow_dead)?;
             path.edges.extend(self.core_edge);
-            self.nic_leg(dst, Some(&proto), false, &mut path)?;
-        } else {
+            self.nic_leg_inner(dst, Some(&proto), false, &mut path, allow_dead)?;
+        } else if !allow_dead {
             self.check_node_live(src)?;
         }
         path.latency += setup;
         Ok((path, cap))
+    }
+
+    /// Route and cap of a 1-leg KV transfer (`from_layers.len() == 1 && to_layers.len() == 1`).
+    /// Uses node NICs when configured (matching `kv_leg_route_inner`), and falls back to the
+    /// template/core route when `handoff_protocol = "off"` or on intra-node / bare graphs.
+    fn kv_single_leg_route(
+        &self,
+        from: WorkerId,
+        to: WorkerId,
+        kind: KvTransferKind,
+        allow_dead: bool,
+    ) -> Result<(Path, Option<f64>), String> {
+        match kind {
+            KvTransferKind::Handoff => {
+                let path = if let Some(p) = self.handoff_paths.get(&(from, to)) {
+                    p.clone()
+                } else {
+                    let via = self.nic_protocol_between(from, to, |n| n.handoff_protocol.clone());
+                    self.route_between_inner(from, to, via, allow_dead)?
+                };
+                let cap = self
+                    .handoff_via_nics(from, to)
+                    .then(|| self.nics.get(&self.node_of[from]))
+                    .flatten()
+                    .and_then(|n| n.handoff_flow_cap);
+                Ok((path, cap))
+            }
+            KvTransferKind::Migration { setup_s, cap_bytes_per_s } => {
+                let mut path = self.migration_route(from, to, allow_dead)?;
+                path.latency += setup_s.max(0.0);
+                Ok((path, cap_bytes_per_s))
+            }
+        }
+    }
+
+    fn plan_single_kv_transfer(
+        &self,
+        id: &str,
+        spec: &KvTransferSpec<'_>,
+        allow_dead: bool,
+    ) -> Result<(KvLeg, Path, Option<f64>), String> {
+        self.check_gpu_inner(spec.from, allow_dead)?;
+        self.check_gpu_inner(spec.to, allow_dead)?;
+        let (sn, dn) = (self.kv_member_count(spec.from), self.kv_member_count(spec.to));
+        if sn != 1 || dn != 1 {
+            return Err(format!(
+                "KV transfer {id}: worker {} has {sn} members for 1 layer counts, worker {} has {dn} for 1",
+                spec.from, spec.to
+            ));
+        }
+        let (fl, tl) = (spec.from_layers[0], spec.to_layers[0]);
+        if fl == 0 || tl == 0 {
+            return Err("KV transfer plan: every member must own at least one layer".into());
+        }
+        if fl != tl {
+            return Err(format!(
+                "KV transfer plan: source owns {fl} layers, destination {tl}"
+            ));
+        }
+        let (path, cap) = self.kv_single_leg_route(spec.from, spec.to, spec.kind, allow_dead)?;
+        let leg = KvLeg {
+            id: id.to_string(),
+            src_slot: 0,
+            dst_slot: 0,
+            src_node: self.node_of[spec.from],
+            dst_node: self.node_of[spec.to],
+            layers: fl,
+            bytes: spec.bytes,
+            moved: 0,
+        };
+        Ok((leg, path, cap))
     }
 
     /// The legs of `spec` as logical transfer `id`, with their routes and
@@ -3333,8 +3403,20 @@ impl MemoryGraph {
         id: &str,
         spec: &KvTransferSpec<'_>,
     ) -> Result<Vec<(KvLeg, Path, Option<f64>)>, String> {
-        self.check_gpu(spec.from)?;
-        self.check_gpu(spec.to)?;
+        self.plan_kv_transfer_inner(id, spec, false)
+    }
+
+    fn plan_kv_transfer_inner(
+        &self,
+        id: &str,
+        spec: &KvTransferSpec<'_>,
+        allow_dead: bool,
+    ) -> Result<Vec<(KvLeg, Path, Option<f64>)>, String> {
+        if spec.from_layers.len() == 1 && spec.to_layers.len() == 1 {
+            return Ok(vec![self.plan_single_kv_transfer(id, spec, allow_dead)?]);
+        }
+        self.check_gpu_inner(spec.from, allow_dead)?;
+        self.check_gpu_inner(spec.to, allow_dead)?;
         let (sn, dn) = (self.kv_member_nodes(spec.from), self.kv_member_nodes(spec.to));
         if sn.len() != spec.from_layers.len() || dn.len() != spec.to_layers.len() {
             return Err(format!(
@@ -3350,7 +3432,7 @@ impl MemoryGraph {
         layer_leg_plan(spec.from_layers, spec.to_layers, spec.bytes)?
             .into_iter()
             .map(|(i, j, layers, bytes)| {
-                let (path, cap) = self.kv_leg_route(sn[i], dn[j], spec.kind)?;
+                let (path, cap) = self.kv_leg_route_inner(sn[i], dn[j], spec.kind, allow_dead)?;
                 Ok((
                     KvLeg {
                         id: kv_leg_id(id, i, j),
@@ -3372,6 +3454,10 @@ impl MemoryGraph {
     /// Start logical KV transfer `id` of `spec` now; returns its legs. An id
     /// already in flight (or completed and uncollected) is an error, as is
     /// a leg with no route; nothing is submitted then.
+    ///
+    /// Fast path: when `from_layers.len() == 1 && to_layers.len() == 1`,
+    /// submits one flow directly under `id` (no `@0>0` leg allocation, no
+    /// `kv_leg_parent` entry, no `group_alone_s` scratch clone).
     pub fn submit_kv_transfer(
         &mut self,
         id: &str,
@@ -3380,10 +3466,50 @@ impl MemoryGraph {
     ) -> Result<Vec<KvLeg>, String> {
         let owner = spec.kind.owner();
         if self.kv_transfers.contains_key(id)
+            || self.kv_single.contains_key(id)
             || self.kv_done.get(&owner).is_some_and(|s| s.contains(id))
-            || self.flows.contains(id)
+            || self.flows.id_taken(id, owner)
         {
             return Err(format!("KV transfer {id} is already in flight"));
+        }
+        if let KvTransferKind::Migration { cap_bytes_per_s: Some(c), .. } = spec.kind {
+            if !(c > 0.0) {
+                return Err(format!("KV transfer {id}: rate cap must be > 0"));
+            }
+        }
+        // Fast path for 1-leg transfers (`W = 1` P/D and migration hot path).
+        if spec.from_layers.len() == 1 && spec.to_layers.len() == 1 {
+            let (leg, path, cap) = self.plan_single_kv_transfer(id, spec, false)?;
+            if leg.bytes > 0 && cap.is_some_and(|c| !(c > 0.0)) {
+                return Err(format!(
+                    "KV transfer {id}: leg {}: rate cap must be > 0",
+                    leg.id
+                ));
+            }
+            if leg.bytes == 0 {
+                self.kv_ended_legs.insert(id.to_string(), vec![leg.clone()]);
+                self.kv_done.entry(owner).or_default().insert(id.to_string());
+            } else {
+                self.flows.try_submit_capped(
+                    id.to_string(),
+                    owner,
+                    path.edges,
+                    leg.bytes,
+                    path.latency,
+                    cap,
+                    now,
+                )?;
+                let deadline = self.worker_deadlines.get(&spec.from).copied();
+                self.flows.tag(id, Some(spec.from), deadline);
+                self.kv_single.insert(
+                    id.to_string(),
+                    KvSingle {
+                        from: spec.from,
+                        leg: leg.clone(),
+                    },
+                );
+            }
+            return Ok(vec![leg]);
         }
         let plan = self.plan_kv_transfer(id, spec)?;
         let alone_s = self.flows.group_alone_s(
@@ -3400,11 +3526,6 @@ impl MemoryGraph {
                 })
                 .collect::<Vec<_>>(),
         );
-        if let KvTransferKind::Migration { cap_bytes_per_s: Some(c), .. } = spec.kind {
-            if !(c > 0.0) {
-                return Err(format!("KV transfer {id}: rate cap must be > 0"));
-            }
-        }
         // Validate every leg before submitting any (review): a refused leg
         // leaves nothing behind.
         if let Some((leg, _, _)) = plan
@@ -3452,20 +3573,29 @@ impl MemoryGraph {
         Ok(legs)
     }
 
-    /// Whether `id` is a layer-sliced transfer in flight or completed and
-    /// not yet collected.
+    /// Whether `id` is a KV transfer in flight or completed and not yet
+    /// collected.
     pub fn is_kv_transfer(&self, id: &str) -> bool {
-        self.kv_transfers.contains_key(id) || self.kv_done.values().any(|s| s.contains(id))
+        self.kv_transfers.contains_key(id)
+            || self.kv_single.contains_key(id)
+            || self.kv_done.values().any(|s| s.contains(id))
     }
 
     /// Fold leg completions `done` (from [`Flows::advance`]) into their
-    /// logical transfers: a leg's own completion is withdrawn; the transfer's
-    /// is queued at its last leg.
+    /// logical transfers: single-leg transfers record their moved bytes and
+    /// leave their completion/stat directly on `Flows`; multi-leg transfers
+    /// withdraw individual leg completions and queue the logical id at the
+    /// last leg.
     fn absorb_kv_legs(&mut self, done: &[(Owner, String)]) {
-        if self.kv_leg_parent.is_empty() {
+        if self.kv_single.is_empty() && self.kv_leg_parent.is_empty() {
             return;
         }
         for (owner, leg) in done {
+            if let Some(mut single) = self.kv_single.remove(leg) {
+                single.leg.moved = single.leg.bytes;
+                self.kv_ended_legs.insert(leg.clone(), vec![single.leg]);
+                continue;
+            }
             let Some(id) = self.kv_leg_parent.remove(leg) else {
                 continue;
             };
@@ -3500,11 +3630,18 @@ impl MemoryGraph {
         }
     }
 
-    /// Abandon logical KV transfer `id`: cancel its legs still moving.
+    /// Abandon logical KV transfer `id`: cancel its leg(s) still moving.
     /// Returns its legs with the bytes each moved (completed legs whole);
-    /// `None` when `id` is not a layer-sliced transfer in flight. The legs
-    /// stay readable with [`Self::take_kv_legs`] until collected.
+    /// `None` when `id` is not a KV transfer in flight or uncollected. The
+    /// legs stay readable with [`Self::take_kv_legs`] until collected.
     pub fn cancel_kv_transfer(&mut self, id: &str) -> Option<Vec<KvLeg>> {
+        if let Some(mut single) = self.kv_single.remove(id) {
+            let left = self.flows.cancel_remaining(id).unwrap_or(0.0);
+            single.leg.moved = single.leg.bytes.saturating_sub(left.round() as u64);
+            let legs = vec![single.leg];
+            self.kv_ended_legs.insert(id.to_string(), legs.clone());
+            return Some(legs);
+        }
         if let Some(mut t) = self.kv_transfers.remove(id) {
             for k in std::mem::take(&mut t.left) {
                 let leg = &mut t.legs[k];
@@ -3520,6 +3657,12 @@ impl MemoryGraph {
                 self.kv_stats.remove(id);
                 return self.kv_ended_legs.get(id).cloned();
             }
+        }
+        if self.flows.take_completion(Owner::Handoff, id)
+            || self.flows.take_completion(Owner::Migration, id)
+        {
+            self.flows.take_flow_stat(id);
+            return self.kv_ended_legs.get(id).cloned();
         }
         None
     }
@@ -3542,20 +3685,47 @@ impl MemoryGraph {
     /// together and share every edge with each other and the flows in
     /// flight, which run forward with no other arrivals
     /// ([`Flows::project_group_admission_at`]); done at its last leg. Zero
-    /// for a transfer with no bytes.
+    /// for a transfer with no bytes. Read-only: survives [`Self::end_node`]
+    /// using the retained NIC edges.
     pub fn estimate_kv_transfer(&self, spec: &KvTransferSpec<'_>) -> Result<f64, String> {
-        let legs = self.kv_pending_legs(spec)?;
+        if spec.from_layers.len() == 1 && spec.to_layers.len() == 1 {
+            let (leg, path, cap) = self.plan_single_kv_transfer("estimate", spec, true)?;
+            if leg.bytes == 0 {
+                return Ok(0.0);
+            }
+            let pending = PendingFlow {
+                path: path.edges,
+                bytes: leg.bytes as f64,
+                latency: path.latency,
+                cap,
+                class: spec.kind.class(),
+                deadline: self.worker_deadlines.get(&spec.from).copied(),
+            };
+            let a = self.flows.project_admission(&|_| false, usize::MAX, &[pending])[0];
+            return Ok(if a.end.is_finite() {
+                a.end - self.flows.now()
+            } else {
+                f64::INFINITY
+            });
+        }
+        let legs = self.kv_pending_legs(spec, true)?;
         if legs.is_empty() {
             return Ok(0.0);
         }
-        let a = self.flows.project_group_admission_at(self.flows.now(), &|_| None, usize::MAX, &[legs])[0];
+        let a = self
+            .flows
+            .project_group_admission_at(self.flows.now(), &|_| None, usize::MAX, &[legs])[0];
         Ok(if a.end.is_finite() { a.end - self.flows.now() } else { f64::INFINITY })
     }
 
-    fn kv_pending_legs(&self, spec: &KvTransferSpec<'_>) -> Result<Vec<PendingFlow>, String> {
+    fn kv_pending_legs(
+        &self,
+        spec: &KvTransferSpec<'_>,
+        allow_dead: bool,
+    ) -> Result<Vec<PendingFlow>, String> {
         let deadline = self.worker_deadlines.get(&spec.from).copied();
         Ok(self
-            .plan_kv_transfer("estimate", spec)?
+            .plan_kv_transfer_inner("estimate", spec, allow_dead)?
             .into_iter()
             .filter(|(leg, _, _)| leg.bytes > 0)
             .map(|(leg, path, cap)| PendingFlow {
@@ -3569,12 +3739,11 @@ impl MemoryGraph {
             .collect())
     }
 
-    /// Projected admission of migration copies through a source queue of
-    /// `slots` slots ([`Self::project_migration_queue`] for layer-sliced
-    /// transfers): the in-flight logical transfers `active` (ids of
-    /// layer-sliced transfers or single flows) hold a slot each until their
-    /// last leg completes; each of `pending`, in order, enters as one group
-    /// once a slot frees. Requested at `now`.
+    /// Projected admission of KV copies through a source queue of `slots`
+    /// slots: the in-flight logical transfers `active` hold a slot each until
+    /// their last leg completes; each of `pending`, in order, enters as one
+    /// group once a slot frees. Requested at `now`. Read-only: survives
+    /// [`Self::end_node`] using the retained NIC edges.
     pub fn project_kv_queue(
         &self,
         active: &[String],
@@ -3582,9 +3751,31 @@ impl MemoryGraph {
         pending: &[KvTransferSpec<'_>],
         now: f64,
     ) -> Result<Vec<Admitted>, String> {
+        // Fast path when every active and pending transfer is a non-zero 1-leg flow.
+        if self.kv_leg_parent.is_empty()
+            && pending
+                .iter()
+                .all(|s| s.from_layers.len() == 1 && s.to_layers.len() == 1 && s.bytes > 0)
+        {
+            let mut flows = Vec::with_capacity(pending.len());
+            for s in pending {
+                let (leg, path, cap) = self.plan_single_kv_transfer("estimate", s, true)?;
+                flows.push(PendingFlow {
+                    path: path.edges,
+                    bytes: leg.bytes as f64,
+                    latency: path.latency,
+                    cap,
+                    class: s.kind.class(),
+                    deadline: self.worker_deadlines.get(&s.from).copied(),
+                });
+            }
+            return Ok(self
+                .flows
+                .project_admission_at(now, &|id| active.iter().any(|a| a == id), slots, &flows));
+        }
         let groups = pending
             .iter()
-            .map(|s| self.kv_pending_legs(s))
+            .map(|s| self.kv_pending_legs(s, true))
             .collect::<Result<Vec<_>, String>>()?;
         let key_of = |flow: &str| -> Option<u64> {
             let logical = self.kv_leg_parent.get(flow).map(String::as_str).unwrap_or(flow);
@@ -3596,7 +3787,10 @@ impl MemoryGraph {
 
     /// The deadline-tagged source of in-flight transfer `id`'s legs.
     pub fn kv_transfer_source(&self, id: &str) -> Option<WorkerId> {
-        self.kv_transfers.get(id).map(|t| t.from)
+        self.kv_transfers
+            .get(id)
+            .map(|t| t.from)
+            .or_else(|| self.kv_single.get(id).map(|s| s.from))
     }
 }
 
@@ -4179,8 +4373,15 @@ bandwidth = 900
         template.gpus_per_node = Some(2);
         let mut g = build10(&[], None).unwrap();
         let nic = template.nic.as_ref().unwrap();
-        let first = g.add_nic_node(nic);
-        let second = g.add_nic_node(nic);
+        // Bare NIC nodes (no pool entry), as an external reservation leaves them.
+        let nic_node = |g: &mut MemoryGraph| {
+            let node = g.next_node();
+            g.ensure_nic(node, nic);
+            g.has_reserved_nodes = true;
+            node
+        };
+        let first = nic_node(&mut g);
+        let second = nic_node(&mut g);
         c.hardware.memory = Some(template);
 
         let fresh = g.next_node();
@@ -4208,18 +4409,18 @@ bandwidth = 900
         pp.num_workers = 1;
         let mut runtime = build(&pp);
         let nic = pp.hardware.memory.as_ref().unwrap().nic.as_ref().unwrap();
-        let a = runtime.reserve_pp_node(1, nic);
-        let b = runtime.reserve_pp_node(1, nic);
+        let a = runtime.reserve_stage_node(1, nic);
+        let b = runtime.reserve_stage_node(1, nic);
         assert_eq!(bandwidth(&runtime), 30.0);
-        let worker = runtime.attach_pp_worker(&pp, &[a, b]);
+        let worker = runtime.attach_hbm_worker_unchecked(&pp, &[a, b]);
         assert_eq!(bandwidth(&warm), 50.0);
         assert_eq!(bandwidth(&runtime), bandwidth(&warm));
 
         runtime.retire_worker(worker);
-        runtime.end_pp_node(b).unwrap();
+        runtime.end_node(b).unwrap();
         assert_eq!(bandwidth(&runtime), 40.0);
-        let c = runtime.reserve_pp_node(1, nic);
-        runtime.attach_pp_worker(&pp, &[a, c]);
+        let c = runtime.reserve_stage_node(1, nic);
+        runtime.attach_hbm_worker_unchecked(&pp, &[a, c]);
         assert_eq!(bandwidth(&runtime), bandwidth(&warm));
     }
 
@@ -4856,44 +5057,76 @@ bandwidth = 900
         let path = g.handoff_path(0, 1).unwrap();
         // gpu0 → network (nic), core, network → gpu1 (nic).
         assert_eq!(path.edges.len(), 3);
-        g.submit_handoff("h", 0, 1, 20, 0.0).unwrap();
+        let handoff = |g: &mut MemoryGraph, bytes| {
+            let spec = KvTransferSpec {
+                from: 0,
+                from_layers: &[1],
+                to: 1,
+                to_layers: &[1],
+                bytes,
+                kind: KvTransferKind::Handoff,
+            };
+            g.submit_kv_transfer("h", &spec, 0.0).unwrap();
+        };
+        handoff(&mut g, 20);
         assert!(close(g.estimate_remaining("h"), 10.0));
         // Without a core the NIC binds at 3.
         let mut g2 = build10(&[&p, &d], None).unwrap();
-        g2.submit_handoff("h", 0, 1, 30, 0.0).unwrap();
+        handoff(&mut g2, 30);
         assert!(close(g2.estimate_remaining("h"), 10.0));
         // Hardware without any network link: the core alone.
         let mut bare = cluster(&[], 1, 1, 4);
         bare.hardware.memory = None;
         let mut g3 = build10(&[&bare, &bare], Some(4.0)).unwrap();
         assert_eq!(g3.handoff_path(0, 1).unwrap().edges.len(), 1);
-        g3.submit_handoff("h", 0, 1, 40, 0.0).unwrap();
+        handoff(&mut g3, 40);
         assert!(close(g3.estimate_remaining("h"), 10.0));
         // And neither: an error.
         let mut g4 = build10(&[&bare, &bare], None).unwrap();
         assert!(g4.handoff_path(0, 1).is_err());
     }
 
-    /// Round-2 review: a prospective hand-off is priced as the `handoff`
-    /// flow it would be, not as a `rec` (migration) flow: under strict
-    /// priority a rec flow waits behind an in-flight hand-off, a hand-off
-    /// shares with it.
+    /// Round-2 review & convergence WP3: a prospective hand-off is priced as
+    /// the `handoff` flow it would be, not as a `rec` (migration) flow: under
+    /// strict priority a hand-off shares with an in-flight hand-off (20 s),
+    /// while a projected migration waits behind it (500 s + 10 s = 510 s).
     #[test]
     fn estimate_handoff_prices_the_handoff_class() {
         let p = cluster(&[], 1, 1, 4);
         let d = cluster(&[], 1, 1, 4);
         let mut g = build10(&[&p, &d], Some(2.0)).unwrap();
-        // Idle: the core binds at 2 → 20 bytes in 10 s, as submit_handoff would take.
-        assert!(close(g.estimate_handoff(0, 1, 20).unwrap(), 10.0));
-        g.submit_handoff("h", 0, 1, 1000, 0.0).unwrap();
+        let ho = |from, to, bytes| KvTransferSpec {
+            from,
+            from_layers: &[1],
+            to,
+            to_layers: &[1],
+            bytes,
+            kind: KvTransferKind::Handoff,
+        };
+        let mig = |from, to, bytes| KvTransferSpec {
+            from,
+            from_layers: &[1],
+            to,
+            to_layers: &[1],
+            bytes,
+            kind: KvTransferKind::Migration {
+                setup_s: 0.0,
+                cap_bytes_per_s: None,
+            },
+        };
+        // Idle: the core binds at 2 → 20 bytes in 10 s, as submit_kv_transfer would take.
+        assert!(close(g.estimate_kv_transfer(&ho(0, 1, 20)).unwrap(), 10.0));
+        g.submit_kv_transfer("h", &ho(0, 1, 1000), 0.0).unwrap();
         g.set_sharing(SharingPolicy {
             mode: super::super::flows::SharingMode::StrictPriority,
             ..SharingPolicy::default()
         })
         .unwrap();
-        assert!(g.estimate_handoff(0, 1, 20).unwrap().is_finite());
-        assert_eq!(g.estimate_migration(0, 1, 20, None, None).unwrap(), f64::INFINITY);
-        assert!(g.estimate_handoff(0, 7, 20).is_err());
+        // Hand-off shares the 2 B/s core with `h` → 20 B at 1 B/s = 20 s.
+        assert!(close(g.estimate_kv_transfer(&ho(0, 1, 20)).unwrap(), 20.0));
+        // Migration waits behind `h` (500 s) then takes 10 s → 510 s.
+        assert!(close(g.estimate_kv_transfer(&mig(0, 1, 20)).unwrap(), 510.0));
+        assert!(g.estimate_kv_transfer(&ho(0, 7, 20)).is_err());
     }
 
     /// Round 3, M4: under `edf_within_class` a new hand-off sorts behind the
@@ -4904,13 +5137,21 @@ bandwidth = 900
         let p = cluster(&[], 1, 1, 4);
         let d = cluster(&[], 1, 1, 4);
         let mut g = build10(&[&p, &d], Some(2.0)).unwrap();
-        g.submit_handoff("h", 0, 1, 1000, 0.0).unwrap();
+        let ho = |bytes| KvTransferSpec {
+            from: 0,
+            from_layers: &[1],
+            to: 1,
+            to_layers: &[1],
+            bytes,
+            kind: KvTransferKind::Handoff,
+        };
+        g.submit_kv_transfer("h", &ho(1000), 0.0).unwrap();
         g.set_sharing(SharingPolicy {
             mode: super::super::flows::SharingMode::EdfWithinClass,
             ..SharingPolicy::default()
         })
         .unwrap();
-        let t = g.estimate_handoff(0, 1, 20).unwrap();
+        let t = g.estimate_kv_transfer(&ho(20)).unwrap();
         assert!(close(t, 510.0), "{t}");
     }
 
@@ -4923,10 +5164,24 @@ bandwidth = 900
         let p = cluster(&[], 1, 1, 4);
         let d = cluster(&[], 1, 1, 4);
         let mut g = build10(&[&p, &d], Some(2.0)).unwrap();
-        let q = |g: &MemoryGraph, active: &[String]| g.project_migration_queue(active, 1, &[(0, 1, 20)], 0.0, None, g.flows.now()).unwrap()[0];
+        let mig = |from, to, bytes| KvTransferSpec {
+            from,
+            from_layers: &[1],
+            to,
+            to_layers: &[1],
+            bytes,
+            kind: KvTransferKind::Migration {
+                setup_s: 0.0,
+                cap_bytes_per_s: None,
+            },
+        };
+        let q = |g: &MemoryGraph, active: &[String]| {
+            g.project_kv_queue(active, 1, &[mig(0, 1, 20)], g.flows.now())
+                .unwrap()[0]
+        };
         let a = q(&g, &[]);
         assert!(close(a.enter, 0.0) && close(a.end, 10.0), "idle: {a:?}");
-        g.submit_migration("m1", 0, 1, 20, 0.0, None, 0.0).unwrap();
+        g.submit_kv_transfer("m1", &mig(0, 1, 20), 0.0).unwrap();
         let done = g.project_node_migrations(0).unwrap();
         assert_eq!(done.len(), 1);
         assert!(close(done[0].1, 10.0), "{done:?}");
@@ -4936,15 +5191,319 @@ bandwidth = 900
         // Not one of the queue's: it shares the path from now.
         let a = q(&g, &[]);
         assert!(close(a.enter, 0.0) && close(a.end, 20.0), "beside m1: {a:?}");
-        g.submit_handoff("h", 0, 1, 4, 0.0).unwrap();
+        g.submit_kv_transfer(
+            "h",
+            &KvTransferSpec {
+                from: 0,
+                from_layers: &[1],
+                to: 1,
+                to_layers: &[1],
+                bytes: 4,
+                kind: KvTransferKind::Handoff,
+            },
+            0.0,
+        )
+        .unwrap();
         g.set_sharing(SharingPolicy {
             mode: super::super::flows::SharingMode::StrictPriority,
             ..SharingPolicy::default()
         })
         .unwrap();
-        assert_eq!(g.estimate_migration(0, 1, 20, None, None).unwrap(), f64::INFINITY);
+        // Projected behind the 2 s hand-off and sharing with m1 (20 s): 22 s.
+        assert!(close(g.estimate_kv_transfer(&mig(0, 1, 20)).unwrap(), 22.0));
         let a = q(&g, &m1);
         assert!(close(a.enter, 12.0) && close(a.end, 22.0), "behind the hand-off (2 s) and m1: {a:?}");
-        assert!(g.project_migration_queue(&m1, 1, &[(0, 7, 20)], 0.0, None, 0.0).is_err());
+        assert!(g.project_kv_queue(&m1, 1, &[mig(0, 7, 20)], 0.0).is_err());
+    }
+
+    fn nic_cluster_spec(gpus_per_node: u32, tp: u32, nic_bw: f64, proto_bw: f64) -> ClusterSpec {
+        let mut c = cluster(&[], 1, tp, gpus_per_node);
+        let mut template: MemoryTemplate = toml::from_str(&format!(
+            "[nic]\nbandwidth = {nic_bw}\nhandoff_protocol = \"ip\"\n\
+             [nic.protocols]\nip = {proto_bw}\n"
+        ))
+        .unwrap();
+        template.gpus_per_node = Some(gpus_per_node);
+        template.validate().unwrap();
+        c.hardware.memory = Some(template);
+        c
+    }
+
+    /// WP3: one-leg fast path vs multi-leg parity for submit, estimate,
+    /// project, cancel, stats, and legs under shared decoder ingress contention.
+    #[test]
+    fn kv_transfer_one_leg_vs_multi_leg_parity() {
+        // Two graphs with the same 100 B/s decoder NIC ingress bottleneck:
+        // - `one`: 1-leg prefill worker 0 ([8]) -> decode worker 1 ([8])
+        // - `two`: 2-leg PP prefill worker 0 ([5, 3]) -> decode worker 1 ([8])
+        let p1 = nic_cluster_spec(1, 1, 100.0, 100.0);
+        let d1 = nic_cluster_spec(1, 1, 100.0, 100.0);
+        let mut one = MemoryGraph::build_with_pp(
+            &[(&p1, None), (&d1, None)],
+            1,
+            Arc::new(|t| 10 * t as u64),
+            None,
+        )
+        .unwrap();
+        let mut two = MemoryGraph::build_with_pp(
+            &[(&p1, Some(2)), (&d1, None)],
+            1,
+            Arc::new(|t| 10 * t as u64),
+            None,
+        )
+        .unwrap();
+
+        // Add identical background traffic on the decoder's ingress (node 1 in `one`, node 2 in `two`).
+        let bg1 = one.path_via(&Endpoint::Network, &Endpoint::Node(one.node_of(1)), Some("ip")).unwrap();
+        one.submit_external("wl:bg", bg1, 1_000_000, None, 0.0).unwrap();
+        let bg2 = two.path_via(&Endpoint::Network, &Endpoint::Node(two.node_of(1)), Some("ip")).unwrap();
+        two.submit_external("wl:bg", bg2, 1_000_000, None, 0.0).unwrap();
+
+        let fl1 = [8u32];
+        let fl2 = [5u32, 3];
+        let tl = [8u32];
+        let kind_ho = KvTransferKind::Handoff;
+        let kind_mig = KvTransferKind::Migration {
+            setup_s: 0.25,
+            cap_bytes_per_s: None,
+        };
+        let s1 = |bytes, kind| KvTransferSpec { from: 0, from_layers: &fl1, to: 1, to_layers: &tl, bytes, kind };
+        let s2 = |bytes, kind| KvTransferSpec { from: 0, from_layers: &fl2, to: 1, to_layers: &tl, bytes, kind };
+
+        // 1. Zero-byte and non-zero estimate parity (handoff & migration).
+        assert_eq!(one.estimate_kv_transfer(&s1(0, kind_ho)).unwrap(), 0.0);
+        assert_eq!(two.estimate_kv_transfer(&s2(0, kind_ho)).unwrap(), 0.0);
+        let e1_ho = one.estimate_kv_transfer(&s1(800, kind_ho)).unwrap();
+        let e2_ho = two.estimate_kv_transfer(&s2(800, kind_ho)).unwrap();
+        // With bg on decoder ingress:
+        // - 1-leg shares 100 B/s with bg (1:1 -> 50 B/s -> 16 s).
+        // - 2-leg has two legs sharing 100 B/s with bg (1:1:1 -> 33.3 B/s each until the
+        //   300 B leg finishes at 9 s, then 500-300=200 B left at 50 B/s -> 4 s -> 13 s).
+        // So test parity on an IDLE decoder ingress (no bg) for exact numerical equality,
+        // and test parity of 1-leg fast path vs 1-leg through multi-leg path on both!
+        assert!(e1_ho.is_finite() && e2_ho.is_finite());
+
+        // Exact idle-network parity between 1-leg ([8]->[8]) and 2-leg ([5,3]->[8]):
+        let mut idle1 = MemoryGraph::build_with_pp(
+            &[(&p1, None), (&d1, None)],
+            1,
+            Arc::new(|t| 10 * t as u64),
+            None,
+        )
+        .unwrap();
+        let mut idle2 = MemoryGraph::build_with_pp(
+            &[(&p1, Some(2)), (&d1, None)],
+            1,
+            Arc::new(|t| 10 * t as u64),
+            None,
+        )
+        .unwrap();
+
+        for kind in [kind_ho, kind_mig] {
+            let est1 = idle1.estimate_kv_transfer(&s1(800, kind)).unwrap();
+            let est2 = idle2.estimate_kv_transfer(&s2(800, kind)).unwrap();
+            assert!(close(est1, est2), "estimate parity for {kind:?}: {est1} vs {est2}");
+        }
+
+        // Submit + project parity (including queued 0-byte and second transfer).
+        let legs1 = idle1.submit_kv_transfer("t1", &s1(800, kind_mig), 0.0).unwrap();
+        let legs2 = idle2.submit_kv_transfer("t1", &s2(800, kind_mig), 0.0).unwrap();
+        assert_eq!(legs1.len(), 1);
+        assert_eq!(legs1[0].id, "t1", "1-leg fast path uses logical id directly");
+        assert_eq!(legs2.len(), 2);
+        assert_eq!(legs1.iter().map(|l| l.bytes).sum::<u64>(), 800);
+        assert_eq!(legs2.iter().map(|l| l.bytes).sum::<u64>(), 800);
+        assert!(idle1.is_kv_transfer("t1") && idle2.is_kv_transfer("t1"));
+        assert_eq!(idle1.kv_transfer_source("t1"), Some(0));
+        assert_eq!(idle2.kv_transfer_source("t1"), Some(0));
+
+        let active = vec!["t1".to_string()];
+        let q1 = idle1.project_kv_queue(&active, 1, &[s1(0, kind_mig), s1(400, kind_mig)], 0.0).unwrap();
+        let q2 = idle2.project_kv_queue(&active, 1, &[s2(0, kind_mig), s2(400, kind_mig)], 0.0).unwrap();
+        assert_eq!(q1.len(), 2);
+        assert_eq!(q2.len(), 2);
+        for i in 0..2 {
+            assert!(close(q1[i].enter, q2[i].enter), "enter[{i}]: {:?} vs {:?}", q1[i], q2[i]);
+            assert!(close(q1[i].end, q2[i].end), "end[{i}]: {:?} vs {:?}", q1[i], q2[i]);
+        }
+
+        // Advance both to completion and check completion time, stat, and legs parity.
+        let run_done = |g: &mut MemoryGraph, owner: Owner, id: &str, start_t: f64| -> f64 {
+            let mut t = start_t;
+            loop {
+                t += g.next_completion_delay().unwrap();
+                g.advance(t);
+                if let Some(done) = g.take_completed(owner) {
+                    assert_eq!(done.into_iter().collect::<Vec<_>>(), vec![id.to_string()]);
+                    return t;
+                }
+            }
+        };
+        let t1 = run_done(&mut idle1, Owner::Migration, "t1", 0.0);
+        let t2 = run_done(&mut idle2, Owner::Migration, "t1", 0.0);
+        assert!(close(t1, t2), "completion parity: {t1} vs {t2}");
+        assert!(close(t1, 8.25), "800 B at 100 B/s + 0.25 s setup = 8.25 s, got {t1}");
+        // Flows only records FlowStat for External and Handoff owners.
+        assert!(idle1.take_transfer_stat("t1").is_none());
+        assert!(idle2.take_transfer_stat("t1").is_none());
+        let done_legs1 = idle1.take_kv_legs("t1").unwrap();
+        let done_legs2 = idle2.take_kv_legs("t1").unwrap();
+        assert_eq!(done_legs1.iter().map(|l| l.moved).sum::<u64>(), 800);
+        assert_eq!(done_legs2.iter().map(|l| l.moved).sum::<u64>(), 800);
+
+        // Handoff completion + FlowStat + legs parity.
+        idle1.submit_kv_transfer("h1", &s1(800, kind_ho), t1).unwrap();
+        idle2.submit_kv_transfer("h1", &s2(800, kind_ho), t2).unwrap();
+        let ht1 = run_done(&mut idle1, Owner::Handoff, "h1", t1);
+        let ht2 = run_done(&mut idle2, Owner::Handoff, "h1", t2);
+        assert!(close(ht1, ht2), "handoff completion parity: {ht1} vs {ht2}");
+        assert!(close(ht1 - t1, 8.0), "800 B at 100 B/s = 8.0 s, got {}", ht1 - t1);
+        let st1 = idle1.take_transfer_stat("h1").unwrap();
+        let st2 = idle2.take_transfer_stat("h1").unwrap();
+        assert!(close(st1.completed_at, st2.completed_at));
+        assert!(close(st1.alone_s, st2.alone_s));
+        assert!(close(st1.slowdown, 1.0) && close(st2.slowdown, 1.0));
+        let hlegs1 = idle1.take_kv_legs("h1").unwrap();
+        let hlegs2 = idle2.take_kv_legs("h1").unwrap();
+        assert_eq!(hlegs1.iter().map(|l| l.moved).sum::<u64>(), 800);
+        assert_eq!(hlegs2.iter().map(|l| l.moved).sum::<u64>(), 800);
+
+        // Mid-transfer cancel parity: after 4.25 s (4.0 s flowing after 0.25 s setup -> 400 B moved).
+        idle1.submit_kv_transfer("c1", &s1(800, kind_mig), ht1).unwrap();
+        idle2.submit_kv_transfer("c1", &s2(800, kind_mig), ht2).unwrap();
+        idle1.advance(ht1 + 4.25);
+        idle2.advance(ht2 + 4.25);
+        let c1 = idle1.cancel_kv_transfer("c1").unwrap();
+        let c2 = idle2.cancel_kv_transfer("c1").unwrap();
+        let moved1: u64 = c1.iter().map(|l| l.moved).sum();
+        let moved2: u64 = c2.iter().map(|l| l.moved).sum();
+        assert_eq!(moved1, 400);
+        assert_eq!(moved2, 400);
+        assert_eq!(idle1.take_kv_legs("c1").unwrap(), c1);
+        assert_eq!(idle2.take_kv_legs("c1").unwrap(), c2);
+    }
+
+    /// WP3: `k` packed width-1 workers share one physical instance node;
+    /// capacity is enforced, retired slots can be reused, and `end_node`
+    /// succeeds only after all `k` workers are retired.
+    #[test]
+    fn packed_k_workers_on_one_node() {
+        let c = nic_cluster_spec(8, 2, 100.0, 100.0); // k = 8 / 2 = 4 workers per node
+        let nic = c.hardware.memory.as_ref().unwrap().nic.as_ref().unwrap().clone();
+        let mut g = MemoryGraph::build(&[], 1, Arc::new(|t| 10 * t as u64), None).unwrap();
+        let node = g.reserve_node(0, &nic);
+        assert_eq!(g.node_live(node), Some(true));
+        assert_eq!(g.node_live(node + 1), None);
+
+        // Wrong pool is rejected before mutating anything.
+        assert!(g.attach_worker(1, &c, &[node]).is_err());
+        assert_eq!(g.num_workers(), 0);
+
+        // Attach k = 4 packed workers onto the same physical node.
+        let mut ws = Vec::new();
+        for _ in 0..4 {
+            let w = g.attach_worker(0, &c, &[node]).unwrap();
+            assert_eq!(g.node_of(w), node);
+            assert_eq!(g.member_nodes(w), Some(&[node][..]));
+            ws.push(w);
+        }
+        assert_eq!(ws, vec![0, 1, 2, 3]);
+        // 5th worker exceeds the node's k = 4 slots.
+        assert!(g.attach_worker(0, &c, &[node]).is_err());
+        assert_eq!(g.num_workers(), 4);
+
+        // end_node fails while any packed worker is live.
+        assert!(g.end_node(node).is_err());
+        for &w in &ws[..3] {
+            g.retire_worker(w);
+        }
+        assert!(g.end_node(node).is_err(), "one worker still live on node");
+
+        // Freed slot can accept a replacement while node is live.
+        let repl = g.attach_worker(0, &c, &[node]).unwrap();
+        assert_eq!(g.node_of(repl), node);
+
+        // Retiring the last two live workers lets end_node succeed.
+        g.retire_worker(ws[3]);
+        g.retire_worker(repl);
+        g.end_node(node).unwrap();
+        assert_eq!(g.node_live(node), Some(false));
+        assert!(g.attach_worker(0, &c, &[node]).unwrap_err().contains("dead"));
+    }
+
+    /// WP3: `end_node` retains NIC edges for read-only estimates while
+    /// rejecting new placement, routes, flow submission, and capacity updates.
+    #[test]
+    fn end_node_survives_read_only_estimates_and_rejects_submissions() {
+        let c = nic_cluster_spec(1, 1, 100.0, 100.0);
+        let nic = c.hardware.memory.as_ref().unwrap().nic.as_ref().unwrap().clone();
+        let mut g = MemoryGraph::build(&[], 1, Arc::new(|t| 10 * t as u64), None).unwrap();
+        let n0 = g.reserve_node(0, &nic);
+        let n1 = g.reserve_node(1, &nic);
+        let w0 = g.attach_worker(0, &c, &[n0]).unwrap();
+        let w1 = g.attach_worker(1, &c, &[n1]).unwrap();
+
+        let ho = KvTransferSpec {
+            from: w0,
+            from_layers: &[1],
+            to: w1,
+            to_layers: &[1],
+            bytes: 1000,
+            kind: KvTransferKind::Handoff,
+        };
+        let mig = KvTransferSpec {
+            from: w0,
+            from_layers: &[1],
+            to: w1,
+            to_layers: &[1],
+            bytes: 1000,
+            kind: KvTransferKind::Migration {
+                setup_s: 0.5,
+                cap_bytes_per_s: None,
+            },
+        };
+
+        let cached_path = g.path(&Endpoint::Network, &Endpoint::Node(n1)).unwrap();
+        let base_node_est = g.estimate_flow(&Endpoint::Network, &Endpoint::Node(n1), 1000, None).unwrap();
+        let base_gpu_est = g.estimate_flow(&Endpoint::Network, &Endpoint::Gpu(w1), 1000, None).unwrap();
+        let base_ho_est = g.estimate_kv_transfer(&ho).unwrap();
+        let base_mig_est = g.estimate_kv_transfer(&mig).unwrap();
+        let base_proj = g.project_kv_queue(&[], 1, &[mig], 0.0).unwrap()[0];
+        let rx_total = g.nic(n1).unwrap().rx.total;
+
+        // Retire worker and end physical node n1.
+        g.retire_worker(w1);
+        g.end_node(n1).unwrap();
+        assert_eq!(g.node_live(n1), Some(false));
+
+        // Mutations and flow submissions must fail.
+        assert!(g.attach_worker(1, &c, &[n1]).is_err());
+        assert!(g.set_edge_capacity(rx_total, 50.0).is_err());
+        assert!(g.path(&Endpoint::Network, &Endpoint::Node(n1)).is_err());
+        assert!(g.path(&Endpoint::Network, &Endpoint::Gpu(w1)).is_err());
+        assert!(g.submit_external("wl:dead", cached_path, 1000, None, 0.0).is_err());
+        assert!(g.submit_kv_transfer("ho:dead", &ho, 0.0).is_err());
+        assert!(g.submit_kv_transfer("mig:dead", &mig, 0.0).is_err());
+
+        // Read-only estimates survive with the same finite nominal values.
+        assert!(close(
+            g.estimate_flow(&Endpoint::Network, &Endpoint::Node(n1), 1000, None).unwrap(),
+            base_node_est
+        ));
+        assert!(close(
+            g.estimate_flow(&Endpoint::Network, &Endpoint::Gpu(w1), 1000, None).unwrap(),
+            base_gpu_est
+        ));
+        assert!(close(g.estimate_kv_transfer(&ho).unwrap(), base_ho_est));
+        assert!(close(g.estimate_kv_transfer(&mig).unwrap(), base_mig_est));
+        let dead_proj = g.project_kv_queue(&[], 1, &[mig], 0.0).unwrap()[0];
+        assert!(close(dead_proj.enter, base_proj.enter) && close(dead_proj.end, base_proj.end));
+
+        // Unknown nodes and workers still fail read-only estimates.
+        assert!(g.estimate_flow(&Endpoint::Network, &Endpoint::Node(99), 1000, None).is_err());
+        assert!(g.estimate_flow(&Endpoint::Network, &Endpoint::Gpu(99), 1000, None).is_err());
+        let bad = KvTransferSpec { to: 99, ..ho };
+        assert!(g.estimate_kv_transfer(&bad).is_err());
+        assert!(g.project_kv_queue(&[], 1, &[bad], 0.0).is_err());
     }
 }

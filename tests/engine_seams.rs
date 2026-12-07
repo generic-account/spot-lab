@@ -823,14 +823,12 @@ fn a_prefill_pass_cut_short_by_a_kill_fails_its_hand_offs_at_once() {
     let mut e = Engine::new(Topology::from_disagg(&topo, model(), scheduler(512, false)).unwrap());
     e.submit(Request::new("a".into(), 0, 0.0, 2048, 4));
     e.submit(Request::new("b".into(), 0, 0.0, 2048, 4));
-    // Step until the prefill pass that completes both prompts is running.
-    let pass_end = loop {
-        let out = e.step().unwrap();
-        if let Some(it) = out.iteration {
-            assert_eq!(it.pool, 0);
-            break it.end_time;
-        }
-    };
+    // Step until the prefill pass that completes both prompts is running. (Moved, conv-pipe:
+    // an iteration is reported at its retirement, so the running pass is the next event.)
+    while !e.has_batches_in_flight() {
+        e.step().unwrap();
+    }
+    let pass_end = e.next_event_time().unwrap();
     let killed_at = e.current_time();
     assert!(killed_at < pass_end);
     e.kill_worker(0, WorkerId(0)).unwrap();
@@ -966,6 +964,7 @@ fn disaggregated_routers_hear_their_own_side_of_each_request() {
             dec,
             vec![
                 Call::Routed(id.clone(), w, t.prefill_done_time),
+                Call::Prefilled(id.clone(), w, t.first_token_time),
                 Call::Completed(id.clone(), w, t.completion_time),
             ]
         );
@@ -1481,7 +1480,7 @@ fn dp_ranks_verify_their_own_drafts_in_the_lockstep_step() {
             .iter()
             .map(|p| {
                 done.iter()
-                    .find(|t| t.request_id == p.request_id)
+                    .find(|t| t.request_id == *p.request_id)
                     .unwrap()
                     .worker
             })
@@ -1496,7 +1495,7 @@ fn dp_ranks_verify_their_own_drafts_in_the_lockstep_step() {
             if p.num_tokens == 4 {
                 verifies += 1;
                 advanced += p.num_output;
-                let on = done.iter().find(|t| t.request_id == p.request_id).unwrap();
+                let on = done.iter().find(|t| t.request_id == *p.request_id).unwrap();
                 drafting_ranks.insert(on.worker.unwrap());
             }
         }
@@ -1594,6 +1593,9 @@ fn killing_a_speculating_dp_replica_unwinds_its_verify_passes() {
         iterations.extend(out.iteration);
     }
     let killed_at = e.current_time();
+    // Moved (conv-pipe): a pass is reported at its retirement, so the killed verify is never
+    // reported; it is the batch in flight at the kill.
+    assert!(e.has_batches_in_flight(), "a verify pass is running at the kill");
     e.kill_worker(0, WorkerId(2)).unwrap();
     let out = e.step().unwrap();
     // SPOTLAB: patch 16 (spec). Verify widths are no longer capped by the
@@ -1607,31 +1609,22 @@ fn killing_a_speculating_dp_replica_unwinds_its_verify_passes() {
     done.extend(out.completions.iter().cloned());
     // Each failed request keeps the tokens of the passes that ended by the
     // kill, and none of the verify still running.
-    let mut unwound = 0;
     for f in &out.failed {
         let produced: u32 = iterations
             .iter()
             .filter(|it| it.end_time <= killed_at)
             .flat_map(|it| &it.progress)
-            .filter(|p| p.request_id == f.request.request_id)
+            .filter(|p| *p.request_id == *f.request.request_id)
             .map(|p| p.num_output)
             .sum();
-        let in_flight: u32 = iterations
-            .iter()
-            .filter(|it| it.end_time > killed_at)
-            .flat_map(|it| &it.progress)
-            .filter(|p| p.request_id == f.request.request_id)
-            .map(|p| p.num_output)
-            .sum();
+        assert!(iterations.iter().all(|it| it.end_time <= killed_at));
         assert_eq!(
             f.request.num_output_tokens, produced,
             "{}",
             f.request.request_id
         );
         assert!(produced > 0 && produced < 80);
-        unwound += u32::from(in_flight > 1);
     }
-    assert!(unwound > 0, "some killed verify had accepted drafts");
     for f in out.failed {
         e.submit(f.request);
     }

@@ -2,74 +2,74 @@
   "design": "docs/design/outputs.md §8 (WP G)",
   "fixtures": {
     "avail_windows": {
-      "bytes": 63415,
-      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
-      "wall_s": 0.33
+      "bytes": 63886,
+      "source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
+      "wall_s": 0.16
     },
     "dp_attention": {
-      "bytes": 60692,
-      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
-      "wall_s": 0.28
+      "bytes": 61114,
+      "source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
+      "wall_s": 0.19
     },
     "drain": {
-      "bytes": 61000,
-      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
-      "wall_s": 0.35
+      "bytes": 61371,
+      "source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
+      "wall_s": 0.16
     },
     "drain_notice": {
-      "bytes": 60302,
-      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
-      "wall_s": 0.21
+      "bytes": 60766,
+      "source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
+      "wall_s": 0.16
     },
     "event_conditioned": {
-      "bytes": 60995,
-      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
-      "wall_s": 0.38
+      "bytes": 61464,
+      "source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
+      "wall_s": 0.16
     },
     "jit_hybrid": {
-      "bytes": 62649,
-      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
-      "wall_s": 0.28
+      "bytes": 63073,
+      "source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
+      "wall_s": 0.16
     },
     "kv_preemption": {
-      "bytes": 71504,
-      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
-      "wall_s": 0.56
+      "bytes": 71962,
+      "source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
+      "wall_s": 0.34
     },
     "migrate_all_stop_and_copy": {
-      "bytes": 62745,
-      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
-      "wall_s": 0.24
+      "bytes": 63179,
+      "source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
+      "wall_s": 0.16
     },
     "migrate_all_two_phase": {
-      "bytes": 63216,
-      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
-      "wall_s": 0.32
+      "bytes": 63665,
+      "source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
+      "wall_s": 0.16
     },
     "overprovision_fallback": {
-      "bytes": 61252,
-      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
-      "wall_s": 0.38
+      "bytes": 61672,
+      "source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
+      "wall_s": 0.16
     },
     "pd": {
-      "bytes": 81657,
-      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
-      "wall_s": 0.28
+      "bytes": 73064,
+      "source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
+      "wall_s": 0.16
     },
     "replay": {
-      "bytes": 60766,
-      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
-      "wall_s": 0.26
+      "bytes": 61288,
+      "source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
+      "wall_s": 0.16
     },
     "sessions": {
-      "bytes": 39725,
-      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
-      "wall_s": 0.07
+      "bytes": 40161,
+      "source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
+      "wall_s": 0.04
     },
     "spec_decode": {
-      "bytes": 60402,
-      "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
-      "wall_s": 0.22
+      "bytes": 60867,
+      "source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
+      "wall_s": 0.14
     }
   },
   "il_patches": [
@@ -123,6 +123,6 @@
     }
   ],
   "schema": "golden.v1",
-  "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b",
+  "source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
   "timing_model": "roofline"
 }

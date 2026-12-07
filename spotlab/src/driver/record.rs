@@ -18,6 +18,7 @@ use spotlab_core::{Bill, InstanceId, LaunchPurpose, LifecycleState, Market, Path
 use super::buffer::{LReq, Status};
 use super::config::SloConfig;
 use super::instances::{EndKind, Inst};
+use super::readout::RuntimeReadout;
 use super::{Driver, InstanceEvent};
 
 /// Log2-spaced histogram, 8 sub-buckets per octave over [1e-4 s, 1e4 s), plus under/overflow
@@ -666,11 +667,11 @@ impl Driver {
             names.iter().enumerate().map(|(k, n)| (n.to_string(), f(k))).collect::<serde_json::Map<_, _>>().into()
         };
         let s = summary.as_object_mut().unwrap();
-        if !self.pp.epochs.is_empty() {
-            s.insert("pp".into(), self.pp_summary());
-        }
-        // arch §8.9: only with a detection delay.
-        if let Some(d) = self.detection_summary() {
+        // outputs.v3 (convergence.md §2(g)): every role's replica summary; detection counters
+        // whenever some role has a detection delay (arch §8.9).
+        let readout = self.readout();
+        s.insert("replicas".into(), super::outputs::replicas_summary(readout, self.p.t_end));
+        if let Some(d) = super::outputs::detection_summary(&readout.detect_stats()) {
             s.insert("detection".into(), d);
         }
         s.insert("slo_fail".into(), per_l(&|k| cats_json(&slo_fail[k])));
@@ -808,52 +809,6 @@ impl Driver {
     /// abort, and counted / SLO units by start. Summation order per period: instances by id, then
     /// flows, then migrations (the legacy daily order).
     ///
-    fn pp_summary(&self) -> Value {
-        use spotlab_core::ReplicaState;
-        #[derive(Default)]
-        struct Totals {
-            orphaned: f64,
-            reconfiguring: f64,
-            serving: BTreeMap<usize, f64>,
-        }
-        let mut totals: BTreeMap<_, Totals> = self.pp.epochs.keys().map(|&r| (r, Totals::default())).collect();
-        let mut last = BTreeMap::new();
-        let mut add = |event: &super::pp::ReplicaEvent, end: f64| {
-            let dt = (end.min(self.p.t_end) - event.time.max(self.p.t_warm)).max(0.0);
-            let role = totals.get_mut(&event.role).unwrap();
-            match event.state {
-                ReplicaState::Orphaned => role.orphaned += dt,
-                ReplicaState::Reconfiguring => role.reconfiguring += dt,
-                ReplicaState::Serving => *role.serving.entry(event.width).or_default() += dt,
-            }
-        };
-        for event in &self.pp.events {
-            if let Some(previous) = last.insert(event.key.replica, event) {
-                add(previous, event.time);
-            }
-        }
-        for event in last.into_values() {
-            add(event, self.p.t_end);
-        }
-        Value::Object(totals.into_iter().map(|(role, totals)| {
-            let spec = self.role_spec(role).unwrap().pp.as_ref().unwrap();
-            let mut entry = json!({
-                "orphaned_replica_s": totals.orphaned,
-                "reconfiguring_replica_s": totals.reconfiguring,
-                "serving_replica_s_by_p": totals.serving,
-                "reload": spec.reload,
-                "detect_s": spec.detect_s,
-                "restart_s": spec.restart_s,
-                "local_reload_bytes_per_s": spec.local_bytes_per_s,
-            });
-            // SPOTLAB: PP recovery (b). Only `pp_spotserve` runs carry the re-shard block.
-            if let Some(r) = &spec.reshard {
-                entry["spotserve"] = self.ss_summary(role, r.init_s, spec.stages.len());
-            }
-            (role.to_string(), entry)
-        }).collect())
-    }
-
     /// Attribution of a time t: with `legacy_day = Some(Δ)` (`summary.daily`), the pre-R3
     /// quotient arithmetic exactly (units `⌊(t − t_warm)/Δ⌋`, charges `(t − t_warm)/Δ as usize`,
     /// clamped), so daily outputs are bit-identical to pre-R3 for every input. With `None`
@@ -962,7 +917,17 @@ impl Driver {
                 .filter(|i| i.role == role)
                 .flat_map(|i| self.fleet_segments(i))
                 .collect();
+            // `n_target` counts replicas (k per packed width-1 instance, one per W instances
+            // of a width-W replica): weigh each instance's cover in the same unit.
             let n = f64::from(self.n_target.get(&role).copied().unwrap_or(0));
+            let per_inst = self.role_spec(role).map_or(1.0, |spec| {
+                let width = spec.pp.as_ref().map_or(1, |pp| pp.stages.len().max(1));
+                if width == 1 {
+                    f64::from(spec.replicas_per_instance.max(1))
+                } else {
+                    1.0 / width as f64
+                }
+            });
             let measure = |lo: Time, hi: Time| -> Value {
                 let len = |f: &dyn Fn(&FleetSeg) -> bool| -> f64 {
                     // Fold from +0.0: an empty f64 `sum()` is -0.0.
@@ -970,7 +935,8 @@ impl Driver {
                 };
                 let den = len(&|s| s.serving);
                 let num = len(&|s| s.serving && s.spot);
-                let cover: Vec<(f64, f64)> = segs.iter().filter(|s| s.deficit).map(|s| (s.a, s.b)).collect();
+                let cover: Vec<(f64, f64, f64)> =
+                    segs.iter().filter(|s| s.deficit).map(|s| (s.a, s.b, per_inst)).collect();
                 json!({
                     "realized_spot_share": if den > 0.0 { json!(num / den) } else { Value::Null },
                     "od_fallback_instance_s": len(&|s| s.fallback),
@@ -1328,30 +1294,31 @@ struct FleetSeg {
     fallback: bool,
 }
 
-/// ∫_{lo}^{hi} max(0, n − #{segments covering t}) dt.
-pub(crate) fn integrate_deficit(n: f64, segs: &[(f64, f64)], lo: Time, hi: Time) -> f64 {
+/// ∫_{lo}^{hi} max(0, n − Σ{weight of the segments `(a, b, weight)` covering t}) dt.
+pub(crate) fn integrate_deficit(n: f64, segs: &[(f64, f64, f64)], lo: Time, hi: Time) -> f64 {
     if hi <= lo {
         return 0.0;
     }
-    let mut ev: Vec<(f64, i64)> = Vec::new();
-    for &(a, b) in segs {
+    // (time, ends before starts at a tie, signed weight)
+    let mut ev: Vec<(f64, i8, f64)> = Vec::new();
+    for &(a, b, w) in segs {
         let (a, b) = (a.max(lo), b.min(hi));
         if b > a {
-            ev.push((a, 1));
-            ev.push((b, -1));
+            ev.push((a, 1, w));
+            ev.push((b, -1, -w));
         }
     }
     ev.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
-    let (mut t, mut c, mut acc) = (lo, 0i64, 0.0);
-    for (x, d) in ev {
+    let (mut t, mut c, mut acc) = (lo, 0.0f64, 0.0);
+    for (x, _, d) in ev {
         if x > t {
-            acc += (n - c as f64).max(0.0) * (x - t);
+            acc += (n - c).max(0.0) * (x - t);
             t = x;
         }
         c += d;
     }
     if hi > t {
-        acc += (n - c as f64).max(0.0) * (hi - t);
+        acc += (n - c).max(0.0) * (hi - t);
     }
     acc
 }

@@ -20,7 +20,7 @@
 //! with `--mode ff` exits 2.
 //!
 //! `--passes` (off by default; like `--outputs` never in `run.toml`, run ids or `spec_hash`, and
-//! never changes results) adds the per-pass tables `passes.parquet` and `pp_stages.parquet` to
+//! never changes results) adds the per-pass tables `passes.parquet` and `pass_stages.parquet` to
 //! the level's tables (schemas §6.7.9), listed in `outputs.json` with `"passes": true`.
 //!
 //! Paths in the config are relative to the current directory. With the `aisim` feature and

@@ -14,9 +14,11 @@
 //! at `sim_end` (if `sim_end` was already a closed boundary, that interval is re-opened and
 //! merged, so the grid stays the §6.7.3 grid).
 //!
-//! **Passes** (IterationInfo, emitted at pass start): start-attributed counters go to the open
-//! interval; pass time `[start, min(end, removal, sim_end))` is split pro rata, settled up to each
-//! boundary as it closes (a later removal can only cut time after it).
+//! **Passes** (IterationInfo, reported at the pass's retirement): start-attributed counters go to
+//! the interval holding the start, closed or open; pass time `[start, min(end, removal, sim_end))`
+//! is split pro rata: the part before the open interval is added to the closed intervals it
+//! covers at once, the rest is settled up to each boundary as it closes (a later removal can only
+//! cut time after it).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,6 +27,7 @@ use spotlab_core::{EventId, InstanceId, LifecycleState, Role, Time};
 
 use super::buffer::Status;
 use super::instances::Inst;
+use super::readout::RuntimeReadout;
 use super::Driver;
 use inference_lab::simulation::Engine;
 
@@ -151,8 +154,16 @@ pub struct Rep {
     pass: Option<Pass>,
     /// Pass time settled up to here, per series (role, replica).
     settled: [f64; 2],
+    /// End of the busy time already counted: a pass overlapping an earlier one (P > 1
+    /// pipelined batches, async V2) counts only from here, so `busy_s` is the time with at
+    /// least one pass in flight and never exceeds the interval (review finding 7b).
+    busy_until: f64,
     /// Preemption count already attributed (replica series).
     last_preempt: u64,
+    /// Logical replica and members in slot order, as last read from the runtime
+    /// (`RuntimeReadout::replica_members`); kept after the replica leaves the runtime.
+    replica: Option<u64>,
+    members: Vec<InstanceId>,
 }
 
 /// Start-attributed and pro-rata counters of one replica in one interval.
@@ -232,6 +243,9 @@ pub struct RoleRow {
 #[derive(Clone, Debug)]
 pub struct RepRow {
     pub worker: u32,
+    pub replica_id: u64,
+    /// Member slot of `instance` in the replica (stage order).
+    pub slot: u16,
     pub instance: InstanceId,
     pub role: usize,
     pub state: &'static str,
@@ -314,7 +328,7 @@ pub struct Observer {
     pub migs: BTreeMap<u64, MigInfo>,
     /// Requests that may be `HeldFailed` (failed and not yet seen back in the engine).
     pub maybe_held: BTreeSet<usize>,
-    /// Passes seen and Σ truncated pass time (conservation tests).
+    /// Passes seen and Σ truncated pass time, a replica's overlapping passes counted once (conservation tests).
     pub passes_seen: u64,
     pub pass_time: f64,
     pub sim_end: Option<f64>,
@@ -371,7 +385,10 @@ impl Observer {
                 removed: None,
                 pass: None,
                 settled: [t, t],
+                busy_until: f64::NEG_INFINITY,
                 last_preempt: 0,
+                replica: None,
+                members: Vec::new(),
             },
         );
     }
@@ -435,26 +452,83 @@ impl Observer {
             }
         }
         let batch = it.batch_size as u64;
+        let (start, end) = (it.start_time, it.end_time);
         let rep = self.reps.get_mut(&leader).unwrap();
-        rep.pass = Some(Pass {
-            start: it.start_time,
-            end: it.end_time,
-            batch,
-        });
+        // Busy time starts where the replica's earlier passes stopped counting (overlap once).
+        let busy_from = start.max(rep.busy_until).min(end);
+        rep.busy_until = rep.busy_until.max(end);
+        rep.pass = Some(Pass { start: busy_from, end, batch });
         let role = rep.role;
         self.passes_seen += 1;
-        let r = &mut self.role_open[role];
+        // Start-attributed counters: the interval holding the start, which may already be
+        // closed (a pass is reported at its retirement).
+        let closed_role = (start < self.g_role.lo)
+            .then(|| bin(self.role_rows.iter().map(|r| (r.t_lo, r.t_hi)), start))
+            .flatten();
+        let r = match closed_role {
+            Some(k) => &mut self.role_rows[k].acc[role],
+            None => &mut self.role_open[role],
+        };
         r.prefill += prefill;
         r.output += output;
-        if self.g_rep.is_some() {
-            let a = self.rep_open.entry(leader).or_default();
-            a.iters += 1;
-            a.batch_sum += batch;
-            a.batch_max = a.batch_max.max(batch);
-            a.prefill += prefill;
-            a.output += output;
-            a.verify += verify;
+        if let Some(g) = &self.g_rep {
+            let add = |a: &mut RepAcc| {
+                a.iters += 1;
+                a.batch_sum += batch;
+                a.batch_max = a.batch_max.max(batch);
+                a.prefill += prefill;
+                a.output += output;
+                a.verify += verify;
+            };
+            let closed = (start < g.lo)
+                .then(|| bin(self.rep_rows.iter().map(|iv| (iv.t_lo, iv.t_hi)), start))
+                .flatten();
+            let rows: Vec<&mut RepRow> = match closed {
+                Some(k) => self.rep_rows[k].rows.iter_mut().filter(|row| row.worker == leader).collect(),
+                None => Vec::new(),
+            };
+            if rows.is_empty() {
+                add(self.rep_open.entry(leader).or_default());
+            } else {
+                for row in rows {
+                    add(&mut row.acc);
+                }
+            }
         }
+        self.backfill_busy(leader, role, busy_from, end);
+    }
+
+    /// The part of a pass `[start, end)` before the series' open interval goes to the closed
+    /// intervals it covers; the rest is settled as the open intervals close.
+    fn backfill_busy(&mut self, leader: u32, role: usize, start: f64, end: f64) {
+        let lo = self.g_role.lo;
+        if start < lo {
+            for row in self.role_rows.iter_mut().filter(|r| r.t_hi > start && r.t_lo < end.min(lo)) {
+                row.acc[role].busy += end.min(lo).min(row.t_hi) - start.max(row.t_lo);
+            }
+        }
+        let rep = self.reps.get_mut(&leader).unwrap();
+        rep.settled[0] = rep.settled[0].max(lo);
+        let Some(g) = &self.g_rep else { return };
+        let lo = g.lo;
+        if start < lo {
+            let mut missed = 0.0;
+            for iv in self.rep_rows.iter_mut().filter(|iv| iv.t_hi > start && iv.t_lo < end.min(lo)) {
+                let x = end.min(lo).min(iv.t_hi) - start.max(iv.t_lo);
+                let mut rows = iv.rows.iter_mut().filter(|row| row.worker == leader).peekable();
+                if rows.peek().is_none() {
+                    missed += x;
+                }
+                for row in rows {
+                    row.acc.busy += x;
+                }
+            }
+            if missed > 0.0 {
+                self.rep_open.entry(leader).or_default().busy += missed;
+            }
+        }
+        let rep = self.reps.get_mut(&leader).unwrap();
+        rep.settled[1] = rep.settled[1].max(lo);
     }
 
     /// A request's first prefill pass of an attempt started on `leader`.
@@ -469,12 +543,18 @@ impl Observer {
     /// removed (`on_removed`) only at its detection.
     pub fn on_killed(&mut self, leader: u32, t: f64) {
         self.settle(leader, None, Some(t));
+        if let Some(rep) = self.reps.get_mut(&leader) {
+            rep.busy_until = rep.busy_until.min(t);
+        }
     }
 
     /// `WorkerEvent::Removed` at `t`: the pass in flight is cut at `t`; the final preemption
     /// count (IL patch 17) closes the replica's preemption counter.
     pub fn on_removed(&mut self, leader: u32, t: f64, preemptions: u64) {
         self.settle(leader, None, Some(t));
+        if let Some(rep) = self.reps.get_mut(&leader) {
+            rep.busy_until = rep.busy_until.min(t);
+        }
         let has_rep = self.g_rep.is_some();
         let Some(rep) = self.reps.get_mut(&leader) else {
             self.unknown_replica += 1;
@@ -708,6 +788,25 @@ impl Observer {
     fn close_rep(&mut self, d: &Driver, b: f64, s: &Sample) {
         let lo = self.g_rep.as_ref().unwrap().lo;
         let leaders: Vec<u32> = self.reps.keys().copied().collect();
+        // Per-member attribution (ts_replica.v2): refresh each leader's replica and members.
+        let readout = d.readout();
+        let mut current: BTreeMap<u32, (u64, Vec<InstanceId>)> = BTreeMap::new();
+        for m in readout.replica_members() {
+            let Some(w) = m.worker else { continue };
+            let e = current.entry(w).or_insert_with(|| (m.key.replica.0 as u64, Vec::new()));
+            if e.1.len() <= usize::from(m.slot) {
+                e.1.resize(usize::from(m.slot) + 1, m.instance);
+            }
+            e.1[usize::from(m.slot)] = m.instance;
+        }
+        for (l, rep) in self.reps.iter_mut() {
+            if let Some((id, members)) = current.remove(l) {
+                rep.replica = Some(id);
+                rep.members = members;
+            } else if rep.replica.is_none() {
+                rep.replica = readout.worker_execution(*l).map(|k| k.replica.0 as u64);
+            }
+        }
         let mut rows = Vec::new();
         for l in leaders {
             self.settle_series(l, 1, b);
@@ -733,14 +832,26 @@ impl Observer {
                 }
             }
             let rep = &self.reps[&l];
-            rows.push(RepRow {
-                worker: l,
-                instance: rep.inst,
-                role: rep.role,
-                state,
-                gauge,
-                acc,
-            });
+            let replica_id = match rep.replica {
+                Some(id) => id,
+                None => {
+                    self.unknown_replica += 1;
+                    u64::from(l)
+                }
+            };
+            let members = if rep.members.is_empty() { std::slice::from_ref(&rep.inst) } else { &rep.members[..] };
+            for (slot, &inst) in members.iter().enumerate() {
+                rows.push(RepRow {
+                    worker: l,
+                    replica_id,
+                    slot: slot.min(usize::from(u16::MAX)) as u16,
+                    instance: inst,
+                    role: rep.role,
+                    state: if inst == rep.inst { state } else { member_state(d, l, rep, inst) },
+                    gauge,
+                    acc: acc.clone(),
+                });
+            }
         }
         // Counters of replicas no longer known (should not happen) are dropped.
         self.rep_open.clear();
@@ -797,11 +908,17 @@ fn is_serving(engine: &Engine, insts: &BTreeMap<InstanceId, Inst>, leader: u32, 
 /// ts_replica `state`, first match of: ended / noticed / draining / serving / standby /
 /// starting (schemas §6.7.2).
 pub fn rep_state(d: &Driver, leader: u32, rep: &Rep) -> &'static str {
+    member_state(d, leader, rep, rep.inst)
+}
+
+/// [`rep_state`] for member `member` of `rep`: the replica's execution state, with that member's
+/// own notice and standby lifecycle (ts_replica.v2).
+pub fn member_state(d: &Driver, leader: u32, rep: &Rep, member: InstanceId) -> &'static str {
     // arch §8.9: a dead replica awaiting detection serves nothing; its instance has ended.
     if rep.removed.is_some() || d.engine.worker_dead(WorkerId(leader)) {
         return "ended";
     }
-    let inst = d.insts.get(&rep.inst);
+    let inst = d.insts.get(&member);
     if inst.is_some_and(|i| i.noticed.is_some()) {
         return "noticed";
     }
@@ -912,7 +1029,7 @@ mod tests {
             flops_util: 0.0,
             progress: Vec::new(),
             dropped: Vec::new(),
-            pp: None,
+            stages: None,
         }
     }
 
@@ -925,6 +1042,30 @@ mod tests {
         assert_eq!(o.unknown_replica, 2);
         assert_eq!(o.passes_seen, 0);
         assert!(o.reps.is_empty() && o.rep_open.is_empty());
+    }
+
+    /// Review finding 7b: overlapping passes of one replica (P concurrent pipelined batches,
+    /// reported at retirement) count their shared time once, so busy time is the time with a
+    /// pass in flight and never exceeds wall time; start-attributed counters see every pass.
+    #[test]
+    fn outputs_overlapping_passes_count_busy_once() {
+        let mut o = Observer::new(Level::Standard, 0.0, 100.0);
+        o.register(0, &[1], InstanceId(0), Role::Aggregated, 0.0);
+        let mut a = pass(0);
+        (a.start_time, a.end_time) = (1.0, 2.0);
+        let mut b = pass(0);
+        (b.start_time, b.end_time) = (1.5, 3.0);
+        let mut c = pass(0); // fully inside the busy span already counted
+        (c.start_time, c.end_time) = (2.0, 2.5);
+        for it in [&a, &b, &c] {
+            o.on_pass(it);
+        }
+        o.on_removed(0, 10.0, 0);
+        assert_eq!(o.passes_seen, 3);
+        assert!((o.pass_time - 2.0).abs() < 1e-12, "union [1, 3): {}", o.pass_time);
+        assert!((o.role_open[0].busy - 2.0).abs() < 1e-12, "{}", o.role_open[0].busy);
+        assert!((o.rep_open[&0].busy - 2.0).abs() < 1e-12, "{}", o.rep_open[&0].busy);
+        assert_eq!(o.rep_open[&0].iters, 3);
     }
 
     /// The bit-trick bucketing equals the edge scan it replaced.

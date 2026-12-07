@@ -22,12 +22,23 @@
 //! 3. **Publish** once every target is ready: all activate in one step, the epoch advances,
 //!    exported contexts land on their targets (a context that does not fit replays), and ready
 //!    callbacks follow.
-//! 4. **Abort** (the fence): any loss, notice or physical replacement of a device the transaction
-//!    depends on before publication (before cutover: the frozen sources' members and the
-//!    targets; after it: the targets and every donor with a leg still in flight; a donor leaves
-//!    the fence once its last leg completes), or any change of the role epoch other than the
-//!    transaction's own retirements: every execution of the transaction retires, every exported
-//!    context replays, and the policy plans again (from detection).
+//! 4. **Abort** (the [`TxnFence`]): any loss, notice or physical replacement of a device the
+//!    transaction depends on before publication (before cutover: the frozen sources' members and
+//!    the targets; after it: the targets and every donor with a leg still in flight; a live donor
+//!    leaves the fence once its last leg completes, a dead one never does:
+//!    [`TxnFence::dead_fenced`]), or any change of the role epoch other than the transaction's own
+//!    retirements: every execution of the transaction retires, every exported context replays,
+//!    and the policy plans again (from detection).
+//!
+//! Visibility (convergence spec §1 "SpotServe findings", §3.3). The fence is judged through
+//! [`ControllerView::fence_break`]: a known break aborts at the next start fence; a break by
+//! hidden causes only puts the transaction in [`TxnPhase::HeldForDetection`], which is never
+//! due (no same-`t` livelock) until [`Driver::rt_on_cause_detected`] re-judges it at `t_d`. A
+//! physical kill cancels the dead donor's outbound legs (`ReplicaRuntime::flows_by_donor`), so a
+//! dead donor never completes a leg or lets the transaction publish before `t_d`. Donors are
+//! only available devices (alive, not noticed), as in the fence. A role-wide plan validates
+//! `expected` against the visible epoch; a rejection caused by a hidden loss is held in
+//! `LossPipeline::held_reports` until `t_d` (B5).
 //!
 //! Staging (pp.md §6.5 "staging capacity"; estimated, pp.md §9): per device, old resident
 //! weights + fetched weights + held old KV + incoming KV must fit its usable HBM, and each
@@ -43,13 +54,16 @@
 //! resolved per-flow cap.
 
 use inference_lab::request::Request;
-use spotlab_core::{PpRoleTxnId, PpStageInfo};
+use spotlab_core::{ActionId, RoleTxnId, StageInfo};
+
+use super::loss::{CauseId, HeldReport};
+use super::view::{ControllerView, FenceBreak};
 
 use super::*;
 use crate::policy::reshard_plan as rp;
 
 #[derive(Clone, Debug)]
-pub(in crate::driver) struct SsTarget {
+pub(in crate::driver) struct ReshardTarget {
     /// Existing replica identity, or `None` for a new replica (created at cutover).
     replica: Option<ReplicaId>,
     /// The serving execution whose contexts this target takes over.
@@ -59,7 +73,7 @@ pub(in crate::driver) struct SsTarget {
     devices: Vec<InstanceId>,
 }
 
-struct SsContext {
+struct ReshardContext {
     i: usize,
     req: Request,
     /// Logical bytes of the context at export.
@@ -69,7 +83,7 @@ struct SsContext {
 }
 
 #[derive(Clone, Debug)]
-struct SsLeg {
+struct ReshardLeg {
     bytes: u64,
     src: IlEndpoint,
     cap: Option<f64>,
@@ -80,32 +94,64 @@ struct SsLeg {
 
 /// One member's re-shard load: its legs and the checkpoint share of its stage bytes.
 #[derive(Clone, Debug, Default)]
-struct SsLoad {
-    legs: Vec<SsLeg>,
+struct MemberLoad {
+    legs: Vec<ReshardLeg>,
     checkpoint_frac: f64,
 }
 
-pub(in crate::driver) struct SsTxn {
-    id: PpRoleTxnId,
+/// Where a re-shard transaction stands (convergence spec §2(d), SpotServe fix #1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::driver) enum TxnPhase {
+    /// Applied: the sources are frozen; cutover once every one has quiesced.
+    Freezing,
+    /// Cut over: targets are loading; publish once every target is ready.
+    Staging,
+    /// The fence is broken by hidden causes only. Never due (neither cutover, publish nor abort)
+    /// until one of `blocked_by` is detected.
+    HeldForDetection { blocked_by: BTreeSet<CauseId> },
+    /// A known break: abort at the next start fence.
+    Aborting,
+}
+
+/// The devices a transaction depends on (module docs, step 4), with their physical generations.
+#[derive(Clone, Debug, Default)]
+pub(in crate::driver) struct TxnFence {
+    devices: BTreeMap<InstanceId, u64>,
+    /// Fenced devices that died: they never leave the fence (SpotServe fix #2), so a dead donor
+    /// keeps the transaction broken until the abort.
+    dead_fenced: BTreeSet<InstanceId>,
+}
+
+impl TxnFence {
+    fn insert(&mut self, id: InstanceId, gen: u64) {
+        self.devices.insert(id, gen);
+    }
+
+    /// A live donor's last leg completed: it leaves the fence (a dead one never does).
+    fn release(&mut self, id: InstanceId) {
+        if !self.dead_fenced.contains(&id) {
+            self.devices.remove(&id);
+        }
+    }
+}
+
+pub(in crate::driver) struct ReshardTxn {
+    id: RoleTxnId,
     role: Role,
     started: Time,
-    /// Cutover done: targets are loading.
-    pub(in crate::driver) staging: bool,
-    /// A loss broke the transaction (handled in the start phase).
-    abort: bool,
+    phase: TxnPhase,
     /// Frozen serving executions and their workers.
     sources: Vec<(ExecutionKey, WorkerId)>,
     /// Stopped replicas no target takes over.
     retire: Vec<ReplicaId>,
-    targets: Vec<SsTarget>,
+    targets: Vec<ReshardTarget>,
     /// Target executions after cutover, in target order.
-    pub(in crate::driver) keys: Vec<ExecutionKey>,
-    contexts: Vec<SsContext>,
-    loads: BTreeMap<PpMemberKey, SsLoad>,
+    keys: Vec<ExecutionKey>,
+    contexts: Vec<ReshardContext>,
+    loads: BTreeMap<MemberKey, MemberLoad>,
     /// The role epoch the transaction expects (updated after its own retirements).
     epoch: RoleEpoch,
-    /// Fenced devices and their physical generations (module docs, step 4).
-    fence: BTreeMap<InstanceId, u64>,
+    fence: TxnFence,
     /// Legs in flight per donor, and each submitted leg flow's donor.
     donor_legs: BTreeMap<InstanceId, usize>,
     leg_donor: BTreeMap<String, InstanceId>,
@@ -113,7 +159,7 @@ pub(in crate::driver) struct SsTxn {
 
 /// `summary.pp.<role>.spotserve` (docs/schemas.md §6.7).
 #[derive(Clone, Debug, Default, serde::Serialize)]
-pub(in crate::driver) struct SsStats {
+pub(in crate::driver) struct ReshardStats {
     pub reconfigurations: u64,
     pub aborted: u64,
     /// Role-seconds from a transaction's apply to its publication or abort.
@@ -137,24 +183,50 @@ pub(in crate::driver) struct SsStats {
     pub weight_checkpoint_planned_bytes: u64,
 }
 
-impl Driver {
-    fn ss_spec(&self, role: Role) -> &PpReshardSpec {
-        self.pp_spec(role).reshard.as_ref().expect("pp_spotserve role")
+impl ReshardTxn {
+    /// Cut over (targets created), whatever the phase.
+    fn staged(&self) -> bool {
+        !self.keys.is_empty()
     }
 
-    fn ss_stats(&mut self, role: Role) -> &mut SsStats {
-        self.pp.ss.entry(role).or_default()
+    /// The executions the fence covers: the targets once staged, else the frozen sources.
+    fn fenced_keys(&self) -> Vec<ExecutionKey> {
+        if self.staged() {
+            self.keys.clone()
+        } else {
+            self.sources.iter().map(|s| s.0).collect()
+        }
+    }
+}
+
+impl Driver {
+    fn ss_spec(&self, role: Role) -> &PpReshardSpec {
+        self.role_spec(role).and_then(|s| s.pp.as_ref()?.reshard.as_ref()).expect("pp_spotserve role")
+    }
+
+    fn ss_stats(&mut self, role: Role) -> &mut ReshardStats {
+        self.rt.ss.entry(role).or_default()
     }
 
     fn inst_zone(&self, id: InstanceId) -> &str {
         &self.insts[&id].phys.slot.pool.zone
     }
 
-    /// Validate and install a role-wide plan (`pp_spotserve`).
-    pub(in crate::driver) fn apply_pp_rolewide(&mut self, plan: PpPlan) -> Result<PpActionOutcome, String> {
+    /// Validate and install a role-wide plan (`pp_spotserve`). `None`: the plan was rejected
+    /// because of a hidden loss, and its `Rejected` outcome is held until that cause's `t_d`
+    /// (spec §3.3, B5).
+    pub(in crate::driver) fn apply_rolewide(
+        &mut self,
+        id: ActionId,
+        plan: Plan,
+    ) -> Result<Option<ActionOutcome>, String> {
         let txn = match self.validate_rolewide(&plan) {
             Ok(txn) => txn,
-            Err(e) => return Ok(PpActionOutcome::Rejected(e)),
+            Err(e) => {
+                let causes = self.rolewide_hidden_causes(&plan);
+                let held = HeldReport::Action(id, ActionOutcome::Rejected(e.clone()));
+                return Ok(self.loss.hold_report(causes, held).map(|_| ActionOutcome::Rejected(e)));
+            }
         };
         let keys: Vec<ExecutionKey> = plan
             .replicas
@@ -166,31 +238,78 @@ impl Driver {
             .collect();
         let id = txn.id;
         for &(key, worker) in &txn.sources {
-            self.engine.freeze_pp_worker(worker)?;
-            self.pp.groups.get_mut(&key.replica).unwrap().txn = true;
+            self.engine.freeze_worker(worker)?;
+            self.rt.replicas.get_mut(key.replica.0).unwrap().in_txn = true;
         }
         for t in &txn.targets {
             if let Some(r) = t.replica {
-                self.pp.groups.get_mut(&r).unwrap().txn = true;
+                self.rt.replicas.get_mut(r.0).unwrap().in_txn = true;
             }
         }
         self.tr(|| format!("reshard:{}:apply", id.0));
         let ready = txn.sources.is_empty();
-        self.pp.txn = Some(txn);
+        self.rt.txn = Some(txn);
         if ready {
-            self.pp_txn_cutover()?;
+            self.txn_cutover()?;
         }
-        Ok(PpActionOutcome::Applied { keys, transaction: Some(id) })
+        Ok(Some(ActionOutcome::Applied { keys, transaction: Some(id) }))
     }
 
-    fn validate_rolewide(&mut self, plan: &PpPlan) -> Result<SsTxn, PpActionError> {
-        use PpActionError::*;
+    /// The hidden causes a role-wide plan touches: masked advances of the role epoch since the
+    /// plan's `expected`, and hidden losses of the plan's devices and of the members of the
+    /// executions it names.
+    fn rolewide_hidden_causes(&self, plan: &Plan) -> BTreeSet<CauseId> {
+        let PlanScope::RoleWide { expected, retire } = &plan.scope else { return BTreeSet::new() };
+        let mut ids: BTreeSet<InstanceId> = plan
+            .replicas
+            .iter()
+            .flat_map(|r| &r.slots)
+            .filter_map(|s| match s {
+                SlotTarget::Use(id) | SlotTarget::PromoteStandby(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let named: Vec<ExecutionKey> = plan
+            .replicas
+            .iter()
+            .filter_map(|r| match r.target {
+                ReplicaTarget::Existing(k) => Some(k),
+                ReplicaTarget::New => None,
+            })
+            .chain(retire.iter().copied())
+            .collect();
+        for k in &named {
+            if let Some(r) = self.rt.replicas.get(k.replica.0) {
+                ids.extend(r.members.iter().map(|m| m.instance));
+            }
+        }
+        let view = ControllerView::new(&self.loss);
+        let real = self.rt.role_epochs.get(&plan.role).copied().unwrap_or(*expected);
+        let dead: Vec<InstanceId> =
+            ids.into_iter().filter(|id| self.insts.get(id).is_some_and(|i| !i.alive())).collect();
+        let mut causes = view.hidden_causes_for_instances(dead.iter().copied());
+        for k in named.into_iter().filter(|k| !self.rt_current(*k)) {
+            causes.extend(view.hidden_causes_for_execution(k));
+        }
+        if real > *expected {
+            if let FenceBreak::Hidden(c) = view.fence_break(plan.role, *expected, real, [], [], false) {
+                causes.extend(c);
+            }
+        }
+        causes
+    }
+
+    fn validate_rolewide(&mut self, plan: &Plan) -> Result<ReshardTxn, ActionError> {
+        use ActionError::*;
         let PlanScope::RoleWide { expected, retire } = &plan.scope else { return Err(InvalidPlan) };
         let role = plan.role;
-        if self.pp.epochs.get(&role) != Some(expected) {
+        // B5: `expected` is judged against the visible (masked) epoch; a plan stale only
+        // against the real one is rejected too, its outcome held for the hidden cause.
+        let real = self.rt.role_epochs.get(&role).copied().ok_or(InvalidPlan)?;
+        if ControllerView::new(&self.loss).role_epoch(role, real) != *expected || real != *expected {
             return Err(StaleRoleEpoch);
         }
-        if self.pp.txn.is_some() {
+        if self.rt.txn.is_some() {
             return Err(Conflict);
         }
         if plan.cutover != Cutover::AtBatchBoundary {
@@ -198,10 +317,10 @@ impl Driver {
         }
         let spec = self.ss_spec(role);
         let groups: Vec<ReplicaId> =
-            self.pp.groups.iter().filter(|(_, g)| g.role == role).map(|(&r, _)| r).collect();
+            self.rt.replicas.iter().filter(|g| g.role == role).map(|g| g.id).collect();
         for r in &groups {
-            let g = &self.pp.groups[r];
-            if g.authorized || g.draining || self.replicas[r.0].view.state == ReplicaState::Reconfiguring {
+            let g = &self.rt.replicas[r.0];
+            if g.authorized || g.draining || self.rt.replicas[r.0].state == ReplicaState::Reconfiguring {
                 return Err(Conflict);
             }
         }
@@ -216,7 +335,7 @@ impl Driver {
             })
             .chain(retire.iter().copied())
         {
-            if !self.pp_current(key) || self.pp.groups[&key.replica].role != role {
+            if !self.rt_current(key) || self.rt.replicas[key.replica.0].role != role {
                 return Err(StaleGeneration);
             }
             if !named.insert(key.replica) {
@@ -238,12 +357,21 @@ impl Driver {
             }
             let mut devices = Vec::new();
             for s in &r.slots {
-                let SlotTarget::Use(id) = s else { return Err(InvalidPlan) };
+                // A booted device of the role; an owned standby is named `PromoteStandby` (it is
+                // promoted at publication).
+                let (id, promote) = match s {
+                    SlotTarget::Use(id) => (id, false),
+                    SlotTarget::PromoteStandby(id) => (id, true),
+                    _ => return Err(InvalidPlan),
+                };
                 let inst = self.insts.get(id).ok_or(InvalidPlan)?;
-                if inst.role != role || !inst.booted || !self.pp_available(*id) || !used.insert(*id) {
+                if promote && !inst.standby {
                     return Err(InvalidPlan);
                 }
-                if self.pp.reservations.get(id).is_some_and(|k| self.pp.groups[&k.execution.replica].role != role) {
+                if inst.role != role || !inst.booted || !self.rt_available(*id) || !used.insert(*id) {
+                    return Err(InvalidPlan);
+                }
+                if self.rt.reserved(*id).iter().any(|k| self.rt.replicas[k.execution.replica.0].role != role) {
                     return Err(Conflict);
                 }
                 devices.push(*id);
@@ -257,17 +385,17 @@ impl Driver {
                 ReplicaTarget::Existing(k) => Some(k),
                 ReplicaTarget::New => None,
             };
-            let serving = existing.filter(|k| self.replicas[k.replica.0].view.state == ReplicaState::Serving);
+            let serving = existing.filter(|k| self.rt.replicas[k.replica.0].state == ReplicaState::Serving);
             if let Some(k) = serving {
-                let g = &self.pp.groups[&k.replica];
+                let g = &self.rt.replicas[k.replica.0];
                 let same = g.layout == r.layout
-                    && self.replicas[k.replica.0].view.members.iter().map(|m| m.instance).eq(devices.iter().copied());
+                    && self.rt.replicas[k.replica.0].members.iter().map(|m| m.instance).eq(devices.iter().copied());
                 if same {
                     retained.insert(k.replica);
                     continue;
                 }
             }
-            targets.push(SsTarget {
+            targets.push(ReshardTarget {
                 replica: existing.map(|k| k.replica),
                 source: serving,
                 layout: r.layout,
@@ -277,25 +405,25 @@ impl Driver {
         }
         // A retained replica's members serve on; nobody else may use them.
         for r in &retained {
-            for m in &self.replicas[r.0].view.members {
+            for m in &self.rt.replicas[r.0].members {
                 if targets.iter().any(|t| t.devices.contains(&m.instance)) {
                     return Err(Conflict);
                 }
             }
         }
         for &r in &groups {
-            if retained.contains(&r) || self.replicas[r.0].view.state != ReplicaState::Serving {
+            if retained.contains(&r) || self.rt.replicas[r.0].state != ReplicaState::Serving {
                 continue;
             }
-            let worker = self.pp.groups[&r].worker.ok_or(Conflict)?;
+            let worker = self.rt.replicas[r.0].worker.ok_or(Conflict)?;
             if self.engine.worker_state(worker).is_none() {
                 return Err(Conflict);
             }
             // Freezing needs stage-event timing (every configured PP role of width >= 2 has it).
-            if !self.engine.pp_pipelined(worker) {
-                return Err(PpActionError::Unsupported);
+            if !self.engine.has_stage_timing(worker) {
+                return Err(ActionError::Unsupported);
             }
-            sources.push((self.replicas[r.0].key(), worker));
+            sources.push((self.rt.replicas[r.0].key(), worker));
         }
         if targets.is_empty() {
             return Err(InvalidPlan);
@@ -305,12 +433,12 @@ impl Driver {
             .into_iter()
             .filter(|r| !retained.contains(r) && !targeted.contains(r))
             .collect();
-        let id = PpRoleTxnId(self.pp.next_txn);
-        self.pp.next_txn += 1;
+        let id = RoleTxnId(self.rt.next_txn);
+        self.rt.next_txn += 1;
         // Fence: the frozen sources' members and the targets' devices.
-        let mut fence = BTreeMap::new();
+        let mut fence = TxnFence::default();
         for &(k, _) in &sources {
-            for m in &self.replicas[k.replica.0].view.members {
+            for m in &self.rt.replicas[k.replica.0].members {
                 fence.insert(m.instance, self.insts[&m.instance].gen);
             }
         }
@@ -319,148 +447,131 @@ impl Driver {
                 fence.insert(d, self.insts[&d].gen);
             }
         }
-        Ok(SsTxn {
+        Ok(ReshardTxn {
             id,
             role,
             started: self.now,
-            staging: false,
-            abort: false,
+            phase: TxnPhase::Freezing,
             sources,
             retire,
             targets,
             keys: Vec::new(),
             contexts: Vec::new(),
             loads: BTreeMap::new(),
-            epoch: self.pp.epochs[&role],
+            epoch: self.rt.role_epochs[&role],
             fence,
             donor_legs: BTreeMap::new(),
             leg_donor: BTreeMap::new(),
         })
     }
 
-    /// The fence (module docs, step 4): a fenced device lost, noticed or replaced, or the role
-    /// epoch moved by someone else.
-    /// The fence, physically: the role epoch moved, a fenced device is unavailable (noticed or
-    /// ended) or was relaunched, or one of the transaction's executions stopped.
-    pub(in crate::driver) fn ss_fence_broken(&self, t: &SsTxn) -> bool {
-        self.pp.epochs.get(&t.role) != Some(&t.epoch)
-            || t.fence.iter().any(|(id, &gen)| !self.pp_available(*id) || self.insts[id].gen != gen)
-            || if t.staging {
-                t.keys.iter().any(|k| !self.pp_current(*k))
-            } else {
-                t.sources.iter().any(|(k, _)| !self.pp_current(*k))
-            }
-    }
-
-    /// When the controller learns of `id`'s loss: at its deferred kill notice or pending
-    /// detection (a zero-lead kill, arch §8.9), else now (a notice, a known end).
-    fn ss_loss_visible_at(&self, id: InstanceId) -> Time {
-        let notice = self.pp.kill_notices.keys().filter(|(_, x)| *x == id).map(|(at, _)| at.0);
-        let detection = self.pp.detections.values().filter_map(|d| match &d.failure.cause {
-            PpFailureCause::PhysicalLoss { victims, .. } if victims.iter().any(|v| v.instance == id) => {
-                Some(d.failure.detect_at)
-            }
-            _ => None,
+    /// The fence as the controller sees it (spec §3.3): broken by a known cause (abort now),
+    /// only by hidden causes (held until their detection), or intact. Physically: a fenced
+    /// device ended, was noticed or relaunched, one of the transaction's executions stopped, or
+    /// the role epoch moved by someone else.
+    fn txn_fence_view(&self, t: &ReshardTxn) -> FenceBreak {
+        let real = self.rt.role_epochs.get(&t.role).copied().unwrap_or(t.epoch);
+        let dead: Vec<InstanceId> = t.fence.devices.keys().filter(|id| !self.insts[id].alive()).copied().collect();
+        // A noticed or relaunched device is known at once.
+        let other = t.fence.devices.iter().any(|(id, &gen)| {
+            let i = &self.insts[id];
+            i.alive() && (i.noticed.is_some() || i.gen != gen)
         });
-        earliest_future(self.now, notice.chain(detection))
+        let stopped: Vec<ExecutionKey> = t.fenced_keys().into_iter().filter(|k| !self.rt_current(*k)).collect();
+        ControllerView::new(&self.loss).fence_break(t.role, t.epoch, real, dead, stopped, other)
     }
 
-    /// When an execution's stop becomes visible: its pending detection, else now.
-    fn ss_stop_visible_at(&self, key: ExecutionKey) -> Time {
-        earliest_future(
-            self.now,
-            self.pp
-                .detections
-                .values()
-                .filter(|d| d.failure.failed_execution == Some(key))
-                .map(|d| d.failure.detect_at),
-        )
-    }
-
-    /// Review r3 (N5): the earliest time the controller learns of any cause breaking the fence
-    /// (`None`: intact). Each cause has its own visibility (a dead device at its kill notice or
-    /// detection, a stopped execution at its detection, an epoch move at its loss's detection,
-    /// a notice or relaunch now): a known cause is never held behind an unrelated undetected
-    /// one, and a held transaction aborts when its own first cause becomes known.
-    fn ss_break_visible_at(&self, t: &SsTxn) -> Option<Time> {
-        let now = self.now;
-        let mut at: Option<Time> = None;
-        let mut see = |x: Time| at = Some(at.map_or(x, |a: Time| a.min(x)));
-        let cur = self.pp.epochs.get(&t.role).map_or(t.epoch.0, |e| e.0);
-        for e in (t.epoch.0 + 1)..=cur {
-            see(self.pp.epoch_visible.get(&(t.role, e)).copied().unwrap_or(now));
+    /// Re-judges the transaction's phase from its fence: a known break aborts, a hidden one
+    /// holds it (`HeldForDetection`), an intact fence re-arms a held one. Dead fenced devices
+    /// are pinned in the fence.
+    fn txn_refresh(&mut self) {
+        let Some(t) = self.rt.txn.as_ref() else { return };
+        if t.phase == TxnPhase::Aborting {
+            return;
         }
-        for (id, &gen) in &t.fence {
-            if !self.pp_available(*id) {
-                see(self.ss_loss_visible_at(*id));
-            } else if self.insts[id].gen != gen {
-                see(now);
-            }
+        let view = self.txn_fence_view(t);
+        let dead: Vec<InstanceId> = t.fence.devices.keys().filter(|id| !self.insts[id].alive()).copied().collect();
+        let t = self.rt.txn.as_mut().unwrap();
+        t.fence.dead_fenced.extend(dead);
+        let staged = t.staged();
+        let phase = match view {
+            FenceBreak::Known => TxnPhase::Aborting,
+            FenceBreak::Hidden(blocked_by) => TxnPhase::HeldForDetection { blocked_by },
+            FenceBreak::Intact if staged => TxnPhase::Staging,
+            FenceBreak::Intact => TxnPhase::Freezing,
+        };
+        if t.phase != phase {
+            let id = t.id.0;
+            let label = match &phase {
+                TxnPhase::HeldForDetection { blocked_by } => {
+                    format!("held:{}", blocked_by.iter().map(|c| c.0.to_string()).collect::<Vec<_>>().join(","))
+                }
+                TxnPhase::Aborting => "broken".into(),
+                _ => "rearm".into(),
+            };
+            t.phase = phase;
+            self.tr(|| format!("reshard:{id}:{label}"));
         }
-        let keys: Vec<ExecutionKey> =
-            if t.staging { t.keys.clone() } else { t.sources.iter().map(|(k, _)| *k).collect() };
-        for k in keys.into_iter().filter(|k| !self.pp_current(*k)) {
-            see(self.ss_stop_visible_at(k));
-        }
-        at
     }
 
-    /// The fence is broken and the controller knows it: abort now.
-    fn ss_known_broken(&self, t: &SsTxn) -> bool {
-        self.ss_break_visible_at(t).is_some_and(|at| at <= self.now)
+    /// Phase 1 (spec §2(d)): `cause` was detected. A transaction held on it is re-judged: it
+    /// aborts if the break is now known, else re-arms (or stays held on its other causes).
+    pub(in crate::driver) fn rt_on_cause_detected(&mut self, cause: CauseId) -> Result<(), String> {
+        let held = self.rt.txn.as_ref().is_some_and(
+            |t| matches!(&t.phase, TxnPhase::HeldForDetection { blocked_by } if blocked_by.contains(&cause)),
+        );
+        if held {
+            self.txn_refresh();
+        }
+        Ok(())
     }
 
-    /// Whether the transaction needs the start phase now (quiesced freeze, or an abort).
-    pub(in crate::driver) fn pp_txn_due(&self) -> bool {
-        self.pp.txn.as_ref().is_some_and(|t| {
-            t.abort
-                || self.ss_known_broken(t)
-                || (!t.staging
-                    && !self.ss_fence_broken(t)
-                    && t.sources.iter().all(|&(_, w)| self.engine.pp_quiesced(w)))
-        })
+    /// Whether the transaction needs the start phase now: an abort (known break), or a cutover
+    /// (intact, every frozen worker quiesced). A held transaction is never due.
+    pub(in crate::driver) fn rt_txn_due(&self) -> bool {
+        let Some(t) = self.rt.txn.as_ref() else { return false };
+        match &t.phase {
+            TxnPhase::Aborting => true,
+            TxnPhase::HeldForDetection { .. } => false,
+            phase => match self.txn_fence_view(t) {
+                FenceBreak::Known => true,
+                FenceBreak::Hidden(_) => false,
+                FenceBreak::Intact => {
+                    *phase == TxnPhase::Freezing && t.sources.iter().all(|&(_, w)| self.engine.worker_quiesced(w))
+                }
+            },
+        }
     }
 
     /// Start phase: abort a broken transaction, or cut over once every frozen worker quiesced.
     /// Returns whether it acted (the caller settles the resulting retirements first).
-    pub(in crate::driver) fn pp_txn_step(&mut self) -> Result<bool, String> {
-        let Some(txn) = &self.pp.txn else { return Ok(false) };
-        if txn.abort || self.ss_known_broken(txn) {
-            self.pp_txn_abort()?;
-            return Ok(true);
-        }
-        if self.ss_fence_broken(txn) {
-            return Ok(false); // Held until the detection.
-        }
-        if !txn.staging && txn.sources.iter().all(|&(_, w)| self.engine.pp_quiesced(w)) {
-            self.pp_txn_cutover()?;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    /// After loss collection: a loss that touched the transaction breaks it.
-    pub(in crate::driver) fn pp_txn_check_abort(&mut self) {
-        let broken = match &self.pp.txn {
-            Some(t) if !t.abort => self.ss_known_broken(t),
-            _ => false,
-        };
-        if broken {
-            self.pp.txn.as_mut().unwrap().abort = true;
+    pub(in crate::driver) fn rt_txn_step(&mut self) -> Result<bool, String> {
+        self.txn_refresh();
+        let Some(txn) = &self.rt.txn else { return Ok(false) };
+        match txn.phase {
+            TxnPhase::Aborting => {
+                self.txn_abort()?;
+                Ok(true)
+            }
+            TxnPhase::Freezing if txn.sources.iter().all(|&(_, w)| self.engine.worker_quiesced(w)) => {
+                self.txn_cutover()?;
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 
-    fn pp_txn_abort(&mut self) -> Result<(), String> {
-        let txn = self.pp.txn.take().unwrap();
+    /// After loss settlement: a loss that touched the transaction breaks (or holds) it.
+    pub(in crate::driver) fn rt_txn_check_abort(&mut self) {
+        self.txn_refresh();
+    }
+
+    fn txn_abort(&mut self) -> Result<(), String> {
+        let txn = self.rt.txn.take().unwrap();
         self.tr(|| format!("reshard:{}:abort", txn.id.0));
-        let live: Vec<ExecutionKey> = if txn.staging {
-            txn.keys.clone()
-        } else {
-            txn.sources.iter().map(|s| s.0).collect()
-        };
-        for k in live {
-            if self.pp_current(k) {
-                self.pp_invalidate(k, Some(PpRetirement::Reconfigure))?;
+        for k in txn.fenced_keys() {
+            if self.rt_current(k) {
+                self.rt_invalidate(k, Some(RetirementKind::Reconfigure))?;
             }
         }
         for c in txn.contexts {
@@ -471,25 +582,25 @@ impl Driver {
         stats.aborted += 1;
         let dt = self.now - txn.started;
         self.ss_stats(txn.role).reconfiguring_role_s += dt;
-        self.pp_finish_losses();
+        self.rt_settle_losses();
         Ok(())
     }
 
     fn ss_clear_flags(&mut self, role: Role) {
-        for g in self.pp.groups.values_mut().filter(|g| g.role == role) {
-            g.txn = false;
-            g.init_s = None;
+        for g in self.rt.replicas.iter_mut().filter(|g| g.role == role) {
+            g.in_txn = false;
+            g.init_s_override = None;
         }
     }
 
     /// An exported context that will not land: back to the one-shot replay (released now).
-    fn ss_replay(&mut self, role: Role, c: SsContext) {
-        let SsContext { i, mut req, from, .. } = c;
+    fn ss_replay(&mut self, role: Role, c: ReshardContext) {
+        let ReshardContext { i, mut req, from, .. } = c;
         let r = &self.buf.reqs[i];
         if r.status != Status::InEngine || r.attempts != req.submission_attempt {
             return;
         }
-        req.lose_worker(self.now);
+        req.lose_worker();
         let r = &mut self.buf.reqs[i];
         r.delivered = req.num_output_tokens;
         r.first_token_t = req.first_token_time;
@@ -498,27 +609,37 @@ impl Driver {
         r.status = Status::HeldFailed;
         r.payload = Payload::Il(req);
         self.obs.maybe_held.insert(i);
-        self.pp_hold_failure(role, Some(from), i, FailKind::WorkerKilled, self.now);
+        let lost = super::loss::LostAttempt {
+            req_idx: i,
+            id: self.buf.reqs[i].id.clone(),
+            attempt: self.buf.reqs[i].attempts,
+            worker: Some(from),
+            reason: FailKind::WorkerKilled,
+            failed_at: self.now,
+        };
+        if let Some(lost) = self.loss_file_failure(lost) {
+            let key = self.rt.worker_to_exec.get(&from).map(|a| a.key);
+            self.settle.request_failures.push((role, key, lost));
+        }
         self.ss_stats(role).replayed_contexts += 1;
     }
 
     /// A request ended (timeout, drop) while its context is owned by the transaction.
-    pub(in crate::driver) fn pp_txn_drop_context(&mut self, i: usize) -> bool {
-        let Some(txn) = self.pp.txn.as_mut() else { return false };
+    pub(in crate::driver) fn rt_txn_drop_context(&mut self, i: usize) -> bool {
+        let Some(txn) = self.rt.txn.as_mut() else { return false };
         let before = txn.contexts.len();
         txn.contexts.retain(|c| c.i != i);
         txn.contexts.len() < before
     }
 
-    fn pp_txn_cutover(&mut self) -> Result<(), String> {
-        let mut txn = self.pp.txn.take().unwrap();
+    fn txn_cutover(&mut self) -> Result<(), String> {
+        // Called with an intact fence only (the targets are fenced devices).
+        let mut txn = self.rt.txn.take().unwrap();
         let role = txn.role;
-        // Targets must still be usable (an idle device can end without touching any execution).
-        let ok = txn.targets.iter().flat_map(|t| &t.devices).all(|&d| self.pp_available(d) && self.insts[&d].booted);
-        if !ok || self.ss_fence_broken(&txn) {
-            txn.abort = true;
-            self.pp.txn = Some(txn);
-            return self.pp_txn_abort();
+        if txn.targets.iter().flat_map(|t| &t.devices).any(|d| !self.insts[d].booted) {
+            txn.phase = TxnPhase::Aborting;
+            self.rt.txn = Some(txn);
+            return self.txn_abort();
         }
         self.tr(|| format!("reshard:{}:cutover", txn.id.0));
         // Old placements: the frozen sources' members (contexts are read there).
@@ -526,8 +647,8 @@ impl Driver {
             .sources
             .iter()
             .map(|&(k, _)| {
-                let g = &self.pp.groups[&k.replica];
-                (k, (g.layout, self.replicas[k.replica.0].view.members.iter().map(|m| m.instance).collect()))
+                let g = &self.rt.replicas[k.replica.0];
+                (k, (g.layout, self.rt.replicas[k.replica.0].members.iter().map(|m| m.instance).collect()))
             })
             .collect();
         let ctx_bytes: BTreeMap<ExecutionKey, u64> =
@@ -543,15 +664,15 @@ impl Driver {
                     .idx(&req.request_id)
                     .ok_or_else(|| format!("export of unknown request {}", req.request_id))?;
                 self.ss_stats(role).kv_exported_bytes += bytes;
-                txn.contexts.push(SsContext { i, req, bytes, target: t, from: worker });
+                txn.contexts.push(ReshardContext { i, req, bytes, target: t, from: worker });
             }
         }
         for &(k, _) in &txn.sources {
-            self.pp_invalidate(k, Some(PpRetirement::Reconfigure))?;
+            self.rt_invalidate(k, Some(RetirementKind::Reconfigure))?;
         }
-        self.pp_finish_losses();
+        self.rt_settle_losses();
         // The transaction's own retirements moved the role epoch: expect the new one.
-        txn.epoch = self.pp.epochs[&role];
+        txn.epoch = self.rt.role_epochs[&role];
         // Re-slot: release the role's reservations, then reserve per target.
         let affected: BTreeSet<ReplicaId> = txn
             .targets
@@ -560,42 +681,44 @@ impl Driver {
             .chain(txn.retire.iter().copied())
             .chain(txn.sources.iter().map(|s| s.0.replica))
             .collect();
-        self.pp.reservations.retain(|_, k| !affected.contains(&k.execution.replica));
+        let ids: Vec<InstanceId> = self.rt.reservations.keys().copied().collect();
+        for id in ids {
+            self.rt_unreserve(id, |k| affected.contains(&k.execution.replica));
+        }
         for r in &affected {
-            let g = self.pp.groups.get_mut(r).unwrap();
-            g.slots.fill(RepairSlot::default());
+            let g = self.rt.replicas.get_mut(r.0).unwrap();
+            g.slots.fill(MemberSlot::default());
             g.revision += 1;
         }
         let init_s = self.ss_spec(role).init_s;
         let mut keys = Vec::new();
         for target in &txn.targets {
             let key = match target.replica {
-                Some(r) => self.replicas[r.0].key(),
-                None => self.pp_create(role, target.market),
+                Some(r) => self.rt.replicas[r.0].key(),
+                None => self.rt_new_replica(role, target.market, target.layout),
             };
-            let g = self.pp.groups.get_mut(&key.replica).unwrap();
+            let g = self.rt.replicas.get_mut(key.replica.0).unwrap();
             g.layout = target.layout;
             g.market = target.market;
-            g.slots = vec![RepairSlot::default(); target.devices.len()];
-            g.init_s = Some(init_s);
-            g.txn = true;
+            g.slots = vec![MemberSlot::default(); target.devices.len()];
+            g.init_s_override = Some(init_s);
+            g.in_txn = true;
             g.authorized = true;
             for (slot, &d) in target.devices.iter().enumerate() {
-                self.pp_reserve(PpMemberKey { execution: key, slot }, d);
+                self.rt_reserve(MemberKey { execution: key, slot }, d);
             }
-            self.replicas[key.replica.0].view.state = ReplicaState::Reconfiguring;
-            self.pp_event(key, "planned", None, target.devices.clone(), None);
+            self.rt.replicas[key.replica.0].state = ReplicaState::Reconfiguring;
+            self.rt_event(key, "planned", None, target.devices.clone());
             keys.push(key);
         }
         txn.keys = keys;
         txn.loads = self.ss_transfers(&txn, &old_members, &kv_ok, &no_reuse);
         // Fence from here: the targets, and each donor until its last leg completes.
-        txn.fence = txn
-            .targets
-            .iter()
-            .flat_map(|t| t.devices.iter().copied())
-            .map(|d| (d, self.insts[&d].gen))
-            .collect();
+        let mut fence = TxnFence::default();
+        for &d in txn.targets.iter().flat_map(|t| &t.devices) {
+            fence.insert(d, self.insts[&d].gen);
+        }
+        txn.fence = fence;
         for leg in txn.loads.values().flat_map(|l| &l.legs).filter(|l| l.bytes > 0) {
             if let Some(d) = leg.donor {
                 *txn.donor_legs.entry(d).or_default() += 1;
@@ -604,11 +727,11 @@ impl Driver {
         }
         let dropped = kv_ok.iter().zip(&txn.targets).filter(|(ok, t)| !**ok && t.source.is_some()).count();
         self.ss_stats(role).staging_dropped_replicas += dropped as u64;
-        txn.staging = true;
+        txn.phase = TxnPhase::Staging;
         let keys = txn.keys.clone();
-        self.pp.txn = Some(txn);
+        self.rt.txn = Some(txn);
         for key in keys {
-            self.pp_authorize(key);
+            self.rt_authorize(key);
         }
         Ok(())
     }
@@ -617,7 +740,7 @@ impl Driver {
     /// their old weights before loading.
     fn ss_staging(
         &self,
-        txn: &SsTxn,
+        txn: &ReshardTxn,
         old: &BTreeMap<ExecutionKey, (LayoutId, Vec<InstanceId>)>,
         ctx_bytes: &BTreeMap<ExecutionKey, u64>,
     ) -> (Vec<bool>, BTreeSet<InstanceId>) {
@@ -637,7 +760,7 @@ impl Driver {
         let stages = &spec.stages;
         let resident_bytes = |d: InstanceId| {
             self.insts[&d]
-                .pp_resident
+                .resident_stage
                 .and_then(|(l, s)| stages.get(&l).and_then(|st| st.get(s)).map(|x| x.weight_bytes))
                 .unwrap_or(0)
         };
@@ -648,7 +771,7 @@ impl Driver {
                 for (s, &d) in t.devices.iter().enumerate() {
                     let keep = !no_reuse.contains(&d);
                     let ret = if keep {
-                        crate::policy::reshard_plan::weight_reuse(stages, self.insts[&d].pp_resident, t.layout, s)
+                        crate::policy::reshard_plan::weight_reuse(stages, self.insts[&d].resident_stage, t.layout, s)
                     } else {
                         0
                     };
@@ -698,46 +821,47 @@ impl Driver {
     /// missing ones come from a peer that holds them or the checkpoint; KV legs per old member.
     fn ss_transfers(
         &mut self,
-        txn: &SsTxn,
+        txn: &ReshardTxn,
         old: &BTreeMap<ExecutionKey, (LayoutId, Vec<InstanceId>)>,
         kv_ok: &[bool],
         no_reuse: &BTreeSet<InstanceId>,
-    ) -> BTreeMap<PpMemberKey, SsLoad> {
+    ) -> BTreeMap<MemberKey, MemberLoad> {
         let role = txn.role;
         let spec = self.ss_spec(role).clone();
         let stages = &spec.stages;
         let retained_ids: BTreeSet<InstanceId> = self
-            .pp
-            .groups
+            .rt
+            .replicas
             .iter()
-            .filter(|(r, g)| g.role == role && !g.txn && self.replicas[r.0].view.state == ReplicaState::Serving)
-            .flat_map(|(r, _)| self.replicas[r.0].view.members.iter().map(|m| m.instance))
+            .filter(|g| g.role == role && !g.in_txn && g.state == ReplicaState::Serving)
+            .flat_map(|g| g.members.iter().map(|m| m.instance))
             .collect();
-        // Donors: alive role devices holding a resident stage, not serving elsewhere.
+        // Donors: available role devices (alive, not noticed: as the fence judges them;
+        // SpotServe fix #3) holding a resident stage, not serving elsewhere.
         let donors: Vec<(InstanceId, usize, rp::Held)> = self
             .insts
             .values()
-            .filter(|i| i.role == role && self.pp_available(i.id()) && !no_reuse.contains(&i.id()))
+            .filter(|i| i.role == role && self.rt_available(i.id()) && !no_reuse.contains(&i.id()))
             .filter(|i| !retained_ids.contains(&i.id()))
-            .filter_map(|i| Some((i.id(), i.node?, rp::held(stages, i.pp_resident)?)))
+            .filter_map(|i| Some((i.id(), i.node?, rp::held(stages, i.resident_stage)?)))
             .collect();
         let node_of: BTreeMap<InstanceId, usize> = donors.iter().map(|d| (d.0, d.1)).collect();
         let mut out = BTreeMap::new();
-        let mut stats = SsStats::default();
+        let mut stats = ReshardStats::default();
         for (t, target) in txn.targets.iter().enumerate() {
             let st = &stages[&target.layout];
             let key = txn.keys[t];
             for (s, &d) in target.devices.iter().enumerate() {
-                let member = PpMemberKey { execution: key, slot: s };
+                let member = MemberKey { execution: key, slot: s };
                 let own = donors.iter().find(|x| x.0 == d).map(|x| x.2);
                 let others: Vec<(InstanceId, rp::Held)> =
                     donors.iter().filter(|x| x.0 != d).map(|x| (x.0, x.2)).collect();
                 let sup = rp::supply(stages, target.layout, s, own, &others);
                 stats.weight_retained_bytes += sup.retained;
-                let mut load = SsLoad::default();
+                let mut load = MemberLoad::default();
                 for (id, bytes) in sup.peers {
                     stats.weight_peer_planned_bytes += bytes;
-                    load.legs.push(SsLeg {
+                    load.legs.push(ReshardLeg {
                         bytes,
                         src: IlEndpoint::Node(node_of[&id]),
                         cap: spec.flow_cap_bytes_per_s,
@@ -747,11 +871,11 @@ impl Driver {
                 }
                 if sup.checkpoint > 0 {
                     stats.weight_checkpoint_planned_bytes += sup.checkpoint;
-                    let cap = match self.pp_spec(role).layout_stages(target.layout).and_then(|w| w.get(s)) {
+                    let cap = match self.rt.layout(role, target.layout).and_then(|l| l.stages.get(s)) {
                         Some(WeightLoad::Flow { cap_bytes_per_s, .. }) => *cap_bytes_per_s,
                         _ => None,
                     };
-                    load.legs.push(SsLeg {
+                    load.legs.push(ReshardLeg {
                         bytes: sup.checkpoint,
                         src: IlEndpoint::External(WEIGHT_SOURCE.into()),
                         cap,
@@ -787,7 +911,7 @@ impl Driver {
                     continue;
                 }
                 stats.kv_wire_planned_bytes += bytes;
-                out.entry(PpMemberKey { execution: key, slot: j }).or_insert_with(SsLoad::default).legs.push(SsLeg {
+                out.entry(MemberKey { execution: key, slot: j }).or_insert_with(MemberLoad::default).legs.push(ReshardLeg {
                     bytes,
                     src: IlEndpoint::Node(self.insts[&donor].node.unwrap()),
                     cap: spec.flow_cap_bytes_per_s,
@@ -806,25 +930,25 @@ impl Driver {
     }
 
     /// The load plan of a re-shard target member, if `key` is one, with each stage's donor.
-    pub(in crate::driver) fn pp_txn_load_plan(
+    pub(in crate::driver) fn rt_txn_load_plan(
         &mut self,
-        key: PpMemberKey,
+        key: MemberKey,
         instance: InstanceId,
     ) -> Result<Option<(LoadPlan, Vec<Option<InstanceId>>)>, String> {
-        let Some(load) = self.pp.txn.as_ref().filter(|t| t.staging).and_then(|t| t.loads.get(&key)).cloned() else {
+        let Some(load) = self.rt.txn.as_ref().filter(|t| t.staged()).and_then(|t| t.loads.get(&key)).cloned() else {
             return Ok(None);
         };
         let node = self.insts[&instance].node.ok_or_else(|| format!("PP member {} has no node", instance.0))?;
-        let group = &self.pp.groups[&key.execution.replica];
-        let deser = match self.pp_spec(group.role).layout_stages(group.layout).and_then(|w| w.get(key.slot)) {
+        let group = &self.rt.replicas[key.execution.replica.0];
+        let deser = match self.rt.layout(group.role, group.layout).and_then(|l| l.stages.get(key.slot)) {
             Some(WeightLoad::Flow { deser_s, .. }) => *deser_s,
             #[cfg(test)]
             Some(WeightLoad::Fixed { s }) => *s,
             _ => 0.0,
         };
         // The device's old weights are being replaced: no longer a resident stage.
-        self.insts.get_mut(&instance).unwrap().pp_resident = None;
-        let legs: Vec<SsLeg> = load.legs.into_iter().filter(|l| l.bytes > 0).collect();
+        self.insts.get_mut(&instance).unwrap().resident_stage = None;
+        let legs: Vec<ReshardLeg> = load.legs.into_iter().filter(|l| l.bytes > 0).collect();
         let donors = legs.iter().map(|l| l.donor).collect();
         let stages: Vec<LoadStage> = legs
             .into_iter()
@@ -833,10 +957,10 @@ impl Driver {
         Ok(Some((
             LoadPlan {
                 readiness: LoadReadiness {
-                    pp: Some(key),
+                    members: vec![key],
                     required_stages: (0..stages.len()).collect(),
-                    replicas: vec![key.execution.replica],
                     deser_s: deser * load.checkpoint_frac,
+                    keep_state: false,
                 },
                 stages,
             },
@@ -845,93 +969,85 @@ impl Driver {
     }
 
     /// The flows `first..` were just submitted for a re-shard member's `donors` legs.
-    pub(in crate::driver) fn pp_txn_register_legs(&mut self, first: usize, donors: Vec<Option<InstanceId>>) {
-        let Some(txn) = self.pp.txn.as_mut() else { return };
+    pub(in crate::driver) fn rt_txn_register_legs(&mut self, first: usize, donors: Vec<Option<InstanceId>>) {
+        let Some(txn) = self.rt.txn.as_mut() else { return };
         for (j, d) in donors.into_iter().enumerate() {
             if let (Some(d), Some(f)) = (d, self.flows.get(first + j)) {
                 txn.leg_donor.insert(f.id.clone(), d);
+                self.rt.flows_by_donor.entry(d).or_default().insert(f.id.clone());
             }
         }
     }
 
-    /// Review r3 (N2): a device's physical loss stops every re-shard leg it sources, at the
-    /// kill (the bytes moved so far are recorded and billed). The donor stays fenced (its legs
-    /// never complete), so the transaction holds until the loss is visible, then aborts.
-    pub(in crate::driver) fn pp_txn_instance_lost(&mut self, id: InstanceId) {
-        let Some(txn) = self.pp.txn.as_ref() else { return };
-        let fids: Vec<String> =
-            txn.leg_donor.iter().filter(|(_, d)| **d == id).map(|(f, _)| f.clone()).collect();
-        for fid in fids {
-            let Some(k) = self.flows.iter().rposition(|f| f.id == fid && f.end.is_none()) else { continue };
-            let rem = self.engine.cancel_flow_remaining(&fid).unwrap_or(0.0);
-            let bytes = self.flows[k].bytes;
-            self.flows[k].moved = Some(bytes - (rem.round() as u64).min(bytes));
-            self.flows[k].end = Some(self.now);
-            self.flows[k].cancelled = true;
-            self.tr(|| format!("flow_cancel:{fid}"));
-        }
-    }
-
     /// The node-to-node protocol of `instance`'s role's re-shard legs (`None`: the NICs' own).
-    pub(in crate::driver) fn ss_flow_protocol(&self, instance: InstanceId) -> Option<String> {
+    pub(in crate::driver) fn reshard_flow_protocol(&self, instance: InstanceId) -> Option<String> {
         let role = self.insts.get(&instance)?.role;
-        self.pp_spec(role).reshard.as_ref()?.flow_protocol.clone()
+        self.role_spec(role)?.pp.as_ref()?.reshard.as_ref()?.flow_protocol.clone()
     }
 
     /// A re-shard leg completed: its donor leaves the fence after its last leg (review fix:
-    /// per leg, not per member).
-    pub(in crate::driver) fn pp_txn_leg_done(&mut self, fid: &str) {
-        let Some(txn) = self.pp.txn.as_mut() else { return };
+    /// per leg, not per member) unless it died ([`TxnFence::dead_fenced`]). A killed donor's
+    /// legs are cancelled at the kill (`rt_cancel_incident_flows`) and never complete.
+    pub(in crate::driver) fn rt_txn_leg_done(&mut self, fid: &str) {
+        let Some(txn) = self.rt.txn.as_mut() else { return };
         let Some(d) = txn.leg_donor.remove(fid) else { return };
         let Some(n) = txn.donor_legs.get_mut(&d) else { return };
         *n -= 1;
         if *n == 0 {
             txn.donor_legs.remove(&d);
             if !txn.targets.iter().any(|t| t.devices.contains(&d)) {
-                txn.fence.remove(&d);
+                txn.fence.release(d);
             }
         }
     }
 
+    /// Whether the transaction can publish now: staged, fence intact in the controller's view
+    /// (a held one is never due), and every target ready at the start fence.
+    fn txn_publishable(&self, txn: &ReshardTxn) -> bool {
+        txn.phase == TxnPhase::Staging
+            && !txn.keys.is_empty()
+            && self.txn_fence_view(txn) == FenceBreak::Intact
+            && txn.keys.iter().all(|&key| {
+                let Some(&worker) = self.rt.pending_activations.get(&key) else { return false };
+                self.rt_current(key)
+                    && self.rt.replicas[key.replica.0].worker == Some(worker)
+                    && self.rt.replicas[key.replica.0].slots.iter().all(|s| {
+                        s.ready
+                            && s.occupant
+                                .is_some_and(|id| self.rt_available(id) && s.physical_gen == Some(self.insts[&id].gen))
+                    })
+            })
+    }
+
+    /// Phase 8: the transaction's targets are all ready to publish.
+    pub(in crate::driver) fn rt_txn_publish_due(&self) -> bool {
+        self.rt.txn.as_ref().is_some_and(|t| self.txn_publishable(t))
+    }
+
     /// Publish once every target is ready: one activation step, one epoch advance, contexts
     /// land, then ready callbacks. Returns whether it published.
-    pub(in crate::driver) fn pp_txn_publish(&mut self) -> Result<bool, String> {
-        let Some(txn) = self.pp.txn.as_ref().filter(|t| t.staging && !t.abort) else { return Ok(false) };
-        // Revalidated here; a broken fence aborts at the next start phase.
-        if self.ss_fence_broken(txn) {
+    pub(in crate::driver) fn rt_txn_publish(&mut self) -> Result<bool, String> {
+        if !self.rt_txn_publish_due() {
             return Ok(false);
         }
-        for &key in &txn.keys {
-            let Some(&worker) = self.pp.activations.get(&key) else { return Ok(false) };
-            if !self.pp_current(key) || self.pp.groups[&key.replica].worker != Some(worker) {
-                return Ok(false);
-            }
-            let group = &self.pp.groups[&key.replica];
-            if !group.slots.iter().all(|s| {
-                s.ready
-                    && s.occupant.is_some_and(|id| self.pp_available(id) && s.physical_gen == Some(self.insts[&id].gen))
-            }) {
-                return Ok(false);
-            }
-        }
-        let txn = self.pp.txn.take().unwrap();
+        let txn = self.rt.txn.take().unwrap();
         self.tr(|| format!("reshard:{}:publish", txn.id.0));
         let mut workers = Vec::new();
         for &key in &txn.keys {
-            let worker = self.pp.activations.remove(&key).unwrap();
-            self.engine.activate_pp_worker(worker)?;
-            let group = self.pp.groups.get_mut(&key.replica).unwrap();
+            let worker = self.rt.pending_activations.remove(&key).unwrap();
+            self.engine.activate_worker(worker)?;
+            let group = self.rt.replicas.get_mut(key.replica.0).unwrap();
             let ids: Vec<_> = group.slots.iter().map(|s| s.occupant.unwrap()).collect();
             let layout = group.layout;
             group.authorized = false;
-            group.txn = false;
-            group.init_s = None;
-            group.slots.fill(RepairSlot::default());
-            self.replicas[key.replica.0].view.state = ReplicaState::Serving;
+            group.in_txn = false;
+            group.init_s_override = None;
+            group.slots.fill(MemberSlot::default());
+            self.rt.replicas[key.replica.0].state = ReplicaState::Serving;
             for (slot, &id) in ids.iter().enumerate() {
-                self.pp.reservations.remove(&id);
+                self.rt.reservations.remove(&id);
                 let inst = self.insts.get_mut(&id).unwrap();
-                inst.pp_resident = Some((layout, slot));
+                inst.resident_stage = Some((layout, slot));
                 if inst.standby {
                     inst.standby = false;
                     inst.promote_applied_s = Some(self.now);
@@ -942,11 +1058,11 @@ impl Driver {
                 inst.set_state(self.now, LifecycleState::Serving);
                 self.event("ready_join", Some(id), None, json!({ "standby": false }));
             }
-            self.pp_event(key, "joined", Some(worker), ids.clone(), None);
+            self.rt_event(key, "joined", Some(worker), ids.clone());
             workers.push((worker, ids[0]));
         }
         self.ss_clear_flags(txn.role);
-        self.pp.epochs.get_mut(&txn.role).unwrap().0 += 1;
+        self.rt.role_epochs.get_mut(&txn.role).unwrap().0 += 1;
         let role = txn.role;
         let mut contexts = txn.contexts;
         contexts.sort_by_key(|c| c.i);
@@ -956,7 +1072,7 @@ impl Driver {
                 continue;
             }
             let (worker, first) = workers[c.target];
-            let SsContext { i, req, bytes, from, target } = c;
+            let ReshardContext { i, req, bytes, from, target } = c;
             match self.engine.import_pp_context(worker, req) {
                 Ok(()) => {
                     self.buf.reqs[i].instance = Some(first);
@@ -964,7 +1080,7 @@ impl Driver {
                     stats.kv_migrated_requests += 1;
                     stats.kv_landed_bytes += bytes;
                 }
-                Err(req) => self.ss_replay(role, SsContext { i, req: *req, bytes, target, from }),
+                Err(req) => self.ss_replay(role, ReshardContext { i, req: *req, bytes, target, from }),
             }
         }
         let stats = self.ss_stats(role);
@@ -973,35 +1089,31 @@ impl Driver {
         self.ss_stats(role).reconfiguring_role_s += dt;
         self.submit_pending()?;
         for key in txn.keys {
-            self.dispatch(None, |p, c| p.on_replica_ready(c, key))?;
+            self.dispatch_replica_ready(key)?;
         }
         Ok(true)
     }
 
     // ---- Ctx reads (pp_spotserve)
 
-    pub(in crate::driver) fn pp_layout_stage_info(&self, role: Role, layout: LayoutId) -> Vec<PpStageInfo> {
-        self.role_spec(role)
-            .and_then(|s| s.pp.as_ref())
-            .and_then(|p| p.reshard.as_ref())
-            .and_then(|r| r.stages.get(&layout).cloned())
-            .unwrap_or_default()
+    pub(in crate::driver) fn pp_layout_stage_info(&self, role: Role, layout: LayoutId) -> Vec<StageInfo> {
+        self.rt.layout(role, layout).map(|l| l.stage_info.clone()).unwrap_or_default()
     }
 
     pub(in crate::driver) fn pp_resident_of(&self, id: InstanceId) -> Option<(LayoutId, usize)> {
-        self.insts.get(&id).and_then(|i| i.pp_resident)
+        self.insts.get(&id).and_then(|i| i.resident_stage)
     }
 
     pub(in crate::driver) fn pp_replica_context_bytes(&self, id: ReplicaId) -> u64 {
-        let Some(g) = self.pp.groups.get(&id) else { return 0 };
-        if self.replicas[id.0].view.state != ReplicaState::Serving {
+        let Some(g) = self.rt.replicas.get(id.0) else { return 0 };
+        if self.rt.replicas[id.0].state != ReplicaState::Serving {
             return 0;
         }
         g.worker.map_or(0, |w| self.engine.worker_context_bytes(w))
     }
 
-    pub(in crate::driver) fn pp_txn_of(&self, role: Role) -> Option<PpRoleTxnId> {
-        self.pp.txn.as_ref().filter(|t| t.role == role).map(|t| t.id)
+    pub(in crate::driver) fn pp_txn_of(&self, role: Role) -> Option<RoleTxnId> {
+        self.rt.txn.as_ref().filter(|t| t.role == role).map(|t| t.id)
     }
 
     /// summary.json `pp.<role>.spotserve` (docs/schemas.md §6.7). Window `[t_warm, t_end]`.
@@ -1009,10 +1121,10 @@ impl Driver {
     /// fleet had. `idle_billed_instance_s`: billed (running) instance-seconds of the role not
     /// attached to a live replica execution, counting each live attached device once.
     /// `*_moved_bytes`: bytes of re-shard legs that completed (cancelled legs excluded).
-    pub(in crate::driver) fn ss_summary(&self, role: Role, init_s: f64, planned_width: usize) -> serde_json::Value {
+    pub(in crate::driver) fn reshard_summary(&self, role: Role, init_s: f64, planned_width: usize) -> serde_json::Value {
         let (t0, t1) = (self.p.t_warm, self.p.t_end);
-        let baseline = self.pp.warm.get(&role).map_or(0, |w| w.0);
-        let events: Vec<_> = self.pp.events.iter().filter(|e| e.role == role).collect();
+        let baseline = self.rt.warm.get(&role).map_or(0, |w| w.0);
+        let events: Vec<_> = self.rt.events.iter().filter(|e| e.role == role).collect();
         let insts: Vec<_> = self.insts.values().filter(|x| x.role == role).collect();
         let span = |x: &Inst| x.phys.timeline.running_at.map(|a| (a, x.end.map_or(f64::INFINITY, |e| e.0)));
         // Breakpoints: replica events and instance billing edges.
@@ -1061,8 +1173,8 @@ impl Driver {
                 .map(|f| f.bytes)
                 .sum()
         };
-        let stats = self.pp.ss.get(&role).cloned().unwrap_or_default();
-        let mut v = serde_json::to_value(&stats).expect("SsStats serializes");
+        let stats = self.rt.ss.get(&role).cloned().unwrap_or_default();
+        let mut v = serde_json::to_value(&stats).expect("ReshardStats serializes");
         // Cancelled legs' partial bytes (billed as transfer).
         let partial: u64 = self
             .flows
@@ -1084,12 +1196,6 @@ impl Driver {
     }
 }
 
-/// The earliest of `times` after `now`, else `now` (already visible).
-fn earliest_future(now: Time, times: impl Iterator<Item = Time>) -> Time {
-    let t = times.filter(|&t| t > now).fold(f64::INFINITY, f64::min);
-    if t.is_finite() { t } else { now }
-}
-
-fn layer_counts(stages: &[PpStageInfo]) -> Vec<u32> {
+fn layer_counts(stages: &[StageInfo]) -> Vec<u32> {
     stages.iter().map(|s| s.layers).collect()
 }

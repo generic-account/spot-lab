@@ -1,32 +1,32 @@
-//! CORE recovery policies (arch §8.4): [`Drain`], [`Replay`], [`OverprovisionFallback`]; and
-//! the decode-migration policies [`MigrateAll`] (docs/design/migration.md §4.2, in [`migrate`])
-//! and [`Hybrid`] (`jit_hybrid`, `admission_hybrid`, `oracle_admission`: §4.3–§4.4, in
-//! [`hybrid`]).
+//! Recovery policies (convergence spec §2f; arch §8.4). Every policy is replica-keyed: it sees
+//! replicas of any width through one trait, a single-instance replica being the width-1 case.
+//! They see only what [`api::Ctx`] exposes: no output lengths, no future events.
 //!
-//! All three keep failed requests flowing with the default `on_failed` (resubmit now; the
-//! driver's buffer holds them while no worker is active) and replace lost capacity. They see only
-//! what [`Ctx`] exposes: no output lengths, no future events.
+//! * [`Drain`] and [`Replay`] keep failed requests flowing (resubmit now; the driver's buffer
+//!   holds them while no worker is active) and repair lost replicas in place ([`repair`]).
+//!   `vllm_restart` is `drain` under its old name.
+//! * [`OverprovisionFallback`] (availability.md §3.5.3), the decode-migration policies
+//!   [`migrate::MigrateAll`] and [`hybrid::Hybrid`] (migration.md §4.2–§4.4, their pure pieces
+//!   in [`decide`]), and the `P >= 2` reshaping policies [`shrink`] (restart smaller on
+//!   survivors) and [`spotserve`] (role-wide re-shard, planned by [`reshard_plan`]).
 
-use std::collections::{BTreeMap, BTreeSet};
-
+pub mod api;
+pub mod decide;
 pub mod hybrid;
 pub mod migrate;
 mod opf;
-mod pp_restart;
-mod pp_shrink;
-mod pp_spotserve;
+pub(crate) mod repair;
 pub mod reshard_plan;
-pub use pp_restart::VllmRestart;
-pub use pp_spotserve::PpSpotServe;
-pub use pp_shrink::{PpRestore, PpShrinkRestart, ShrinkParams};
-pub use hybrid::{Hybrid, HybridKind};
-pub use migrate::{MigrateAll, MigrateParams, OutputSurvival, PolicyInputs};
-pub use opf::OverprovisionFallback;
+pub mod shrink;
+pub mod spotserve;
+pub mod tags;
 
-use spotlab_core::{
-    Ctx, InstanceId, InstanceView, LaunchOutcome, LaunchPurpose, LaunchRequest, RecoveryPolicy,
-    RequestId, Time,
-};
+use api::{Ctx, ExecutionKey, InstanceId, RecoveryPolicy, ReplicaLost, Time};
+use repair::{resubmit_lost, Repair};
+
+pub use decide::{MigrateParams, OutputSurvival, PolicyInputs};
+pub use opf::OverprovisionFallback;
+pub use shrink::{PpRestore, ShrinkParams};
 
 /// When `Drain` and `Replay` launch the replacement of a lost instance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -115,48 +115,6 @@ pub struct PolicyParams {
     pub shrink: ShrinkParams,
 }
 
-/// Builds a policy by its experiment name. `replace_at` applies to `drain`, `replay`, the
-/// migration policies and `overprovision_fallback`; `inputs` carries workload-level fits (the
-/// output-length survival, the max-gap SLO).
-pub fn by_name(
-    name: &str,
-    params: &PolicyParams,
-    inputs: &PolicyInputs,
-) -> Result<Box<dyn RecoveryPolicy>, String> {
-    let r = params.replace_at;
-    match (name, r) {
-        ("vllm_restart", r) => Ok(Box::new(VllmRestart::new(r.unwrap_or_default()))),
-        ("pp_shrink_restart", r) => Ok(Box::new(PpShrinkRestart::new(r.unwrap_or_default(), params.shrink))),
-        ("pp_spotserve", r) => Ok(Box::new(PpSpotServe::new(r.unwrap_or_default()))),
-        ("drain", r) => Ok(Box::new(Drain::new(r.unwrap_or_default()))),
-        ("replay", r) => Ok(Box::new(Replay::new(r.unwrap_or_default()))),
-        ("migrate_all", r) => Ok(Box::new(MigrateAll::new(
-            params.migrate.clone(),
-            r.unwrap_or_default(),
-            inputs,
-        ))),
-        ("overprovision_fallback", r) => Ok(Box::new(OverprovisionFallback::with_params(
-            params.standby_weights_resident,
-            r.unwrap_or_default(),
-            params.opf,
-        ))),
-        ("jit_hybrid" | "admission_hybrid" | "oracle_admission", r) => {
-            let kind = match name {
-                "jit_hybrid" => HybridKind::Jit,
-                "admission_hybrid" => HybridKind::Admission,
-                _ => HybridKind::Oracle,
-            };
-            Ok(Box::new(Hybrid::new(
-                kind,
-                params.migrate.clone(),
-                r.unwrap_or_default(),
-                inputs,
-            )))
-        }
-        _ => Err(format!("unknown policy {name:?}")),
-    }
-}
-
 /// Whether policy `name` supports configured PP roles (pp.md §6.4–§6.5).
 pub fn supports_pp(name: &str) -> bool {
     matches!(name, "vllm_restart" | "pp_shrink_restart" | "pp_spotserve")
@@ -188,140 +146,59 @@ pub fn migrates(name: &str) -> bool {
     )
 }
 
-/// Retry delay when an availability answer carries no future `until`.
-const RETRY_S: f64 = 60.0;
-
-/// Launches retried after `Unavailable { until }`, keyed by timer tag.
-#[derive(Default)]
-struct Retries {
-    next_tag: u64,
-    pending: BTreeMap<u64, LaunchRequest>,
-}
-
-impl Retries {
-    fn retry_at(&mut self, ctx: &mut dyn Ctx, req: LaunchRequest, until: Time) {
-        let now = ctx.now();
-        let t = if until.is_finite() && until > now {
-            until
-        } else {
-            now + RETRY_S
-        };
-        let tag = self.next_tag;
-        self.next_tag += 1;
-        self.pending.insert(tag, req);
-        ctx.set_timer(t, tag);
-    }
-}
-
-/// Request for a replacement of `v` (same role, type and market).
-fn replacement_of(v: &InstanceView, standby: bool, weights_resident: bool) -> LaunchRequest {
-    LaunchRequest {
-        role: v.slot.key_ns.role(),
-        instance_type: v.slot.pool.instance_type.clone(),
-        market: v.market,
-        standby,
-        weights_resident,
-        purpose: if standby { LaunchPurpose::Standby } else { LaunchPurpose::Replacement },
-    }
-}
-
-/// Launches `req`, retrying at `until` when unavailable.
-fn launch_or_retry(ctx: &mut dyn Ctx, retries: &mut Retries, req: LaunchRequest) {
-    if let LaunchOutcome::Unavailable { until } = ctx.launch(req.clone()) {
-        retries.retry_at(ctx, req, until);
-    }
-}
-
-/// One-for-one replacement of lost instances at the kill or at the notice ([`ReplaceAt`]);
-/// shared by [`Drain`] and [`Replay`].
-#[derive(Default)]
-struct Replacer {
-    at: ReplaceAt,
-    retries: Retries,
-    /// Noticed instances already replaced at their notice.
-    replaced: BTreeSet<InstanceId>,
-}
-
-impl Replacer {
-    fn replace(&mut self, ctx: &mut dyn Ctx, inst: InstanceId) {
-        if let Some(v) = ctx.instance(inst) {
-            // Like-for-like: a lost standby is replaced by a standby (same weight residency).
-            let req = replacement_of(&v, v.standby, v.standby && v.weights_resident);
-            launch_or_retry(ctx, &mut self.retries, req);
-        }
-    }
-
-    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId) {
-        if self.at == ReplaceAt::Notice && self.replaced.insert(inst) {
-            self.replace(ctx, inst);
-        }
-    }
-
-    fn on_kill(&mut self, ctx: &mut dyn Ctx, inst: InstanceId) {
-        if !self.replaced.remove(&inst) {
-            self.replace(ctx, inst);
-        }
-    }
-
-    fn on_timer(&mut self, ctx: &mut dyn Ctx, tag: u64) {
-        if let Some(req) = self.retries.pending.remove(&tag) {
-            launch_or_retry(ctx, &mut self.retries, req);
-        }
-    }
-}
-
-/// `Drain`: finish in-flight work until the kill (the driver already stopped admission and
-/// re-routed unstarted requests at the notice); the remainder is replayed by the buffer. A
-/// replacement is launched at the kill, or at the notice with [`ReplaceAt::Notice`].
-#[derive(Default)]
+/// `Drain`: in-flight work runs until the loss (the driver already stopped admission and
+/// re-routed unstarted requests at the notice); the remainder is replayed by the buffer and
+/// the replica is repaired in place.
 pub struct Drain {
-    r: Replacer,
+    name: &'static str,
+    r: Repair,
 }
 
 impl Drain {
     pub fn new(replace_at: ReplaceAt) -> Self {
-        Drain {
-            r: Replacer {
-                at: replace_at,
-                ..Replacer::default()
-            },
-        }
+        Self::named("drain", replace_at)
+    }
+
+    /// The same policy under a configured alias (`vllm_restart`).
+    pub fn named(name: &'static str, replace_at: ReplaceAt) -> Self {
+        Drain { name, r: Repair::new(replace_at) }
     }
 }
 
 impl RecoveryPolicy for Drain {
     fn name(&self) -> &'static str {
-        "drain"
+        self.name
     }
-    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _deadline: Time) {
-        self.r.on_notice(ctx, inst);
+    fn on_member_notice(&mut self, ctx: &mut dyn Ctx, execution: Option<ExecutionKey>, inst: InstanceId, _deadline: Time) {
+        self.r.on_member_notice(ctx, execution, inst);
     }
-    fn on_kill(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _f: &[RequestId], _lz: bool) {
-        self.r.on_kill(ctx, inst);
+    fn on_replica_lost(&mut self, ctx: &mut dyn Ctx, lost: &ReplicaLost) {
+        resubmit_lost(ctx, lost);
+        self.r.on_replica_lost(ctx, lost);
     }
-    fn on_ready(&mut self, _ctx: &mut dyn Ctx, _inst: InstanceId) {}
+    fn on_replica_ready(&mut self, _ctx: &mut dyn Ctx, execution: Option<ExecutionKey>, _standby: Option<InstanceId>) {
+        if let Some(key) = execution {
+            self.r.on_replica_ready(key);
+        }
+    }
+    fn on_replica_drained(&mut self, ctx: &mut dyn Ctx, execution: ExecutionKey) {
+        self.r.on_replica_drained(ctx, execution);
+    }
     fn on_timer(&mut self, ctx: &mut dyn Ctx, tag: u64) {
         self.r.on_timer(ctx, tag);
     }
 }
 
-/// `Replay`: at the notice, kill the IL workers (not the instance) so their requests are
-/// resubmitted elsewhere at once; the instance idles until the provider's kill, staying
-/// provider-terminated and refund-eligible. A replacement is launched at the kill, or at the
-/// notice with [`ReplaceAt::Notice`].
-#[derive(Default)]
+/// `Replay`: at the notice, kill the replica's workers (not its instances) so their requests
+/// are resubmitted elsewhere at once; the instances idle until the provider takes them,
+/// staying provider-terminated and refund-eligible. The replica is repaired in place.
 pub struct Replay {
-    r: Replacer,
+    r: Repair,
 }
 
 impl Replay {
     pub fn new(replace_at: ReplaceAt) -> Self {
-        Replay {
-            r: Replacer {
-                at: replace_at,
-                ..Replacer::default()
-            },
-        }
+        Replay { r: Repair::new(replace_at) }
     }
 }
 
@@ -329,15 +206,65 @@ impl RecoveryPolicy for Replay {
     fn name(&self) -> &'static str {
         "replay"
     }
-    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _deadline: Time) {
-        ctx.kill_workers(inst);
-        self.r.on_notice(ctx, inst);
+    fn on_member_notice(&mut self, ctx: &mut dyn Ctx, execution: Option<ExecutionKey>, inst: InstanceId, _deadline: Time) {
+        // Plan the replacement first: the plan names the execution that is still serving.
+        self.r.on_member_notice(ctx, execution, inst);
+        if let Some(key) = execution {
+            ctx.kill_workers(key);
+        }
     }
-    fn on_kill(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, _f: &[RequestId], _lz: bool) {
-        self.r.on_kill(ctx, inst);
+    fn on_replica_lost(&mut self, ctx: &mut dyn Ctx, lost: &ReplicaLost) {
+        resubmit_lost(ctx, lost);
+        self.r.on_replica_lost(ctx, lost);
     }
-    fn on_ready(&mut self, _ctx: &mut dyn Ctx, _inst: InstanceId) {}
+    fn on_replica_ready(&mut self, _ctx: &mut dyn Ctx, execution: Option<ExecutionKey>, _standby: Option<InstanceId>) {
+        if let Some(key) = execution {
+            self.r.on_replica_ready(key);
+        }
+    }
+    fn on_replica_drained(&mut self, ctx: &mut dyn Ctx, execution: ExecutionKey) {
+        self.r.on_replica_drained(ctx, execution);
+    }
     fn on_timer(&mut self, ctx: &mut dyn Ctx, tag: u64) {
         self.r.on_timer(ctx, tag);
     }
 }
+
+/// Builds a replica-keyed policy by its experiment name. `vllm_restart` is an alias of
+/// `drain`: the two differ only in the name they report.
+pub fn build(
+    name: &str,
+    params: &PolicyParams,
+    inputs: &PolicyInputs,
+) -> Result<Box<dyn RecoveryPolicy>, String> {
+    let at = params.replace_at.unwrap_or_default();
+    match name {
+        "drain" => Ok(Box::new(Drain::new(at))),
+        "vllm_restart" => Ok(Box::new(Drain::named("vllm_restart", at))),
+        "replay" => Ok(Box::new(Replay::new(at))),
+        "overprovision_fallback" => {
+            Ok(Box::new(OverprovisionFallback::new(params.standby_weights_resident, at, params.opf)))
+        }
+        "pp_shrink_restart" => Ok(Box::new(shrink::ShrinkRestart::new(at, params.shrink))),
+        "pp_spotserve" => Ok(Box::new(spotserve::SpotServe::new(at))),
+        "migrate_all" => Ok(Box::new(migrate::MigrateAll::new(params.migrate.clone(), at, inputs))),
+        "jit_hybrid" | "admission_hybrid" | "oracle_admission" => {
+            let kind = match name {
+                "jit_hybrid" => hybrid::HybridKind::Jit,
+                "admission_hybrid" => hybrid::HybridKind::Admission,
+                _ => hybrid::HybridKind::Oracle,
+            };
+            Ok(Box::new(hybrid::Hybrid::new(kind, params.migrate.clone(), at, inputs)))
+        }
+        _ => Err(format!("unknown policy {name:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod opf_tests;
+#[cfg(test)]
+mod pp_tests;
+#[cfg(test)]
+mod migrate_tests;

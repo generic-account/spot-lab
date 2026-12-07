@@ -370,6 +370,7 @@ impl Simulator {
 
             if self.engine.next_event_time().is_none() {
                 if self.should_terminate() {
+                    self.flush_final_window();
                     let _ = self.emit_progress(callback);
                     break;
                 }
@@ -419,30 +420,7 @@ impl Simulator {
                 .is_some_and(|_| self.engine.current_time() >= self.next_sample_time)
             {
                 let interval = self.sample_interval.unwrap();
-                let prefilling = self.engine.aggregate_prefilling();
-                let decoding = self.engine.aggregate_running() - prefilling;
-
-                let prefill_tokens = self.window_prefill_tokens;
-                let decode_tokens = self.window_decode_tokens;
-                let (ttft_mean, tpot_mean) = self.metrics.take_interval_latencies();
-
-                self.time_series.push(TimeSeriesPoint {
-                    time: self.engine.current_time(),
-                    arrivals: self.metrics.total_requests,
-                    running: self.engine.aggregate_running(),
-                    waiting: self.engine.aggregate_waiting(),
-                    kv_cache_util: self.engine.kv_cache_util(),
-                    num_prefilling: prefilling,
-                    num_decoding: decoding,
-                    prefill_tokens,
-                    decode_tokens,
-                    input_throughput: prefill_tokens as f64 / interval,
-                    output_throughput: decode_tokens as f64 / interval,
-                    ttft_interval_mean_ms: ttft_mean,
-                    tpot_interval_mean_ms: tpot_mean,
-                });
-                self.window_prefill_tokens = 0;
-                self.window_decode_tokens = 0;
+                self.push_time_series_point(interval);
                 self.next_sample_time += interval;
             }
 
@@ -462,12 +440,51 @@ impl Simulator {
                 // the same idle state, so materialize that snapshot before
                 // leaving the event loop.
                 self.maybe_capture_deadline();
+                self.flush_final_window();
                 let _ = self.emit_progress(callback);
                 break;
             }
         }
 
         Ok(())
+    }
+
+    /// At the end of a run: outputs commit at retirement (convergence), so the last passes'
+    /// tokens may fall after the last sample; close that partial window so every token counts.
+    fn flush_final_window(&mut self) {
+        if let Some(interval) = self.sample_interval {
+            if self.window_prefill_tokens > 0 || self.window_decode_tokens > 0 {
+                self.push_time_series_point(interval);
+            }
+        }
+    }
+
+    /// Close the current time-series window at the current time.
+    fn push_time_series_point(&mut self, interval: f64) {
+        let prefilling = self.engine.aggregate_prefilling();
+        let decoding = self.engine.aggregate_running() - prefilling;
+
+        let prefill_tokens = self.window_prefill_tokens;
+        let decode_tokens = self.window_decode_tokens;
+        let (ttft_mean, tpot_mean) = self.metrics.take_interval_latencies();
+
+        self.time_series.push(TimeSeriesPoint {
+            time: self.engine.current_time(),
+            arrivals: self.metrics.total_requests,
+            running: self.engine.aggregate_running(),
+            waiting: self.engine.aggregate_waiting(),
+            kv_cache_util: self.engine.kv_cache_util(),
+            num_prefilling: prefilling,
+            num_decoding: decoding,
+            prefill_tokens,
+            decode_tokens,
+            input_throughput: prefill_tokens as f64 / interval,
+            output_throughput: decode_tokens as f64 / interval,
+            ttft_interval_mean_ms: ttft_mean,
+            tpot_interval_mean_ms: tpot_mean,
+        });
+        self.window_prefill_tokens = 0;
+        self.window_decode_tokens = 0;
     }
 
     fn handle_iteration(&mut self, iter: &IterationInfo) {

@@ -441,7 +441,8 @@ def test_outputs_index_and_compact_cli(tmp_path, capsys):
     assert main(["outputs", "index", str(runs)]) == 0
     idx = O.read_index(runs)
     a = idx[(idx.run_id == A)].set_index("table")
-    assert set(a.index) == {"requests", "ts_fleet", "ts_role", "ts_replica", "actions"}
+    assert set(a.index) == {"requests", "ts_fleet", "ts_role", "ts_replica", "actions", "replica_events"}
+    assert a.loc["ts_replica", "schema"] == "ts_replica.v2"
     assert a.loc["requests", "rows"] == 30 and idx[idx.run_id == C]["level"].tolist() == ["legacy"]
     st = {s["column"]: s for s in a.loc["ts_fleet", "stats"]}
     fl = S.read_table(runs / A / "ts_fleet.parquet")

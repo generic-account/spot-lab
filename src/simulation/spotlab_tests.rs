@@ -160,6 +160,7 @@ fn ids<'a>(reqs: impl IntoIterator<Item = &'a Request>) -> Vec<String> {
 fn p1_decode_kill_keeps_the_delivered_first_token() {
     let fresh = || {
         let mut e = disagg(1, 2, 1e10, 16);
+        e.set_handoff_connector(HandoffConnector::FirstTokenWithKv);
         e.submit(Request::new("a".into(), 0, 0.0, 512, 32));
         e
     };
@@ -189,7 +190,7 @@ fn p1_decode_kill_keeps_the_delivered_first_token() {
         .iter()
         .filter_map(|o| o.iteration.as_ref())
         .flat_map(|it| it.progress.iter())
-        .filter(|p| p.request_id == "a")
+        .filter(|p| &*p.request_id == "a")
         .map(|p| p.num_output)
         .sum();
     assert_eq!(after, 32 - delivered, "no token produced twice");
@@ -207,6 +208,7 @@ fn p1_decode_kill_keeps_the_delivered_first_token() {
 #[test]
 fn p1_prefill_kill_mid_handoff_forgets_the_undelivered_first_token() {
     let mut e = disagg(2, 1, 5e8, 16);
+    e.set_handoff_connector(HandoffConnector::FirstTokenWithKv);
     e.submit(Request::new("a".into(), 0, 0.0, 512, 8));
     while e.handoffs_in_flight() == 0 {
         e.step().unwrap();
@@ -815,7 +817,7 @@ fn committed(outcomes: &[StepOutcome]) -> HashMap<String, Vec<CommittedTokens>> 
     for o in outcomes {
         for c in &o.committed {
             assert!(c.t_end <= o.time + 1e-12, "reported once the pass is over");
-            by.entry(c.request_id.clone()).or_default().push(c.clone());
+            by.entry(c.request_id.to_string()).or_default().push(c.clone());
         }
     }
     by
@@ -898,8 +900,10 @@ fn p11_a_rolled_back_pass_commits_nothing() {
     while e.next_event_time().unwrap() < kill_at {
         before.push(e.step().unwrap());
     }
-    // The pass now running on the victim, which the kill interrupts.
-    let doomed = iterations(&before).last().unwrap().end_time;
+    // The pass now running on the victim, which the kill interrupts. (Moved, conv-pipe: an
+    // iteration is reported at its retirement now, so the running pass is the next event.)
+    assert!(e.has_batches_in_flight());
+    let doomed = e.next_event_time().unwrap();
     assert!(doomed > e.current_time());
     e.kill_worker(0, victim).unwrap();
     let out = e.step().unwrap();
@@ -922,6 +926,7 @@ fn p11_a_rolled_back_pass_commits_nothing() {
 #[test]
 fn p11_first_token_commits_with_the_handoff() {
     let mut e = disagg(1, 1, 1e9, 16);
+    e.set_handoff_connector(HandoffConnector::FirstTokenWithKv);
     e.submit(Request::new("a".into(), 0, 0.0, 512, 16));
     let outcomes = run(&mut e);
     let done = completions(&outcomes);
@@ -1023,10 +1028,10 @@ fn ids_of(done: &[RequestTiming]) -> Vec<&str> {
     done.iter().map(|t| t.request_id.as_str()).collect()
 }
 
-/// A running request leaves at the next pass boundary: the pass in flight
-/// commits nothing for it, it never completes, its KV is freed.
+/// A running request is removed now (convergence §2(b), vLLM free-now; moved from "at the next
+/// pass boundary"): the pass in flight commits nothing for it, it never completes, its KV is freed.
 #[test]
-fn p10_cancel_a_running_request_at_the_next_pass_boundary() {
+fn p10_cancel_a_running_request_now() {
     let mut e = aggregated(1, 1, 16);
     e.submit(Request::new("a".into(), 0, 0.0, 512, 32));
     e.submit(Request::new("b".into(), 0, 0.0, 512, 32));
@@ -1037,9 +1042,9 @@ fn p10_cancel_a_running_request_at_the_next_pass_boundary() {
     assert_eq!(held(&e, "a"), Some(Held::Running));
     assert_eq!(
         e.cancel_request("a"),
-        Ok(CancelOutcome::Deferred(CancelLocation::Running))
+        Ok(CancelOutcome::Removed(CancelLocation::Running))
     );
-    assert!(e.cancel_request("a").is_err(), "already being cancelled");
+    assert!(e.cancel_request("a").is_err(), "already cancelled");
     let rest = run(&mut e);
     assert!(!committed(&rest).contains_key("a"), "no further token");
     assert_eq!(cancelled(&rest), vec!["a"]);
@@ -1066,8 +1071,8 @@ fn p10_a_kill_completes_a_deferred_cancellation() {
 }
 
 /// On the link: the transfer is cancelled and both ends let go. With the
-/// prefill pass still running: the source lets the KV go when it ends,
-/// and no hand-off starts.
+/// prefill pass still running: the request is dropped now (convergence
+/// §2(b): cancel is free-now at every P), and no hand-off starts.
 #[test]
 fn p10_cancel_mid_handoff_and_with_the_handoff_queued() {
     let mut e = disagg(1, 1, 5e8, 16);
@@ -1089,10 +1094,12 @@ fn p10_cancel_mid_handoff_and_with_the_handoff_queued() {
     let mut e = disagg(1, 1, 5e8, 16);
     e.submit(Request::new("a".into(), 0, 0.0, 512, 16));
     let mut out = Vec::new();
-    step_until(&mut e, &mut out, |e| e.queued_handoffs.contains_key("a"));
+    step_until(&mut e, &mut out, |e| e.has_batches_in_flight());
+    // Moved expectation (conv-pipe): a running prefill is removed now, not deferred to a
+    // queued hand-off (hand-offs start at retirement; the queued state is gone).
     assert_eq!(
         e.cancel_request("a"),
-        Ok(CancelOutcome::Deferred(CancelLocation::QueuedHandoff))
+        Ok(CancelOutcome::Removed(CancelLocation::Running))
     );
     out.extend(run(&mut e));
     assert!(completions(&out).is_empty());
@@ -1148,7 +1155,7 @@ bandwidth = 1e8
     assert!(out
         .iter()
         .filter_map(|o| o.iteration.as_ref())
-        .all(|i| i.progress.iter().all(|p| p.request_id != "b")));
+        .all(|i| i.progress.iter().all(|p| &*p.request_id != "b")));
     assert_eq!(kv_in_use(&e), 0);
 }
 
@@ -1576,7 +1583,8 @@ fn p15_nic_handoff_is_capped_and_recorded() {
     assert_eq!(f.bytes, e.handoff_stats().bytes);
     let end = f.end.unwrap();
     assert!(close(end - f.start, f.bytes as f64 / 1e8), "{f:?}");
-    assert!(close(end, done[0].first_token_time));
+    assert!(close(end, done[0].handoff_done_time));
+    assert!(done[0].first_token_time > end, "default NIXL emits first token on decoder");
     assert!(e.handoff_flows_in_flight().is_empty());
 }
 
@@ -1684,7 +1692,7 @@ fn p12_a_resume_samples_the_next_token_in_its_recompute_pass() {
         let produced: u32 = iterations(&outcomes)
             .iter()
             .flat_map(|i| i.progress.iter())
-            .filter(|p| p.request_id == t.request_id)
+            .filter(|p| &*p.request_id == t.request_id)
             .map(|p| p.num_output)
             .sum();
         assert_eq!(produced, 128, "no token produced twice");
@@ -1694,7 +1702,7 @@ fn p12_a_resume_samples_the_next_token_in_its_recompute_pass() {
     let resumes: Vec<&RequestProgress> = iterations(&outcomes)
         .into_iter()
         .flat_map(|i| i.progress.iter())
-        .filter(|p| &p.request_id == id && p.was_prefill && p.num_output > 0)
+        .filter(|p| *p.request_id == **id && p.was_prefill && p.num_output > 0)
         .skip(1)
         .collect();
     assert!(!resumes.is_empty(), "the recompute pass samples");
@@ -1968,8 +1976,11 @@ fn p16_lookahead_slots_are_held() {
             .first()
             .is_some_and(|r| r.num_output_tokens >= 2)
     });
-    let r = &e.topology.pools[0].worker(0).scheduler.running()[0];
-    assert_eq!(r.num_computed_tokens, 29);
+    // The retirement step forms the next pass, which advances the scheduled
+    // frontier: the committed (retired) frontier is the one checked.
+    let s = &e.topology.pools[0].worker(0).scheduler;
+    let r = &s.running()[0];
+    assert_eq!(s.retired_frontier(r), 29);
     assert_eq!(r.kv_blocks.len(), 3);
 }
 
@@ -1978,6 +1989,7 @@ fn p16_lookahead_slots_are_held() {
 #[test]
 fn p16_pd_arrival_is_padded() {
     let mut e = disagg(1, 1, 1e12, 16);
+    e.set_handoff_connector(HandoffConnector::FirstTokenWithKv);
     let decode = e.topology.decode_pool().unwrap();
     e.enable_speculative_on(decode, spec_fixed(2, vec![1.0, 1.0]), 3, 2)
         .unwrap();

@@ -2016,6 +2016,20 @@
       "provider_losses": 1
     }
   },
+  "replicas": {
+    "aggregated": {
+      "degraded_replica_s": 103.83471954718561,
+      "detect_s": 0.0,
+      "init_s": 5.0,
+      "orphaned_replica_s": 58.895184663464676,
+      "planned_width": 1,
+      "reconfiguring_replica_s": 44.93953488372094,
+      "reload": "remote_all",
+      "serving_replica_s_by_p": {
+        "1": 256.1652804528144
+      }
+    }
+  },
   "router": {
     "aggregated": {
       "per_worker": [

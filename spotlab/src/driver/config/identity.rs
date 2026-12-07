@@ -880,6 +880,13 @@ impl RunConfig {
         if let Some(bw) = self.engine.kv_link_bw {
             engine["kv_link_bw"] = typed(bw, "engine.kv_link_bw")?;
         }
+        // Review finding 5: the P/D hand-off connector changes simulated timing, so it is
+        // execution identity; recorded only when non-default so every NIXL (default) id is
+        // unchanged, and an explicit `"nixl"` hashes like an absent key.
+        let connector = self.engine.handoff_connector();
+        if connector != inference_lab::kv_cache::HandoffConnector::default() {
+            engine["handoff_connector"] = json!(connector.name());
+        }
         let policy = self.policy_name()?;
         let m = self.migrate_params()?;
         let mut candidate = json!({

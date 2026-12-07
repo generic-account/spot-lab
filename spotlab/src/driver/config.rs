@@ -650,6 +650,10 @@ pub struct EngineConfig {
     /// P/D: capacity of the network core between pools, bytes/s.
     #[serde(default)]
     pub kv_link_bw: Option<f64>,
+    /// P/D hand-off connector: `"nixl"` (default at every `P`) or
+    /// `"first_token_with_kv"` (SGLang / Dynamo opt-in).
+    #[serde(default)]
+    pub handoff_connector: Option<inference_lab::kv_cache::HandoffConnector>,
     /// P/D: prefill-role overrides of the per-role keys.
     #[serde(default)]
     pub prefill: Option<EnginePins>,
@@ -701,6 +705,12 @@ impl EngineConfig {
 
     pub(crate) fn decode_router(&self) -> inference_lab::config::RouterConfig {
         self.decode_router.clone().unwrap_or(inference_lab::config::RouterConfig::KvAwareDecode { load_weight: 1.0 })
+    }
+
+    /// Effective P/D hand-off connector (`Nixl` default at every `P`;
+    /// `FirstTokenWithKv` is the SGLang / Dynamo opt-in).
+    pub fn handoff_connector(&self) -> inference_lab::kv_cache::HandoffConnector {
+        self.handoff_connector.unwrap_or_default()
     }
 
     /// The effective engine of `role`: `[engine.<role>]` keys over `[engine]` keys (scheduler
@@ -1792,9 +1802,10 @@ impl CountOrInf {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct PolicySection {
-    /// Router detection delay of zero-lead kills of legacy roles, s (arch §8.9; default 0).
+    /// Router detection delay of zero-lead kills, s, for every role (arch §8.9; default 0).
     #[serde(default)]
     pub detect_s: Option<f64>,
+    /// Alias of `detect_s` (an error if both are set and differ).
     #[serde(default)]
     pub pp_detect_s: Option<f64>,
     #[serde(default)]
@@ -1852,6 +1863,17 @@ pub struct PolicySection {
 }
 
 impl PolicySection {
+    /// The one detection delay of every role: `detect_s`, or its alias `pp_detect_s`; an
+    /// error if both are set and differ (convergence spec §7.5).
+    pub fn resolved_detect_s(&self) -> Result<f64, String> {
+        match (self.detect_s, self.pp_detect_s) {
+            (Some(a), Some(b)) if a != b => Err(format!(
+                "[policy] detect_s = {a} and its alias pp_detect_s = {b} disagree; set one"
+            )),
+            (a, b) => Ok(a.or(b).unwrap_or(0.0)),
+        }
+    }
+
     /// Whether any `overprovision_fallback` key is given.
     pub fn any_opf_key(&self) -> bool {
         self.rebalance.is_some()
@@ -2050,7 +2072,13 @@ impl RunConfig {
     /// (`handoff_protocol` not `"off"`); the driver's KV is plain. A PP decode role (PP→PP
     /// hand-off) is package 5.
     pub(super) fn require_pp_connector(&self, roles: &[(Role, &RoleConfig)]) -> Result<(), String> {
-        if roles.len() <= 1 || !roles.iter().any(|(_, role)| self.role_uses_pp(role)) {
+        if roles.len() <= 1 {
+            if self.engine.handoff_connector.is_some() {
+                return Err("[engine] handoff_connector requires a P/D candidate".into());
+            }
+            return Ok(());
+        }
+        if !roles.iter().any(|(_, role)| self.role_uses_pp(role)) {
             return Ok(());
         }
         for (role, rc) in roles {
@@ -2230,12 +2258,8 @@ impl RunConfig {
                     "role {role}: overlap_schedule = true is not supported for configured PP roles"
                 ));
             }
-            if pp && (!crate::policy::supports_pp(name) || r.dp_attention || self.roles.get(&role.to_string()).is_some_and(|r| r.spec.is_some())
-                )
-            {
-                return Err(format!(
-                    "role {role}: PP requires vllm_restart, pp_shrink_restart or pp_spotserve, without DP-attention or speculation"
-                ));
+            if pp && (r.dp_attention || self.roles.get(&role.to_string()).is_some_and(|r| r.spec.is_some())) {
+                return Err(format!("role {role}: PP runs without DP-attention or speculation"));
             }
             if !(0.0..=1.0).contains(&r.spot_fraction) {
                 return Err("spot_fraction must lie in [0, 1]".into());
@@ -2289,7 +2313,8 @@ impl RunConfig {
         }
         self.require_pp_connector(&roles)?;
         let pp_policy = &self.policy;
-        if !has_pp && (pp_policy.pp_detect_s.is_some() || pp_policy.pp_restart_s.is_some()
+        pp_policy.resolved_detect_s()?;
+        if !has_pp && (pp_policy.pp_restart_s.is_some()
             || pp_policy.pp_reload.is_some() || pp_policy.pp_local_reload_gbps.is_some())
         {
             return Err("PP restart parameters require a configured PP role".into());
@@ -2560,5 +2585,26 @@ mod tests {
         assert!(bad("method = \"eagle3\"\nnextn = 2"), "eagle3 needs its draft checkpoint");
         assert!(bad("method = \"mtp\"\nnextn = 2\nacceptance = [1.5]"));
         assert!(bad("method = \"mtp\"\nnextn = 2\ndrafter_kv = \"maybe\""));
+    }
+
+    #[test]
+    fn engine_handoff_connector_parsing_and_default() {
+        use inference_lab::kv_cache::HandoffConnector;
+        let e = engine("");
+        assert_eq!(e.handoff_connector, None);
+        assert_eq!(e.handoff_connector(), HandoffConnector::Nixl);
+
+        let e = engine("handoff_connector = \"nixl\"\n");
+        assert_eq!(e.handoff_connector, Some(HandoffConnector::Nixl));
+        assert_eq!(e.handoff_connector(), HandoffConnector::Nixl);
+
+        let e = engine("handoff_connector = \"first_token_with_kv\"\n");
+        assert_eq!(e.handoff_connector, Some(HandoffConnector::FirstTokenWithKv));
+        assert_eq!(e.handoff_connector(), HandoffConnector::FirstTokenWithKv);
+
+        assert!(toml::from_str::<EngineConfig>(
+            "model = \"m.toml\"\nhandoff_connector = \"mooncake\"\n"
+        )
+        .is_err());
     }
 }

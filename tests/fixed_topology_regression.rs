@@ -227,7 +227,11 @@ fn disaggregated_kv_aware_pools_are_unchanged() {
             &RouterConfig::KvAware { load_weight: 1.0 },
             &RouterConfig::KvAwareDecode { load_weight: 64.0 },
         );
-    check("disagg", Engine::new(topo), (120, 6668626245591758949));
+    // WP3: default P/D connector is now Nixl at every P (was FirstTokenWithKv at P = 1).
+    // conv-pipe (moved): hand-offs start inside the retirement step and outputs commit at
+    // retirement; under the compat shim the frontier also advances only at retirement, so the
+    // KvAware router's mid-pass `queued_prefill_tokens` differs. Re-baseline at the conv-sched merge.
+    check("disagg", Engine::new(topo), (120, 3386516324001258638));
 }
 
 #[test]
@@ -252,6 +256,9 @@ fn dp_attention_ranks_with_time_correction_are_unchanged() {
         .with_router(&RouterConfig::LeastLoaded {});
     let mut engine = Engine::new(topo);
     engine.set_time_correction(1.3, 0.001);
+    // conv-pipe (moved): one BatchRetire per lockstep pass and same-time arrivals enter the batch
+    // formed at a retirement (stepping rules); re-baselined at the conv-sched merge, where the
+    // router's mid-pass signals read the scheduled frontier (advanced at formation).
     check("dp_attention", engine, (120, 3387427614404800244));
 }
 

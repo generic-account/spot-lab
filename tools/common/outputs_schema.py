@@ -1,4 +1,11 @@
-"""Run outputs v1: the frozen contract (docs/schemas.md §6.7, docs/design/outputs.md).
+"""Run outputs (`outputs.v3`): the frozen contract (docs/schemas.md §6.7, docs/design/outputs.md,
+docs/design/convergence.md §2(g)).
+
+Every run writes `outputs.v3`, whatever its pipeline width. Directories written by older binaries
+(`outputs.v1`; `outputs.v2` = v1 plus the PP-only tables) stay readable: `table_file`, `columns`,
+`arrow_schema` and `tables_for` take the run's schema, and `validate_run_dir` checks each
+directory against the contract of the schema it declares. `LEGACY_TABLES` / `LEGACY_COLUMNS`
+hold what differs in the older schemas; everything else is shared.
 
 Single source of truth for the Parquet tables, `outputs.json`, the `summary.json` additions and
 the `instance_events.jsonl` filter. The Rust writer (WP R) must produce exactly these column names,
@@ -26,8 +33,12 @@ from typing import Dict, Iterable, List, Optional, Sequence
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-OUTPUTS_SCHEMA = "outputs.v1"
+OUTPUTS_SCHEMA = "outputs.v3"
+# Older schemas, still read: v1 (single-instance runs) and v2 (v1 + `pp_replica_events`, PP runs).
+V1_OUTPUTS_SCHEMA = "outputs.v1"
 PP_OUTPUTS_SCHEMA = "outputs.v2"
+LEGACY_OUTPUTS_SCHEMAS = (V1_OUTPUTS_SCHEMA, PP_OUTPUTS_SCHEMA)
+OUTPUTS_SCHEMAS = LEGACY_OUTPUTS_SCHEMAS + (OUTPUTS_SCHEMA,)
 LEVELS = ("minimal", "standard", "full")
 LEVEL_RANK = {"legacy": 0, "minimal": 1, "standard": 2, "full": 3}
 INSTANCE_EVENTS_FILTER = "used_pools.v2"
@@ -47,20 +58,58 @@ TABLES = {
     "flows": ("flows.parquet", "flows.v2"),
     "ts_fleet": ("ts_fleet.parquet", "ts_fleet.v1"),
     "ts_role": ("ts_role.parquet", "ts_role.v1"),
-    "ts_replica": ("ts_replica.parquet", "ts_replica.v1"),
+    "ts_replica": ("ts_replica.parquet", "ts_replica.v2"),
     "actions": ("actions.parquet", "actions.v1"),
-    "pp_replica_events": ("pp_replica_events.parquet", "pp_replica_events.v1"),
+    "replica_events": ("replica_events.parquet", "replica_events.v1"),
     # Per-pass tables (§6.7.9): any level, only with `spotlab-run --passes` (outputs.json "passes").
-    "passes": ("passes.parquet", "passes.v1"),
+    "passes": ("passes.parquet", "passes.v2"),
     "pass_entries": ("pass_entries.parquet", "pass_entries.v1"),
-    "pp_stages": ("pp_stages.parquet", "pp_stages.v1"),
+    "pass_stages": ("pass_stages.parquet", "pass_stages.v1"),
 }
-PASS_TABLES = ("passes", "pass_entries", "pp_stages")
+PASS_TABLES = ("passes", "pass_entries", "pass_stages")
+# What the older schemas (LEGACY_OUTPUTS_SCHEMAS) name or shape differently: table -> (file, schema id).
+LEGACY_TABLES = {
+    "ts_replica": ("ts_replica.parquet", "ts_replica.v1"),
+    "replica_events": ("pp_replica_events.parquet", "pp_replica_events.v1"),
+    "passes": ("passes.parquet", "passes.v1"),
+    "pass_stages": ("pp_stages.parquet", "pp_stages.v1"),
+}
+# Pre-convergence table names readers still accept.
+TABLE_ALIASES = {"pp_replica_events": "replica_events", "pp_stages": "pass_stages"}
+
+
+def _known_schema(schema: str) -> str:
+    if schema not in OUTPUTS_SCHEMAS:
+        raise ValueError(f"unknown outputs schema {schema!r}; one of {OUTPUTS_SCHEMAS}")
+    return schema
+
+
+def table_name(table: str) -> str:
+    """The canonical table name (`TABLE_ALIASES` resolved)."""
+    table = TABLE_ALIASES.get(table, table)
+    if table not in TABLES:
+        raise ValueError(f"unknown table {table!r}; one of {sorted(TABLES)}")
+    return table
+
+
+def table_file(table: str, schema: str = OUTPUTS_SCHEMA) -> tuple:
+    """(file name, schema id) of `table` in a run directory of outputs schema `schema`."""
+    table = table_name(table)
+    if _known_schema(schema) != OUTPUTS_SCHEMA and table in LEGACY_TABLES:
+        return LEGACY_TABLES[table]
+    return TABLES[table]
+
+
+def all_table_files() -> List[str]:
+    """Every file name any schema version can write for a table (stale-file recognition)."""
+    return sorted({f for f, _ in TABLES.values()} | {f for f, _ in LEGACY_TABLES.values()})
 
 
 def tables_for(level: str, workload_form: str, schema: str = OUTPUTS_SCHEMA, passes: bool = False) -> List[str]:
     """Tables a run at `level` writes. `sessions` only for `workload_form == "session"`; the
-    per-pass tables only with ``passes`` (`spotlab-run --passes`, outputs.json ``"passes": true``)."""
+    per-pass tables only with ``passes`` (`spotlab-run --passes`, outputs.json ``"passes": true``).
+    `replica_events` is written at every level by `outputs.v3` and by `outputs.v2` (there as
+    `pp_replica_events.parquet`); `outputs.v1` has none."""
     if level not in LEVELS:
         raise ValueError(f"unknown output level {level!r}")
     out = ["actions", "ts_fleet", "ts_role"]
@@ -68,8 +117,8 @@ def tables_for(level: str, workload_form: str, schema: str = OUTPUTS_SCHEMA, pas
         out += ["ts_replica", "requests"] + (["sessions"] if workload_form == "session" else [])
     if level == "full":
         out.append("flows")
-    if schema == PP_OUTPUTS_SCHEMA:
-        out.append("pp_replica_events")
+    if _known_schema(schema) != V1_OUTPUTS_SCHEMA:
+        out.append("replica_events")
     if passes:
         out += list(PASS_TABLES)
     return out
@@ -84,6 +133,9 @@ CORE_FILES = ("run.toml", "provider.toml", "instances.jsonl", "instance_events.j
 # (`availability`) or the `[outputs]` flags `fleet_mix`, `event_digest`, `subwindow_s`.
 SUMMARY_V1_OPTIONAL_KEYS = ("availability", "fleet_mix", "event_stream", "subwindows")
 SUMMARY_V1_KEYS = ("slo_fail", "session_slo_fail", "hist_by", "occupancy", "router") + SUMMARY_V1_OPTIONAL_KEYS
+# summary.json keys of the replica runtime: `replicas` (outputs.v3, every run) and its PP-only
+# predecessor `pp` (outputs.v2). Absent in legacy runs, like SUMMARY_V1_KEYS.
+SUMMARY_REPLICA_KEYS = ("replicas", "pp")
 
 # ------------------------------------------------------------------------------ enumerations
 STATUS = ("completed", "timed_out", "censored", "dropped", "rejected")
@@ -92,12 +144,19 @@ RECOVERY_KINDS = ("noticed", "failed", "migrated", "evicted", "reroute", "resubm
 SESSION_STATUS = ("completed", "abandoned", "censored")
 ROLES = ("aggregated", "prefill", "decode")
 REPLICA_STATES = ("starting", "standby", "serving", "noticed", "draining", "ended")
+REPLICA_TRANSITIONS = ("planned", "attached", "joined", "drained", "invalidated")
+EXECUTION_STATES = ("orphaned", "reconfiguring", "serving")
+RELOAD_MODES = ("remote_all", "local_survivors")
 FLOW_CLASSES = ("wl", "rec", "handoff")
 HANDOFF_OUTCOMES = ("delivered", "cancelled", "source_killed", "destination_killed")
 ACTION_KINDS = ("mig_begin", "mig_frozen", "mig_delivered", "mig_aborted", "mig_refused",
                 "evict_request", "reroute", "resubmit", "policy_action")
 POLICY_ACTIONS = ("drain", "kill_workers", "terminate", "launch", "promote", "resubmit", "drop",
-                  "timer", "migrate", "cancel_migration", "evict", "reconfigure_pp", "assign_pp_standby")
+                  "timer", "migrate", "cancel_migration", "evict",
+                  # replica-keyed actions (convergence.md §2f)
+                  "reconfigure", "drain_replica", "launch_standby",
+                  # their pre-convergence names (outputs.v1 / v2 directories)
+                  "reconfigure_pp", "assign_pp_standby")
 ABORT_REASONS = ("no_capacity", "precondition", "source_killed", "dest_killed", "finished",
                  "preempted", "cancelled", "policy")
 
@@ -111,13 +170,13 @@ ENUMS = {
     ("ts_role", "role"): ROLES,
     ("ts_replica", "role"): ROLES,
     ("ts_replica", "state"): REPLICA_STATES,
-    ("pp_replica_events", "role"): ROLES,
-    ("pp_replica_events", "transition"): ("planned", "attached", "joined", "drained", "invalidated"),
-    ("pp_replica_events", "state"): ("orphaned", "reconfiguring", "serving"),
+    ("replica_events", "role"): ROLES,
+    ("replica_events", "transition"): REPLICA_TRANSITIONS,
+    ("replica_events", "state"): EXECUTION_STATES,
     ("actions", "kind"): ACTION_KINDS,
     ("actions", "action"): POLICY_ACTIONS,
     ("actions", "reason"): ABORT_REASONS + ("notice",),
-    ("pass_entries", "outcome"): ("live", "stale", "cancelled", "wasted"),
+    ("pass_entries", "outcome"): ("live", "stale", "cancelled", "wasted", "killed"),
 }
 
 # slo_fail_<L> bits. Requests: TTFT > bound, TPOT > TPOT_max, max gap > g, not completed (then
@@ -296,16 +355,18 @@ TS_ROLE = _KEY + [
 ]
 
 TS_REPLICA = _KEY + [
-    Col("worker", "u32", False, "-", "IL worker id of the replica leader"),
-    Col("instance", "u64", False, "-", "hosting instance"),
+    Col("worker", "u32", False, "-", "IL worker id of the replica's execution (its leader)"),
+    Col("replica_id", "u64", False, "-", "logical replica (joins replica_events)"),
+    Col("member_slot", "u16", False, "-", "member slot 0..W-1 of this row's instance in the replica (stage order); 0 for a width-1 replica"),
+    Col("instance", "u64", False, "-", "the member instance of this row"),
     Col("role", "dict", False, "-", " | ".join(ROLES)),
-    Col("state", "dict", False, "-", "gauge, first match of: ended (removed in the interval; at sim_end: the closed last interval) / noticed (instance noticed) / draining / serving (joined) / standby (instance lifecycle Standby, incl. promotion latency) / starting"),
-    Col("running", "u32", True, "requests", "gauge: Σ over DP ranks; null if ended"),
+    Col("state", "dict", False, "-", "gauge of this member, first match of: ended (removed in the interval; at sim_end: the closed last interval) / noticed (this instance noticed) / draining / serving (joined) / standby (instance lifecycle Standby, incl. promotion latency) / starting"),
+    Col("running", "u32", True, "requests", "gauge of the replica's execution, as every gauge and counter below repeated on each member row (take member_slot = 0 rows for replica or fleet totals): Σ over DP ranks; null if ended"),
     Col("waiting", "u32", True, "requests", "gauge; null if ended"),
     Col("inbound", "u32", True, "requests", "gauge: migration inbound shells; null if ended"),
     Col("kv_util", "f32", True, "fraction", "gauge: used / total KV blocks over ranks; null if ended"),
     Col("iters", "u32", False, "passes", "passes starting in the interval"),
-    Col("busy_s", "f32", False, "s", "pass time [start_time, min(end_time, removal, sim_end)) inside the interval (pro rata; ≤ t_hi − t_lo)"),
+    Col("busy_s", "f32", False, "s", "time with a pass in flight, [start_time, min(end_time, removal, sim_end)) inside the interval, overlapping passes counted once (pro rata; ≤ t_hi − t_lo)"),
     Col("batch_mean", "f32", True, "requests", "mean batch size of passes starting in the interval; null if iters = 0"),
     Col("batch_max", "u32", True, "requests", "max batch size; null if iters = 0"),
     Col("prefill_tokens", "u32", False, "tokens", "Σ num_tokens of prefill entries of passes starting in the interval"),
@@ -332,24 +393,38 @@ ACTIONS = [
     Col("action", "dict", True, "-", "policy_action: " + " | ".join(POLICY_ACTIONS)),
 ]
 
-PP_REPLICA_EVENTS = [
+REPLICA_EVENTS = [
     Col("t_s", "f64", False, "s", "simulated timestamp"),
-    Col("seq", "u64", False, "-", "PP event sequence in this run"),
-    Col("role", "dict", False, "-", "configured PP role"),
+    Col("seq", "u64", False, "-", "replica event sequence in this run"),
+    Col("role", "dict", False, "-", "configured role"),
     Col("replica_id", "u64", False, "-", "logical replica ID"),
     Col("generation", "u64", False, "-", "execution generation, retiring key on invalidation and drain"),
     Col("layout_id", "u64", False, "-", "role layout"),
     Col("transition", "dict", False, "-", "planned, attached, joined, drained or invalidated"),
     Col("state", "dict", False, "-", "resulting state"),
-    Col("p", "u32", False, "members", "number of slots in the layout"),
+    Col("p", "u32", False, "members", "number of slots in the layout (pipeline width W; 1 for a single-instance replica)"),
     Col("worker", "u32", True, "-", "historical IL leader, where attached"),
     Col("member_ids", "list<u64>", False, "-", "known members in stage order"),
     Col("causal_instance_ids", "list<u64>", False, "-", "physical loss victims, sorted"),
     Col("causal_event_ids", "list<u64?>", False, "-", "event ID paired with each victim, null for user termination"),
-    Col("failure_json", "string", True, "-", "serialized PpFailure for invalidated executions"),
+    Col("failure_json", "string", True, "-", "serialized ReplicaLost for invalidated executions (outputs.v2: PpFailure)"),
 ]
 
 PASSES = [
+    Col("pass", "u64", False, "-", "pass number: 0, 1, 2, ... in report order (retirement order)"),
+    Col("pool", "u8", False, "-", "IL pool of the pass"),
+    Col("worker", "u32", False, "-", "IL global worker id (leader) that ran the pass"),
+    Col("replica_id", "u64", False, "-", "logical replica of that worker (joins replica_events)"),
+    Col("start_s", "f64", False, "s (abs)", "pass start: its submission"),
+    Col("end_s", "f64", False, "s (abs)", "pass end: its retirement (passes lost in flight with their worker are absent)"),
+    Col("entries", "u16", False, "requests", "pass_entries rows of the pass (saturates)"),
+    Col("rows", "u32", False, "tokens", "positions computed: sum of the entries' num_tokens (saturates)"),
+    Col("seq", "u64", False, "-", "batch submission sequence on the worker"),
+    Col("step", "u64", True, "-", "async runner: the scheduler step that formed the pass (zero-row steps form no pass: gaps); null under the sync runner"),
+]
+
+# passes.v1 (outputs.v1 / v2 directories).
+PASSES_V1 = [
     Col("pass", "u64", False, "-", "pass number: 0, 1, 2, ... in report order (a pipelined PP pass at retirement, any other at its start)"),
     Col("pool", "u8", False, "-", "IL pool of the pass"),
     Col("worker", "u32", False, "-", "IL global worker id (leader) that ran the pass"),
@@ -358,7 +433,7 @@ PASSES = [
     Col("entries", "u16", False, "requests", "pass_entries rows of the pass (saturates)"),
     Col("rows", "u32", False, "tokens", "positions computed: sum of the entries' num_tokens (saturates)"),
     Col("pp_seq", "u64", True, "-", "pipelined PP pass: batch submission sequence on the worker; null otherwise"),
-    Col("pp_step", "u64", True, "-", "async V2 PP pass: the scheduler step that formed it (zero-row steps form no pass: gaps); null under sync V1 and otherwise"),
+    Col("pp_step", "u64", True, "-", "async V2 PP pass: the scheduler step that formed it; null under sync V1 and otherwise"),
 ]
 
 PASS_ENTRIES = [
@@ -369,14 +444,14 @@ PASS_ENTRIES = [
     Col("context_tokens", "u32", False, "tokens", "positions resident before the pass (prefix KV of a prefill chunk; context of a decode)"),
     Col("num_tokens", "u32", False, "tokens", "positions computed: the prefill chunk or the decode verify width"),
     Col("num_output", "u16", False, "tokens", "output tokens the pass produced for the entry (saturates)"),
-    Col("outcome", "dict", False, "-", "live (its attempt live at retirement; every non-PP entry) | stale (pipelined PP: the request was preempted while the entry was in flight; num_output is the sampled token still delivered, 0 or 1) | cancelled (cancelled while in flight; num_output 0) | wasted (async V2: the request finished before this decode, formed past its EOS, retired; num_output 0). Non-live entries were computed and priced at submission"),
+    Col("outcome", "dict", False, "-", "live (its attempt live at retirement) | stale (the request was preempted while the entry was in flight; num_output is the sampled token still delivered, 0 or 1) | cancelled (cancelled while in flight; num_output 0) | wasted (async V2: the request finished before this decode, formed past its EOS, retired; num_output 0) | killed (its replica was killed while the pass computed: the pass row is cut at the kill, `end` = kill time; num_output 0). Non-live entries were computed and priced at submission"),
 ]
 
-PP_STAGES = [
-    Col("pass", "u64", False, "-", "the retired pipelined PP pass (joins passes.parquet)"),
-    Col("stage", "u16", False, "-", "pipeline stage 0..P-1"),
+PASS_STAGES = [
+    Col("pass", "u64", False, "-", "the retired pass (joins passes.parquet)"),
+    Col("stage", "u16", False, "-", "pipeline stage 0..P-1 (a width-1 pass has the one stage 0)"),
     Col("stages", "u16", False, "-", "P of the execution that ran the pass (a re-formed replica, e.g. pp_shrink_restart, has its own)"),
-    Col("tau_s", "f64", False, "s", "planned compute time of the stage (per-stage split, else T/P)"),
+    Col("tau_s", "f64", False, "s", "planned compute time of the stage (per-stage split, else T/P; the pass time at P = 1)"),
     Col("compute_start_s", "f64", False, "s (abs)", "stage compute start"),
     Col("compute_end_s", "f64", False, "s (abs)", "stage compute end"),
     Col("hop_start_s", "f64", True, "s (abs)", "start of the hop out of this stage; null on the last stage"),
@@ -387,9 +462,17 @@ PP_STAGES = [
 COLUMNS: Dict[str, List[Col]] = {
     "requests": REQUESTS, "sessions": SESSIONS, "flows": FLOWS, "ts_fleet": TS_FLEET,
     "ts_role": TS_ROLE, "ts_replica": TS_REPLICA, "actions": ACTIONS,
-    "pp_replica_events": PP_REPLICA_EVENTS, "passes": PASSES, "pass_entries": PASS_ENTRIES,
-    "pp_stages": PP_STAGES,
+    "replica_events": REPLICA_EVENTS, "passes": PASSES, "pass_entries": PASS_ENTRIES,
+    "pass_stages": PASS_STAGES,
 }
+# Column sets of the older schemas where they differ (LEGACY_TABLES; the other two legacy tables
+# only changed their file names).
+LEGACY_COLUMNS: Dict[str, List[Col]] = {
+    "ts_replica": [c for c in TS_REPLICA if c.name not in ("replica_id", "member_slot")],
+    "passes": PASSES_V1,
+}
+# v3 column -> its name in the older schema, for readers presenting old directories in the v3 view.
+LEGACY_RENAMES = {"passes": {"seq": "pp_seq", "step": "pp_step"}}
 
 # Row order every writer must produce (ties never occur for the keys given).
 ROW_ORDER = {
@@ -398,18 +481,23 @@ ROW_ORDER = {
     "flows": "(start_s, id) ascending",
     "ts_fleet": "t_lo ascending",
     "ts_role": "(t_lo, role) ascending, role in the order aggregated, prefill, decode",
-    "ts_replica": "(t_lo, worker) ascending",
+    "ts_replica": "(t_lo, worker, member_slot) ascending",
     "actions": "emission order (t_s non-decreasing)",
-    "pp_replica_events": "(t_s, seq) ascending",
+    "replica_events": "(t_s, seq) ascending",
     "passes": "pass ascending (0, 1, 2, ...)",
     "pass_entries": "pass non-decreasing, entries in batch order",
-    "pp_stages": "(pass, stage) ascending",
+    "pass_stages": "(pass, stage) ascending",
 }
 
 
-def columns(table: str, slo_names: Sequence[str]) -> List[Col]:
+def columns(table: str, slo_names: Sequence[str], schema: str = OUTPUTS_SCHEMA) -> List[Col]:
+    """The columns of `table` as a run directory of outputs schema `schema` holds them."""
+    table = table_name(table)
+    cols = COLUMNS[table]
+    if _known_schema(schema) != OUTPUTS_SCHEMA:
+        cols = LEGACY_COLUMNS.get(table, cols)
     out = []
-    for c in COLUMNS[table]:
+    for c in cols:
         if c.per_slo:
             out += [Col(c.name.replace("{L}", L), c.type, c.nullable, c.unit, c.doc) for L in slo_names]
         else:
@@ -417,8 +505,9 @@ def columns(table: str, slo_names: Sequence[str]) -> List[Col]:
     return out
 
 
-def arrow_schema(table: str, slo_names: Sequence[str]) -> pa.Schema:
-    return pa.schema([pa.field(c.name, _ARROW[c.type], nullable=c.nullable) for c in columns(table, slo_names)])
+def arrow_schema(table: str, slo_names: Sequence[str], schema: str = OUTPUTS_SCHEMA) -> pa.Schema:
+    return pa.schema([pa.field(c.name, _ARROW[c.type], nullable=c.nullable)
+                      for c in columns(table, slo_names, schema)])
 
 
 def dict_columns(table: str) -> List[str]:
@@ -637,8 +726,9 @@ def validate_outputs_json(o: dict) -> List[str]:
     if a is not None and (not isinstance(a, dict) or not a or set(a) - set(ANOMALIES)
                           or not all(isinstance(v, int) and v > 0 for v in a.values())):
         errs.append(f"outputs.json: anomalies must be a non-empty object of positive counts over {list(ANOMALIES)}")
-    if o["schema"] not in (OUTPUTS_SCHEMA, PP_OUTPUTS_SCHEMA):
+    if o["schema"] not in OUTPUTS_SCHEMAS:
         errs.append(f"outputs.json: unknown schema {o['schema']!r}")
+        return errs
     if o["level"] not in LEVELS:
         errs.append(f"outputs.json: level {o['level']!r}")
         return errs
@@ -654,8 +744,8 @@ def validate_outputs_json(o: dict) -> List[str]:
         errs.append(f"outputs.json: roles {o['roles']!r} must be [aggregated] or [prefill, decode]")
     if o.get("passes", False) is not True and "passes" in o:
         errs.append("outputs.json: passes must be true when present")
-    want = {TABLES[t][0]: TABLES[t][1]
-            for t in tables_for(o["level"], o["workload_form"], o["schema"], o.get("passes") is True)}
+    want = dict(table_file(t, o["schema"])
+                for t in tables_for(o["level"], o["workload_form"], o["schema"], o.get("passes") is True))
     if set(o["files"]) != set(want):
         errs.append(f"outputs.json: files {sorted(o['files'])} != {sorted(want)}")
     for f, meta in o["files"].items():
@@ -684,10 +774,12 @@ def read_table(path: Path) -> pa.Table:
     return _normalize(pq.read_table(path))
 
 
-def validate_table(t: pa.Table, table: str, slo_names: Sequence[str]) -> List[str]:
+def validate_table(t: pa.Table, table: str, slo_names: Sequence[str], schema: str = OUTPUTS_SCHEMA) -> List[str]:
+    """Checks one table against its frozen schema as outputs schema `schema` defines it."""
     errs: List[str] = []
+    table = table_name(table)
     t = _normalize(t)
-    want = arrow_schema(table, slo_names)
+    want = arrow_schema(table, slo_names, schema)
     if t.schema.names != want.names:
         return [f"{table}: columns {t.schema.names} != {want.names}"]
     for f, w in zip(t.schema, want):
@@ -721,48 +813,108 @@ def validate_table(t: pa.Table, table: str, slo_names: Sequence[str]) -> List[st
                 if (st != "completed") != (m == SLO_NOT_COMPLETED) or m > 8 or (m & 8 and m != 8):
                     errs.append(f"requests row {k}: slo_fail_{L} = {m} inconsistent with status {st}")
                     break
-    if table == "pp_replica_events":
-        placements = {}
-        if d["seq"] != list(range(t.num_rows)):
-            errs.append("pp_replica_events: seq must be contiguous from zero")
-        for i, row in enumerate(t.to_pylist()):
-            transition, state, worker = row["transition"], row["state"], row["worker"]
-            members = row["member_ids"]
-            victims, events = row["causal_instance_ids"], row["causal_event_ids"]
-            if not 0 < row["p"] or len(members) > row["p"] or len(set(members)) != len(members):
-                errs.append(f"pp_replica_events row {i}: invalid member list")
-            if transition in ("attached", "joined"):
-                if len(members) != row["p"] or worker is None:
-                    errs.append(f"pp_replica_events row {i}: incomplete worker placement")
-            if worker is not None:
-                placement = (row["role"], row["replica_id"], row["generation"], row["layout_id"], members)
-                if placements.setdefault(worker, placement) != placement:
-                    errs.append(f"pp_replica_events row {i}: inconsistent historical worker placement")
-            if ((transition in ("drained", "invalidated") and state != "orphaned")
-                    or (transition == "joined" and state != "serving")
-                    or (transition == "attached" and state != "reconfiguring")):
-                errs.append(f"pp_replica_events row {i}: invalid resulting state")
-            failure = row["failure_json"]
-            if (failure is None) != (transition != "invalidated"):
-                errs.append(f"pp_replica_events row {i}: invalid failure attribution")
-            try:
-                failure = json.loads(failure) if failure is not None else {}
-                physical = failure.get("cause", {}).get("physical_loss", {})
-                pairs = [(v["instance"], v["event"]) for v in physical.get("victims", [])]
-                if (len(victims) != len(events) or pairs != list(zip(victims, events))
-                        or pairs != sorted(set(pairs), key=lambda p: (p[0], -1 if p[1] is None else p[1]))):
-                    errs.append(f"pp_replica_events row {i}: inconsistent causal victim/event pairs")
-                if failure and (failure["failed_execution"] != {"replica": row["replica_id"], "generation": row["generation"]}
-                                or failure["failed"] != sorted(set(failure["failed"]))
-                                or failure["occurred_at"] != row["t_s"] or failure["detect_at"] < row["t_s"]):
-                    errs.append(f"pp_replica_events row {i}: inconsistent failure record")
-            except (ValueError, TypeError, KeyError, AttributeError):
-                errs.append(f"pp_replica_events row {i}: malformed failure record")
+    if table == "replica_events":
+        errs += _check_replica_events(t, schema)
+    if table == "pass_stages":
+        errs += _check_pass_stages(d)
     if table.startswith("ts_") and t.num_rows:
         for k, (a, b) in enumerate(zip(d["t_lo"], d["t_hi"])):
             if not a < b:
                 errs.append(f"{table} row {k}: t_lo < t_hi violated")
                 break
+    return errs
+
+
+def failure_record(failure_json: Optional[str]) -> Optional[dict]:
+    """A `replica_events.failure_json` cell in the `outputs.v3` shape (`ReplicaLost`): `role`,
+    `failed_execution`, `expected_repair`, `cause`, `failures`, `lead_zero`, `occurred_at`,
+    `detect_at`. An `outputs.v2` cell (`PpFailure`: request ids under `failed`, no per-request
+    detail) is lifted into it, each of its request ids becoming `{"id": ...}`. None for null."""
+    if failure_json is None:
+        return None
+    f = json.loads(failure_json)
+    if "failures" not in f:
+        f["failures"] = [{"id": i} for i in f.pop("failed", [])]
+    return f
+
+
+def _check_replica_events(t: pa.Table, schema: str) -> List[str]:
+    """Row rules of `replica_events` (`pp_replica_events` in outputs.v2), §6.7.8."""
+    errs: List[str] = []
+    placements = {}
+    if t.column("seq").to_pylist() != list(range(t.num_rows)):
+        errs.append("replica_events: seq must be contiguous from zero")
+    for i, row in enumerate(t.to_pylist()):
+        transition, state, worker = row["transition"], row["state"], row["worker"]
+        members = row["member_ids"]
+        victims, events = row["causal_instance_ids"], row["causal_event_ids"]
+        if not 0 < row["p"] or len(members) > row["p"] or len(set(members)) != len(members):
+            errs.append(f"replica_events row {i}: invalid member list")
+        if transition in ("attached", "joined"):
+            if len(members) != row["p"] or worker is None:
+                errs.append(f"replica_events row {i}: incomplete worker placement")
+        if worker is not None:
+            placement = (row["role"], row["replica_id"], row["generation"], row["layout_id"], members)
+            if placements.setdefault(worker, placement) != placement:
+                errs.append(f"replica_events row {i}: inconsistent historical worker placement")
+        if ((transition in ("drained", "invalidated") and state != "orphaned")
+                or (transition == "joined" and state != "serving")
+                or (transition == "attached" and state != "reconfiguring")):
+            errs.append(f"replica_events row {i}: invalid resulting state")
+        if (row["failure_json"] is None) != (transition != "invalidated"):
+            errs.append(f"replica_events row {i}: invalid failure attribution")
+        try:
+            failure = failure_record(row["failure_json"]) or {}
+            physical = failure.get("cause", {})
+            physical = physical.get("physical_loss", {}) if isinstance(physical, dict) else {}
+            pairs = [(v["instance"], v["event"]) for v in physical.get("victims", [])]
+            if (len(victims) != len(events) or pairs != list(zip(victims, events))
+                    or pairs != sorted(set(pairs), key=lambda p: (p[0], -1 if p[1] is None else p[1]))):
+                errs.append(f"replica_events row {i}: inconsistent causal victim/event pairs")
+            if failure:
+                ids = [f["id"] for f in failure["failures"]]
+                # v2 lists sorted request ids; v3 lists attempts in replay order (kill-time
+                # failures, then window arrivals), each attempt once.
+                ordered = (ids == sorted(set(ids)) if schema != OUTPUTS_SCHEMA else
+                           len({(f["req_idx"], f["attempt"]) for f in failure["failures"]}) == len(ids))
+                if (failure["failed_execution"] != {"replica": row["replica_id"], "generation": row["generation"]}
+                        or not ordered or failure["occurred_at"] != row["t_s"] or failure["detect_at"] < row["t_s"]):
+                    errs.append(f"replica_events row {i}: inconsistent failure record")
+        except (ValueError, TypeError, KeyError, AttributeError):
+            errs.append(f"replica_events row {i}: malformed failure record")
+    return errs
+
+
+def _stage_groups(d: dict):
+    """(first row, rows listed, declared width) of each pass's consecutive pass_stages rows."""
+    k, n = 0, len(d["pass"])
+    while k < n:
+        j = k
+        while j < n and d["pass"][j] == d["pass"][k]:
+            j += 1
+        yield k, j - k, d["stages"][k]
+        k = j
+
+
+def _check_pass_stages(d: dict) -> List[str]:
+    """Each pass lists stages 0..m-1 of its width P = `stages`, a hop leaving every listed stage
+    but the last. A retired pass lists all P (m = P, no hop out of the last stage); a pass cut by
+    a kill lists the stages that started computing (1 <= m <= P), and its last listed stage may
+    carry the hop in flight at the kill. `_check_passes` ties such a prefix to a killed pass."""
+    errs: List[str] = []
+    for k, m, width in _stage_groups(d):
+        rows = range(k, k + m)
+        if width < 1 or m > width or any(d["stages"][j] != width or d["stage"][j] != j - k for j in rows):
+            errs.append(f"pass_stages row {k}: pass {d['pass'][k]} does not list stages 0..m-1 of its {width}")
+            break
+        for j in rows:
+            hop = [d[c][j] is not None for c in ("hop_start_s", "hop_end_s", "wire_bytes")]
+            last = j == k + m - 1
+            if len(set(hop)) != 1 or (not last and not hop[0]) or (last and m == width and hop[0]):
+                errs.append(f"pass_stages row {j}: hop columns must be set on every stage but the last")
+                break
+        if errs:
+            break
     return errs
 
 
@@ -773,9 +925,9 @@ def _check_order(table: str, d: dict) -> List[str]:
         key = list(zip(d["copy"], [s.encode() for s in d["unit"]]))
     elif table == "flows":
         key = list(zip(d["start_s"], d["id"]))
-    elif table == "pp_replica_events":
+    elif table == "replica_events":
         key = list(zip(d["t_s"], d["seq"]))
-    elif table == "pp_stages":
+    elif table == "pass_stages":
         key = list(zip(d["pass"], d["stage"]))
     elif table == "passes":
         key = d["pass"]
@@ -787,8 +939,8 @@ def _check_order(table: str, d: dict) -> List[str]:
         key = d["t_lo"]
     elif table == "ts_role":
         key = list(zip(d["t_lo"], [ROLES.index(r) for r in d["role"]]))
-    elif table == "ts_replica":
-        key = list(zip(d["t_lo"], d["worker"]))
+    elif table == "ts_replica":  # ts_replica.v1 has one row per (interval, worker): no member_slot
+        key = list(zip(d["t_lo"], d["worker"], d.get("member_slot") or [0] * len(d["worker"])))
     else:
         key = d["t_s"]
         return [] if all(a <= b for a, b in zip(key, key[1:])) else [f"{table}: rows not in {ROW_ORDER[table]}"]
@@ -822,53 +974,148 @@ def _check_grid(d: dict, dt: float, window, sim_end_min: float, where: str, tile
     return errs
 
 
+def replica_seconds(events: dict, window, planned_width: Optional[Dict[str, int]] = None) -> Dict[str, dict]:
+    """Per-role replica-seconds over `window` from `replica_events` columns (`replica_id`, `t_s`,
+    `role`, `state`, `p`): each replica holds the state of its latest event until its next one (or
+    the window end). With `planned_width`, also `degraded_replica_s`: time not serving at the
+    role's planned width (orphaned + reconfiguring + serving at a narrower width)."""
+    lo, hi = window
+    totals: Dict[str, dict] = {}
+    last = {}
+
+    def add(prev, end):
+        t, role, state, p = prev
+        dt = max(0, min(end, hi) - max(t, lo))
+        tot = totals.setdefault(role, {"orphaned_replica_s": 0.0, "reconfiguring_replica_s": 0.0,
+                                       "serving_replica_s_by_p": {}})
+        if state == "serving":
+            tot["serving_replica_s_by_p"][str(p)] = tot["serving_replica_s_by_p"].get(str(p), 0.0) + dt
+        else:
+            tot[f"{state}_replica_s"] += dt
+
+    for replica, t, r, st, p in zip(*(events[k] for k in ("replica_id", "t_s", "role", "state", "p"))):
+        if replica in last:
+            add(last[replica], t)
+        last[replica] = (t, r, st, p)
+    for prev in last.values():
+        add(prev, hi)
+    for role, width in (planned_width or {}).items():
+        tot = totals.setdefault(role, {"orphaned_replica_s": 0.0, "reconfiguring_replica_s": 0.0,
+                                       "serving_replica_s_by_p": {}})
+        tot["degraded_replica_s"] = (tot["orphaned_replica_s"] + tot["reconfiguring_replica_s"]
+                                     + sum(v for p, v in tot["serving_replica_s_by_p"].items() if int(p) < width))
+    return totals
+
+
+def _totals_differ(entry: dict, expected: dict) -> List[str]:
+    out = []
+    for k, want in expected.items():
+        got = entry[k]
+        if isinstance(want, dict):
+            # a width with zero seconds may be listed or not
+            keys = {p for p in set(got) | set(want) if got.get(p, 0.0) or want.get(p, 0.0)}
+            equal = all(math.isclose(got.get(p, 0.0), want.get(p, 0.0), abs_tol=1e-9) for p in keys)
+        else:
+            equal = math.isclose(got, want, abs_tol=1e-9)
+        if not equal:
+            out.append(k)
+    return out
+
+
 def _check_pp_summary(summary, events, roles):
+    """outputs.v2: `summary.pp` (configured PP roles only) against `pp_replica_events`."""
     pp = summary.get("pp")
     if not isinstance(pp, dict) or not pp or not set(pp) <= set(roles):
         return ["summary.pp: expected PP roles from outputs.json"]
     if not set(events.get("role", ())) <= set(pp):
         return ["pp_replica_events: role missing from summary.pp"]
     errs = []
-    lo, hi = summary["window"]
-    totals = {r: {"orphaned_replica_s": 0.0, "reconfiguring_replica_s": 0.0, "serving_replica_s_by_p": {}}
-              for r in pp}
-    last = {}
-
-    def add(prev, end):
-        t, role, state, p = prev
-        dt = max(0, min(end, hi) - max(t, lo))
-        if state == "serving":
-            by_p = totals[role]["serving_replica_s_by_p"]
-            by_p[str(p)] = by_p.get(str(p), 0.0) + dt
-        else:
-            totals[role][f"{state}_replica_s"] += dt
-
-    for replica, t, r, s, p in zip(*(events[k] for k in ("replica_id", "t_s", "role", "state", "p"))):
-        if replica in last:
-            add(last[replica], t)
-        last[replica] = (t, r, s, p)
-    for prev in last.values():
-        add(prev, hi)
+    totals = replica_seconds(events, summary["window"])
     for role, entry in pp.items():
         try:
-            if (entry["reload"] not in ("remote_all", "local_survivors")
+            if (entry["reload"] not in RELOAD_MODES
                     or not all(math.isfinite(entry[k]) and entry[k] >= 0 for k in ("detect_s", "restart_s"))
                     or (entry["local_reload_bytes_per_s"] is not None
                         and not (0 < entry["local_reload_bytes_per_s"] < math.inf))):
                 errs.append(f"summary.pp.{role}: invalid restart parameters")
-            for k, expected in totals[role].items():
-                got = entry[k]
-                equal = (set(got) == set(expected) and all(math.isclose(got[p], v, abs_tol=1e-9)
-                         for p, v in expected.items())) if isinstance(expected, dict) else math.isclose(got, expected, abs_tol=1e-9)
-                if not equal:
-                    errs.append(f"summary.pp.{role}.{k}: differs from replica events")
-        except (TypeError, KeyError):
+            expected = totals.get(role, {"orphaned_replica_s": 0.0, "reconfiguring_replica_s": 0.0,
+                                         "serving_replica_s_by_p": {}})
+            errs += [f"summary.pp.{role}.{k}: differs from replica events" for k in _totals_differ(entry, expected)]
+        except (TypeError, KeyError, AttributeError):
             errs.append(f"summary.pp.{role}: malformed totals")
     return errs
 
 
+REPLICA_SUMMARY_KEYS = {"planned_width", "orphaned_replica_s", "reconfiguring_replica_s", "degraded_replica_s",
+                        "serving_replica_s_by_p", "detect_s", "init_s", "reload"}
+DETECT_COUNTERS = ("deferred_kills", "routed_to_dead", "failed_at_detect")
+
+
+def _check_replica_summary(summary, events, roles) -> List[str]:
+    """outputs.v3: `summary.replicas` (every configured role) against `replica_events`, and
+    `summary.detection` (present iff some role has `detect_s > 0`)."""
+    rep = summary.get("replicas")
+    if not isinstance(rep, dict) or sorted(rep) != sorted(roles):
+        return [f"summary.replicas: must have exactly the roles {list(roles)} of outputs.json"]
+    if "pp" in summary:
+        return ["summary.pp is replaced by summary.replicas in outputs.v3"]
+    if not set(events.get("role", ())) <= set(rep):
+        return ["replica_events: role missing from summary.replicas"]
+    errs = []
+    try:
+        for role, entry in rep.items():
+            if set(entry) - {"spotserve"} != REPLICA_SUMMARY_KEYS:
+                errs.append(f"summary.replicas.{role}: keys {sorted(entry)} != {sorted(REPLICA_SUMMARY_KEYS)} (+ optional spotserve)")
+            elif (not _int(entry["planned_width"]) or entry["planned_width"] < 1 or entry["reload"] not in RELOAD_MODES
+                    or not all(_num(entry[k]) and math.isfinite(entry[k]) and entry[k] >= 0 for k in ("detect_s", "init_s"))):
+                errs.append(f"summary.replicas.{role}: invalid parameters")
+        if errs:
+            return errs
+        totals = replica_seconds(events, summary["window"], {r: e["planned_width"] for r, e in rep.items()})
+        for role, entry in rep.items():
+            errs += [f"summary.replicas.{role}.{k}: differs from replica events"
+                     for k in _totals_differ(entry, totals[role])]
+    except (TypeError, KeyError, AttributeError, ValueError):
+        return ["summary.replicas: malformed totals"]
+    det = summary.get("detection")
+    delayed = any(e["detect_s"] > 0 for e in rep.values())
+    if (det is not None) != delayed:
+        errs.append("summary.detection: present exactly when some role has detect_s > 0")
+    elif det is not None:
+        try:
+            by_role = det["by_role"]
+            if set(det) != set(DETECT_COUNTERS) | {"by_role"} or sorted(by_role) != sorted(roles):
+                errs.append("summary.detection: keys must be the counters plus by_role over every role")
+            for role, d in by_role.items():
+                if set(d) != set(DETECT_COUNTERS) | {"detect_s"} or d["detect_s"] != rep[role]["detect_s"] \
+                        or not all(_int(d[k]) and d[k] >= 0 for k in DETECT_COUNTERS):
+                    errs.append(f"summary.detection.by_role.{role}: malformed or differs from summary.replicas")
+            for k in DETECT_COUNTERS:
+                if det[k] != sum(d[k] for d in by_role.values()):
+                    errs.append(f"summary.detection.{k}: not the sum over roles")
+        except (TypeError, KeyError, AttributeError):
+            errs.append("summary.detection: malformed")
+    return errs
+
+
+def role_replica_summaries(summary: dict) -> Dict[str, dict]:
+    """Per-role replica summaries of a run, in the `outputs.v3` shape (`summary.replicas`), read
+    from either schema: an `outputs.v2` `summary.pp` entry is converted (`restart_s` -> `init_s`;
+    it has no `planned_width` / `degraded_replica_s`, which read None). {} for runs with neither
+    (`outputs.v1`, legacy)."""
+    if isinstance(summary.get("replicas"), dict):
+        return summary["replicas"]
+    out = {}
+    for role, pp in (summary.get("pp") or {}).items():
+        e = {k: v for k, v in pp.items() if k not in ("restart_s", "local_reload_bytes_per_s")}
+        e.update(init_s=pp.get("restart_s"), planned_width=None, degraded_replica_s=None)
+        out[role] = e
+    return out
+
+
 def validate_run_dir(run_dir: Path) -> List[str]:
-    """Validates an outputs-v1 run directory: outputs.json, every listed table against its frozen
+    """Validates a run directory against the outputs schema it declares (`outputs.v3`, or the
+    older `outputs.v1` / `outputs.v2`): outputs.json, every listed table against its frozen
     schema, the summary additions, the instance_events filter, and the cross-file invariants of
     schemas.md §6.7.6 that can be checked from the files."""
     run_dir = Path(run_dir)
@@ -885,8 +1132,9 @@ def validate_run_dir(run_dir: Path) -> List[str]:
         errs.append("outputs.json slo_names != summary.slo keys")
     errs += validate_summary_additions(summary, slo, o["workload_form"], o["roles"])
     t: Dict[str, dict] = {}
-    for name in tables_for(o["level"], o["workload_form"], o["schema"], o.get("passes") is True):
-        fname, _ = TABLES[name]
+    schema = o["schema"]
+    for name in tables_for(o["level"], o["workload_form"], schema, o.get("passes") is True):
+        fname, _ = table_file(name, schema)
         fp = run_dir / fname
         if not fp.is_file():
             errs.append(f"missing {fname}")
@@ -895,12 +1143,14 @@ def validate_run_dir(run_dir: Path) -> List[str]:
         meta = o["files"][fname]
         if meta["rows"] != tab.num_rows or meta["bytes"] != fp.stat().st_size:
             errs.append(f"outputs.json files.{fname}: rows/bytes do not match the file")
-        errs += validate_table(tab, name, slo)
+        errs += validate_table(tab, name, slo, schema)
         t[name] = _normalize(tab).to_pydict()
-    if o["schema"] == PP_OUTPUTS_SCHEMA and "pp_replica_events" in t and not errs:
-        errs += _check_pp_summary(summary, t["pp_replica_events"], o["roles"])
-    elif o["schema"] == OUTPUTS_SCHEMA and "pp" in summary:
-        errs.append("summary.pp requires outputs.v2")
+    if schema == OUTPUTS_SCHEMA and "replica_events" in t and not errs:
+        errs += _check_replica_summary(summary, t["replica_events"], o["roles"])
+    elif schema == PP_OUTPUTS_SCHEMA and "replica_events" in t and not errs:
+        errs += _check_pp_summary(summary, t["replica_events"], o["roles"])
+    elif schema == V1_OUTPUTS_SCHEMA and set(summary) & set(SUMMARY_REPLICA_KEYS):
+        errs.append("summary.pp requires outputs.v2, summary.replicas outputs.v3")
     insts = read_jsonl(run_dir / "instances.jsonl")
     evs = read_jsonl(run_dir / "instance_events.jsonl")
     if filter_instance_events(evs, insts) != evs:
@@ -985,8 +1235,66 @@ def validate_run_dir(run_dir: Path) -> List[str]:
             if bs > (b - a) * (1 + 1e-6) + 1e-6:
                 errs.append(f"ts_replica row {k}: busy_s > interval length")
                 break
+        if schema == OUTPUTS_SCHEMA:
+            errs += _check_member_rows(rep, t["replica_events"])
+    if "passes" in t and schema == OUTPUTS_SCHEMA:
+        errs += _check_passes(t, o["roles"])
     # availability.md §5 blocks (each optional); sim_end = the end of the fleet grid.
     errs += validate_availability_blocks(summary, evs, insts, sim_end_s=max(f["t_hi"], default=None))
+    return errs
+
+
+def _check_member_rows(rep: dict, events: dict) -> List[str]:
+    """ts_replica.v2: every row is a member of an execution the replica history placed on that
+    worker (`attached`/`joined` rows give worker -> replica and its members in slot order), and
+    the member rows of one (interval, worker) agree on the execution's gauges and counters."""
+    placed = {}
+    for w, rid, members in zip(events["worker"], events["replica_id"], events["member_ids"]):
+        if w is not None:
+            placed[w] = (rid, list(members))
+    shared = [c.name for c in TS_REPLICA if c.name not in ("worker", "replica_id", "member_slot", "instance", "state",
+                                                            "running", "waiting", "inbound", "kv_util")]
+    first = {}
+    for k in range(len(rep["worker"])):
+        w, rid, slot, inst = rep["worker"][k], rep["replica_id"][k], rep["member_slot"][k], rep["instance"][k]
+        if w not in placed:
+            return [f"ts_replica row {k}: worker {w} has no attached or joined row in replica_events"]
+        if placed[w][0] != rid or slot >= len(placed[w][1]) or placed[w][1][slot] != inst:
+            return [f"ts_replica row {k}: (replica_id, member_slot, instance) differs from replica_events"]
+        lead = first.setdefault((rep["t_lo"][k], w), k)
+        if any(rep[c][k] != rep[c][lead] for c in shared):
+            return [f"ts_replica row {k}: execution counters differ between member rows of worker {w}"]
+    return []
+
+
+def _check_passes(t: dict, roles: Sequence[str]) -> List[str]:
+    """Per-pass tables (outputs.v3): every pass has its stage rows (one at P = 1) and its entry
+    rows, and each worker's `seq` strictly increases in report order."""
+    ps, st, en = t["passes"], t["pass_stages"], t["pass_entries"]
+    errs = []
+    if sorted(set(st["pass"])) != list(ps["pass"]):
+        errs.append("pass_stages: every pass of passes.parquet must have its stage rows")
+    # A pass listing fewer than its P stages was cut by a kill: every entry of it is `killed`
+    # (schemas §6.7.9).
+    killed: Dict[int, bool] = {}
+    for x, outcome in zip(en["pass"], en["outcome"]):
+        killed[x] = killed.get(x, True) and outcome == "killed"
+    for k, m, width in _stage_groups(st):
+        if m < width and not killed.get(st["pass"][k], False):
+            errs.append(f"pass_stages: pass {st['pass'][k]} lists {m} of its {width} stages "
+                        "but is not a killed pass (every entry outcome killed)")
+            break
+    counts: Dict[int, int] = {}
+    for x in en["pass"]:
+        counts[x] = counts.get(x, 0) + 1
+    if any(min(counts.get(x, 0), 65535) != n for x, n in zip(ps["pass"], ps["entries"])):
+        errs.append("passes.entries: differs from the rows of pass_entries")
+    last: Dict[int, int] = {}
+    for w, q in zip(ps["worker"], ps["seq"]):
+        if last.get(w, -1) >= q:
+            errs.append(f"passes: seq of worker {w} not strictly increasing")
+            break
+        last[w] = q
     return errs
 
 
@@ -1458,12 +1766,12 @@ _TITLES = {
     "flows": "`flows.parquet` (`flows.v2`, full only): one row per flow",
     "ts_fleet": "`ts_fleet.parquet` (`ts_fleet.v1`): one row per interval",
     "ts_role": "`ts_role.parquet` (`ts_role.v1`): one row per (interval, role)",
-    "ts_replica": "`ts_replica.parquet` (`ts_replica.v1`): one row per (interval, replica)",
+    "ts_replica": "`ts_replica.parquet` (`ts_replica.v2`): one row per (interval, replica member)",
     "actions": "`actions.parquet` (`actions.v1`): one row per action",
-    "pp_replica_events": "`pp_replica_events.parquet` (`pp_replica_events.v1`, v2 only): one row per PP lifecycle transition",
-    "passes": "`passes.parquet` (`passes.v1`, `--passes` only, §6.7.9): one row per engine pass",
+    "replica_events": "`replica_events.parquet` (`replica_events.v1`, every level, §6.7.8): one row per replica lifecycle transition",
+    "passes": "`passes.parquet` (`passes.v2`, `--passes` only, §6.7.9): one row per retired engine pass",
     "pass_entries": "`pass_entries.parquet` (`pass_entries.v1`, `--passes` only): one row per entry of a pass",
-    "pp_stages": "`pp_stages.parquet` (`pp_stages.v1`, `--passes` only): one row per stage of a retired pipelined PP pass",
+    "pass_stages": "`pass_stages.parquet` (`pass_stages.v1`, `--passes` only): one row per stage of a retired pass (a pass cut by a kill: its started stages only)",
 }
 
 

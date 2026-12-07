@@ -519,15 +519,27 @@ struct EstProbe {
     log: Arc<Mutex<Vec<(String, f64, u64)>>>,
 }
 
+/// The first leader worker of the first execution with a member slot on `inst`.
+fn inst_worker(ctx: &dyn spotlab_core::Ctx, inst: InstanceId) -> spotlab_core::WorkerRef {
+    let key = ctx.instance_replicas(inst)[0];
+    ctx.workers(key.replica)[0]
+}
+
 impl spotlab_core::RecoveryPolicy for EstProbe {
     fn name(&self) -> &'static str {
         "est_probe"
     }
-    fn on_notice(&mut self, ctx: &mut dyn spotlab_core::Ctx, inst: InstanceId, _: f64) {
+    fn on_member_notice(
+        &mut self,
+        ctx: &mut dyn spotlab_core::Ctx,
+        _: Option<spotlab_core::ExecutionKey>,
+        inst: InstanceId,
+        _: f64,
+    ) {
         use spotlab_core::Endpoint;
-        let src = ctx.workers(inst)[0];
+        let src = inst_worker(&*ctx, inst);
         let other = ctx.instances().into_iter().find(|v| v.id != inst).unwrap().id;
-        let dst = ctx.workers(other)[0];
+        let dst = inst_worker(&*ctx, other);
         let r = ctx
             .worker_requests(src)
             .into_iter()
@@ -553,8 +565,6 @@ impl spotlab_core::RecoveryPolicy for EstProbe {
         };
         self.log.lock().unwrap().push(row);
     }
-    fn on_kill(&mut self, _: &mut dyn spotlab_core::Ctx, _: InstanceId, _: &[spotlab_core::RequestId], _: bool) {}
-    fn on_ready(&mut self, _: &mut dyn spotlab_core::Ctx, _: InstanceId) {}
 }
 
 /// Runs [`EstProbe`] on `ty` and returns (estimate scaled to the frozen bytes + setup, actual
@@ -734,28 +744,30 @@ fn hybrid_policies_reject_concurrent_copies_per_source() {
 // ---------------------------------------------------------------------------------------------
 // availability.md §3.5.4 test 3: a P/D drain completes only after its hand-offs
 
-/// Drains the lowest-id prefill instance at timer 1 and terminates it on `on_drained`.
+/// Drains the lowest-id prefill replica at timer 1 and terminates its instance on
+/// `on_replica_drained`.
 struct DrainPrefill {
     log: Arc<Mutex<Vec<(InstanceId, f64)>>>,
+    drained: Option<(spotlab_core::ExecutionKey, InstanceId)>,
 }
 
 impl spotlab_core::RecoveryPolicy for DrainPrefill {
     fn name(&self) -> &'static str {
         "drain_prefill"
     }
-    fn on_notice(&mut self, _: &mut dyn spotlab_core::Ctx, _: InstanceId, _: f64) {}
-    fn on_kill(&mut self, _: &mut dyn spotlab_core::Ctx, _: InstanceId, _: &[spotlab_core::RequestId], _: bool) {}
-    fn on_ready(&mut self, _: &mut dyn spotlab_core::Ctx, _: InstanceId) {}
+    fn on_member_notice(&mut self, _: &mut dyn spotlab_core::Ctx, _: Option<spotlab_core::ExecutionKey>, _: InstanceId, _: f64) {}
     fn on_timer(&mut self, ctx: &mut dyn spotlab_core::Ctx, _: u64) {
         let p = ctx.instances().into_iter().find(|v| v.slot.key_ns.role() == Role::Prefill).unwrap();
-        ctx.drain(p.id);
+        // converge: drain is replica-keyed; a P/D prefill instance hosts one replica here.
+        let key = ctx.instance_replicas(p.id)[0];
+        self.drained = Some((key, p.id));
+        ctx.drain_replica(key);
     }
-    fn on_drained(&mut self, ctx: &mut dyn spotlab_core::Ctx, inst: InstanceId) {
+    fn on_replica_drained(&mut self, ctx: &mut dyn spotlab_core::Ctx, key: spotlab_core::ExecutionKey) {
+        let (k, inst) = self.drained.expect("drained only after a drain");
+        assert_eq!(k.replica, key.replica);
         self.log.lock().unwrap().push((inst, ctx.now()));
         ctx.terminate(inst);
-    }
-    fn wants_drained(&self) -> bool {
-        true
     }
 }
 
@@ -768,8 +780,7 @@ fn pd_drain_completes_after_in_flight_handoffs() {
     let s = Setup { nic_gbps: 5.0, protocol: "ip", n: 60, input: 4000, dt: 0.2, prefill: (4, 0.0), env: NONE };
     let (mut d, _) = build(&dir, &s);
     let log = Arc::new(Mutex::new(Vec::new()));
-    d.policy = Some(Box::new(DrainPrefill { log: log.clone() }));
-    d.wants_drained = true;
+    d.policy = Some(Box::new(DrainPrefill { log: log.clone(), drained: None }));
     let t_drain = 3.0;
     d.ext_push(t_drain, super::C_TIMER, 0, super::Ext::Timer { tag: 1, subject: None });
     let d = d.run().unwrap().driver;
@@ -820,7 +831,7 @@ process = { name = "scripted", events = [ { event_id = 1, t_s = 5.0, pool = "t.p
     assert_eq!(killed.len(), 1, "{killed:?}");
     let (victim, t_k) = killed[0];
     assert_eq!(t_k, 5.0);
-    let det = d.detection_summary().unwrap();
+    let det = crate::driver::outputs::detection_summary(&crate::driver::readout::RuntimeReadout::detect_stats(&d)).unwrap();
     let routed = det["routed_to_dead"].as_u64().unwrap();
     assert!(routed > 0, "{det}");
     assert_eq!(det["failed_at_detect"].as_u64().unwrap(), routed, "{det}");
@@ -936,7 +947,7 @@ fn shrunk_nixl_prefill_hands_off_to_a_pp1_decoder() {
         .collect();
     assert_eq!(killed.len(), 1, "{killed:?}");
     let joined: Vec<(f64, usize)> =
-        d.pp.events.iter().filter(|e| e.transition == "joined").map(|e| (e.time, e.width)).collect();
+        d.rt.events.iter().filter(|e| e.transition == "joined").map(|e| (e.time, e.width)).collect();
     let shrunk = joined.iter().find(|j| j.1 == 1).expect("a P' = 1 join").0;
     let restored = joined.iter().find(|j| j.1 == 2 && j.0 > shrunk).map_or(f64::INFINITY, |j| j.0);
     // The survivor hands off as a P' = 1 NIXL prefill while shrunk.
@@ -946,15 +957,16 @@ fn shrunk_nixl_prefill_hands_off_to_a_pp1_decoder() {
         .collect();
     assert!(!survivor.is_empty(), "no hand-off from the shrunk replica: {joined:?}");
     assert!(survivor.iter().all(|h| h.src.is_some_and(|s| !killed.contains(&s)) && h.via_nics));
-    let by_p = &d.artifacts(false).summary["pp"]["prefill"]["serving_replica_s_by_p"];
+    let by_p = &d.artifacts(false).summary["replicas"]["prefill"]["serving_replica_s_by_p"];
     assert!(by_p["1"].as_f64().unwrap() > 0.0, "{by_p}");
     all_completed_once(&d);
 }
 
 /// Review (deferred kill, P/D): the PP2 prefill replica (spot) loses a member with zero lead at
-/// 5 s and `pp_detect_s = 30` keeps its dead worker routable until 35 s. The legacy PP1
-/// decoders run on their own spot type, killed at 10 s; their replacements launch inside the
-/// prefill's detection window. Placing a decoder validates hand-off paths from every prefill
+/// 5 s and `pp_detect_s = 30` keeps its dead worker routable until 35 s. The PP1 decoders run
+/// on their own spot type, killed at 1 s (zero lead); the one detection delay of every role
+/// (converge) detects them at 31 s, so their replacements launch inside the prefill's
+/// detection window. Placing a decoder validates hand-off paths from every prefill
 /// worker, and the dead one has already left the memory graph: it is skipped, so the launch
 /// succeeds, and every request completes exactly once.
 #[test]
@@ -963,7 +975,7 @@ fn decoder_launched_while_a_pp_prefill_member_awaits_detection() {
     let s = Setup { nic_gbps: 100.0, protocol: "rdma", n: 120, input: 2000, dt: 0.5, prefill: (1, 1.0), env: NONE };
     let (table, blocks) = pp2_prefill_with_p1_shrink();
     let env = "process = { name = \"scripted\", events = [ { event_id = 1, t_s = 5.0, pool = \"t.pd|z1|spot\", \
-               severity = { kind = \"fraction\", value = 0.5 } }, { event_id = 2, t_s = 10.0, \
+               severity = { kind = \"fraction\", value = 0.5 } }, { event_id = 2, t_s = 1.0, \
                pool = \"t.dec|z1|spot\", severity = { kind = \"fraction\", value = 1.0 } } ] }";
     let mut text = config_text(&dir, &s)
         .replace("policy = \"drain\"", "policy = \"pp_shrink_restart\"")
@@ -997,7 +1009,7 @@ fn decoder_launched_while_a_pp_prefill_member_awaits_detection() {
         .map(|i| (i.role, i.end.unwrap().0))
         .collect();
     assert!(killed.contains(&(Role::Prefill, 5.0)), "{killed:?}");
-    assert!(killed.contains(&(Role::Decode, 10.0)), "{killed:?}");
+    assert!(killed.contains(&(Role::Decode, 1.0)), "{killed:?}");
     // A decoder replacement was placed inside the prefill's detection window.
     assert!(
         d.instances().any(|i| i.role == Role::Decode && i.running_s.is_some_and(|t| t > 5.0 && t < 35.0)),
@@ -1039,11 +1051,11 @@ fn spotserve_nixl_prefill_reshards_under_handoff_traffic() {
     let d = d.run().unwrap().driver;
     let killed = d.instances().filter(|i| i.end.is_some_and(|e| e.1 == EndKind::ProviderKill)).count();
     assert_eq!(killed, 1);
-    let ss = &d.artifacts(false).summary["pp"]["prefill"]["spotserve"];
+    let ss = &d.artifacts(false).summary["replicas"]["prefill"]["spotserve"];
     assert!(ss["reconfigurations"].as_u64().unwrap() >= 1, "{ss:#}");
     assert_eq!(ss["planned_replicas"], serde_json::json!(2), "{ss:#}");
     let joined: Vec<(f64, usize)> =
-        d.pp.events.iter().filter(|e| e.transition == "joined").map(|e| (e.time, e.width)).collect();
+        d.rt.events.iter().filter(|e| e.transition == "joined").map(|e| (e.time, e.width)).collect();
     let restore = joined.iter().find(|j| j.0 > 5.0 && j.1 == 2).expect("restored at P = 2").0;
     // The healthy replica kept handing off until the restore froze it, and again after.
     let delivered: Vec<_> = handoffs(&d).into_iter().filter(|h| h.outcome == Some("delivered")).collect();

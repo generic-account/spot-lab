@@ -170,7 +170,7 @@ fn free_blocks(e: &Engine, w: WorkerId) -> u64 {
 fn committed(outs: &[StepOutcome], id: &str) -> u32 {
     outs.iter()
         .flat_map(|o| o.committed.iter())
-        .filter(|c| c.request_id == id)
+        .filter(|c| &*c.request_id == id)
         .map(|c| c.tokens)
         .sum()
 }
@@ -216,7 +216,7 @@ fn stop_and_copy_resumes_without_recompute_and_pauses_bytes_over_rate() {
         .filter_map(|o| o.iteration.as_ref())
         .filter(|it| it.start_time >= tf)
         .flat_map(|it| it.progress.iter())
-        .filter(|p| p.request_id == "a" && p.was_prefill)
+        .filter(|p| &*p.request_id == "a" && p.was_prefill)
         .count();
     assert_eq!(prefill_after, 0);
     let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
@@ -229,7 +229,7 @@ fn stop_and_copy_resumes_without_recompute_and_pauses_bytes_over_rate() {
     let commits: Vec<f64> = outs
         .iter()
         .flat_map(|o| o.committed.iter())
-        .filter(|c| c.request_id == "a")
+        .filter(|c| &*c.request_id == "a")
         .map(|c| c.t_end)
         .collect();
     let last_src = commits.iter().copied().filter(|&t| t <= tf).fold(f64::MIN, f64::max);
@@ -283,8 +283,7 @@ fn begin_refuses_bad_preconditions_and_no_capacity() {
 
 /// A queued request finishes while it waits behind its source's head: at
 /// the next boundary its migration aborts `Finished`, the shell goes, and it
-/// completes on its source. (A request whose final pass is in flight is not
-/// a decoding request any more: `begin_migration` refuses it.)
+/// completes on its source.
 #[test]
 fn a_request_finishing_before_its_freeze_aborts_finished() {
     let mut e = pd(1e8);
@@ -310,14 +309,26 @@ fn a_request_finishing_before_its_freeze_aborts_finished() {
     assert_eq!(inbound(&e, dst), 0);
 }
 
+/// Convergence (commit at retirement): a request whose final pass is in flight still holds
+/// only its retired tokens, so `begin_migration` accepts it; the pass retires it at its
+/// boundary, before any freeze, and the migration aborts `Finished`. (Before the convergence
+/// the pass's tokens counted at formation and `begin_migration` refused it.)
 #[test]
-fn begin_refuses_a_request_whose_final_pass_is_in_flight() {
+fn a_request_whose_final_pass_is_in_flight_aborts_finished() {
     let mut e = pd(1e9);
     e.submit(Request::new("a".into(), 0, 0.0, 1000, 21));
-    decode_until(&mut e, "a", 21);
+    decode_until(&mut e, "a", 20);
+    while !e.has_batches_in_flight() {
+        e.step().unwrap();
+    }
     let src = e.request_worker("a").unwrap();
-    let r = e.begin_migration("a", other(&e, src), 1).unwrap_err();
-    assert_eq!(r.reason, MigrationAbortReason::Precondition);
+    e.begin_migration("a", other(&e, src), 1).unwrap();
+    let outs = run(&mut e);
+    let ev = migs(&outs);
+    assert_eq!(ev.len(), 1, "{ev:?}");
+    assert!(matches!(ev[0].kind, MigrationEventKind::Aborted { reason: MigrationAbortReason::Finished, .. }));
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!((done[0].worker, done[0].num_output_tokens), (Some(src.0), 21));
 }
 
 /// Preempted (its KV lost) before the freeze: aborts `Preempted`.
@@ -544,7 +555,7 @@ fn destination_killed_while_frozen_readmits_on_the_source() {
         .iter()
         .filter_map(|o| o.iteration.as_ref())
         .flat_map(|it| it.progress.iter())
-        .filter(|p| p.request_id == "a" && p.was_prefill)
+        .filter(|p| &*p.request_id == "a" && p.was_prefill)
         .count();
     assert_eq!(prefills, 0);
 }
@@ -656,7 +667,7 @@ fn cancel_while_queued_aborts_and_defers_as_usual() {
     e.begin_migration("a", dst, 1).unwrap();
     assert_eq!(
         e.cancel_request("a"),
-        Ok(CancelOutcome::Deferred(CancelLocation::Running))
+        Ok(CancelOutcome::Removed(CancelLocation::Running))
     );
     assert_eq!(inbound(&e, dst), 0);
     let outs = run(&mut e);
@@ -905,7 +916,7 @@ fn evicting_a_running_prefill_is_deferred_to_its_boundary() {
     }
     assert_eq!(
         e.evict_request("a"),
-        Ok(CancelOutcome::Deferred(CancelLocation::Running))
+        Ok(CancelOutcome::Removed(CancelLocation::Running))
     );
     let outs = run(&mut e);
     let failed: Vec<&FailedRequest> = outs.iter().flat_map(|o| o.failed.iter()).collect();
@@ -970,7 +981,7 @@ fn worker_requests_hide_a_request_being_evicted() {
     assert!(ids(&e).contains(&"a".to_string()));
     assert_eq!(
         e.evict_request("a"),
-        Ok(CancelOutcome::Deferred(CancelLocation::Running))
+        Ok(CancelOutcome::Removed(CancelLocation::Running))
     );
     assert!(!ids(&e).contains(&"a".to_string()), "{:?}", ids(&e));
     assert!(ids(&e).contains(&"b".to_string()));
@@ -980,16 +991,21 @@ fn worker_requests_hide_a_request_being_evicted() {
     assert!(e.worker_transfer_bytes(w, 1000).unwrap() > e.worker_transfer_bytes(w, 100).unwrap());
 }
 
-/// A request whose prefill pass runs with its hand-off queued is too late
-/// to evict.
+/// A request whose prefill pass is running is evicted now (convergence §2(b): its hand-off would
+/// only start at the batch's retirement); one on the link is too late.
 #[test]
-fn evicting_a_queued_handoff_is_an_error() {
+fn evicting_a_running_prefill_removes_it_now() {
     let mut e = pd(1e9);
     e.submit(Request::new("a".into(), 0, 0.0, 1000, 30));
-    while !e.queued_handoffs.contains_key("a") {
+    while !e.has_batches_in_flight() {
         e.step().unwrap();
     }
-    assert!(e.evict_request("a").is_err());
+    // Moved expectation (conv-pipe): was `Err` (queued hand-off); the queued state is gone.
+    assert_eq!(e.evict_request("a"), Ok(CancelOutcome::Removed(CancelLocation::Running)));
+    while e.handoffs_in_flight() == 0 && e.next_event_time().is_some() {
+        e.step().unwrap();
+    }
+    assert_eq!(e.handoff_stats().transfers, 0);
 }
 
 // ----------------------------------------------------------------------
@@ -1070,7 +1086,7 @@ fn spec_a1_shell_covers_the_padded_pass_and_the_landing_is_padded() {
         .filter_map(|o| o.iteration.as_ref())
         .filter(|it| it.start_time >= tf && it.worker_id == dst)
         .flat_map(|it| it.progress.iter())
-        .find(|p| p.request_id == "a")
+        .find(|p| &*p.request_id == "a")
         .expect("a decodes on the destination");
     assert!(!first.was_prefill);
     assert_eq!((first.num_tokens, first.num_output), (3, 1), "padded landing");
@@ -1199,7 +1215,7 @@ fn handoffs(outs: &[StepOutcome]) -> Vec<HandoffFlow> {
 fn commits(outs: &[StepOutcome], id: &str) -> Vec<f64> {
     outs.iter()
         .flat_map(|o| o.committed.iter())
-        .filter(|c| c.request_id == id)
+        .filter(|c| &*c.request_id == id)
         .flat_map(|c| std::iter::repeat(c.t_end).take(c.tokens as usize))
         .collect()
 }
@@ -1211,7 +1227,7 @@ fn progress_of(outs: &[StepOutcome], id: &str, pool: PoolId) -> Vec<(f64, bool, 
         .flat_map(|it| {
             it.progress
                 .iter()
-                .filter(|p| p.request_id == id)
+                .filter(|p| &*p.request_id == id)
                 .map(move |p| (it.end_time, p.was_prefill, p.context_tokens, p.num_tokens))
         })
         .collect()
@@ -1744,7 +1760,7 @@ fn pp_handoff_waits_for_the_final_prompt_row_to_retire() {
 
 fn pp_in_flight(e: &Engine, id: &str) -> u32 {
     let (p, s) = slot(e, e.request_worker(id).unwrap());
-    e.topology.pools[p].worker(s).scheduler.pp_entries_in_flight(id)
+    e.topology.pools[p].worker(s).scheduler.entries_in_flight(id)
 }
 
 /// Review: phase 1 of a two-phase PP migration copies only the retired
@@ -1960,7 +1976,13 @@ fn legacy_handoff_holds_the_skipped_prefix_on_the_decoder() {
 #[test]
 fn a_landed_handoff_recomputes_a_prefix_evicted_after_its_hold_went() {
     for nixl in [false, true] {
-        let mut e = if nixl { pp_pd_small_decoder(2.0, 0.5, 8) } else { pd_with(1, 1e9, scheduler(16, 8)) };
+        let mut e = if nixl {
+            pp_pd_small_decoder(2.0, 0.5, 8)
+        } else {
+            let mut e = pd_with(1, 1e9, scheduler(16, 8));
+            e.set_handoff_connector(HandoffConnector::FirstTokenWithKv);
+            e
+        };
         assert_eq!(e.handoff_connector() == HandoffConnector::Nixl, nixl);
         e.submit(hashed_req("c", 0.0, &[1, 2], 2));
         e.submit(hashed_req("b", 20.0, &[1, 2, 3], 2));
@@ -1984,7 +2006,7 @@ fn a_landed_handoff_recomputes_a_prefix_evicted_after_its_hold_went() {
             .filter_map(|o| o.iteration.as_ref())
             .filter(|it| it.pool == p)
             .flat_map(|it| it.progress.iter())
-            .find(|r| r.request_id == "b")
+            .find(|r| &*r.request_id == "b")
             .expect("b runs on the decoder");
         // The whole prompt is recomputed (unfixed: 1 position at 48 / 47).
         assert_eq!((b_first.context_tokens, b_first.num_tokens), (0, 48), "nixl={nixl}");
@@ -2301,4 +2323,164 @@ fn a_prefill_shrunk_to_pp1_hands_off_in_one_leg() {
     let h = shrunk_pp3_handoff(1);
     assert_eq!(h.bytes, 4 * BLOCK_BYTES);
     assert_eq!(h.legs.iter().map(|l| (l.layers, l.bytes)).collect::<Vec<_>>(), vec![(8, 4 * BLOCK_BYTES)]);
+}
+
+/// Convergence stepping rule 5: under async V2 at P = 1 (`Q = 2`) a request freezes for a
+/// migration only with none of its entries in flight, so the source never freezes KV of
+/// uncommitted tokens: every token is produced once, and nothing of `a` commits on the source
+/// after its freeze.
+#[test]
+fn async_p1_migration_waits_for_inflight_entries() {
+    let mut s = scheduler(16, 512);
+    s.pipeline.runner = Some(crate::config::PpRunner::AsyncV2);
+    let mut e = pd_with(2, 1e9, s);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 300));
+    let mut outs = decode_until(&mut e, "a", 20);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    e.begin_migration("a", dst, 3).unwrap();
+    let mut t_freeze = None;
+    for o in run(&mut e) {
+        for m in &o.migrations {
+            if let MigrationEventKind::Frozen { t, .. } = m.kind {
+                t_freeze = Some(t);
+            }
+        }
+        outs.push(o);
+    }
+    let tf = t_freeze.expect("a froze");
+    let src_after: usize = outs
+        .iter()
+        .filter_map(|o| o.iteration.as_ref())
+        .filter(|it| it.worker_id == src && it.end_time > tf)
+        .flat_map(|it| it.progress.iter())
+        .filter(|p| &*p.request_id == "a")
+        .count();
+    assert_eq!(src_after, 0, "no entry of a retires on the source after the freeze");
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].num_output_tokens, 300);
+    assert_eq!(committed(&outs, "a"), 300);
+}
+
+/// Convergence §2(b): a P = 1 prefill's hand-off is emitted at the retirement of its last
+/// prompt pass (`take_handoff_ready` → `start_handoff` inside the retirement step), not one
+/// event later: each hand-off starts at its request's prefill retirement.
+#[test]
+fn p1_handoff_starts_at_the_prefill_retirement() {
+    let mut e = pd(1e9);
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 5));
+    e.submit(Request::new("b".into(), 0, 0.01, 300, 5));
+    let outs = run(&mut e);
+    let h = handoffs(&outs);
+    assert_eq!(h.len(), 2, "{h:?}");
+    for f in &h {
+        let last_prefill = progress_of(&outs, &f.request_id, e.entry_pool())
+            .iter()
+            .filter(|p| p.1)
+            .map(|p| p.0)
+            .fold(f64::MIN, f64::max);
+        assert!(near(f.start, last_prefill), "{f:?} vs {last_prefill}");
+    }
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!(done.len(), 2);
+}
+
+/// WP3: explicit `HandoffConnector` (`Nixl` default vs `FirstTokenWithKv`
+/// opt-in) works identically at both `P = 1` and `P = 2`, independent of `pp > 1`.
+#[test]
+fn nixl_vs_first_token_with_kv_at_p1_and_p2() {
+    let make_engine = |p: u32, connector: HandoffConnector| -> Engine {
+        let mut e = if p == 2 {
+            pp_pd(2.0, 0.5, 4)
+        } else {
+            let topo = DisaggTopology {
+                prefill: nic_cluster(1, 2.0),
+                decode: nic_cluster(1, 0.5),
+                kv_link_bw: Some(1e12),
+            };
+            Engine::new(
+                Topology::from_disagg_per_pool(&topo, model(), pp_sched(), scheduler(4, 512))
+                    .unwrap()
+                    .with_router(&RouterConfig::RoundRobin {}),
+            )
+        };
+        // Default connector is Nixl at every P (not keyed on pp > 1).
+        assert_eq!(e.handoff_connector(), HandoffConnector::Nixl);
+        e.set_handoff_connector(connector);
+        assert_eq!(e.handoff_connector(), connector);
+        e
+    };
+
+    for p in [1u32, 2] {
+        // 1. Nixl: max_tokens = 1 and max_tokens = 3 both hand off; decoder
+        // recomputes row L - 1 and emits the client's first token after delivery.
+        for target_out in [1u32, 3] {
+            let mut e = make_engine(p, HandoffConnector::Nixl);
+            e.submit(Request::new("r".into(), 0, 0.0, 64, target_out));
+            let outs = run(&mut e);
+            let h = handoffs(&outs);
+            assert_eq!(h.len(), 1, "P={p} Nixl out={target_out}: must hand off");
+            assert_eq!(h[0].legs.len(), p as usize, "P={p} Nixl legs");
+            let dec = progress_of(&outs, "r", 1);
+            assert_eq!(dec.len(), target_out as usize, "P={p} Nixl dec={dec:?}");
+            // First decoder pass recomputes row 63 (was_prefill = true, 1 token).
+            assert_eq!((dec[0].1, dec[0].2, dec[0].3), (true, 63, 1), "P={p} Nixl dec={dec:?}");
+            let cs = commits(&outs, "r");
+            assert_eq!(cs.len(), target_out as usize, "P={p} Nixl commits={cs:?}");
+            let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+            assert_eq!(done.len(), 1);
+            let t = done[0];
+            assert_eq!(t.num_output_tokens, target_out);
+            assert!(
+                near(t.first_token_time, t.handoff_done_time + 0.5),
+                "P={p} Nixl: first_token {} vs handoff {} + 0.5",
+                t.first_token_time,
+                t.handoff_done_time
+            );
+            assert!(near(cs[0], t.first_token_time));
+        }
+
+        // 2. FirstTokenWithKv with max_tokens = 1: finishes on prefill, 0 hand-offs.
+        {
+            let mut e = make_engine(p, HandoffConnector::FirstTokenWithKv);
+            e.submit(Request::new("r1".into(), 0, 0.0, 64, 1));
+            let outs = run(&mut e);
+            assert!(handoffs(&outs).is_empty(), "P={p} FirstTokenWithKv out=1: no hand-off");
+            let cs = commits(&outs, "r1");
+            assert_eq!(cs.len(), 1, "P={p} FirstTokenWithKv out=1 commits={cs:?}");
+            let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+            assert_eq!(done.len(), 1);
+            assert_eq!(done[0].num_output_tokens, 1);
+            assert!(near(done[0].first_token_time, 2.0), "P={p} {:?}", done[0]);
+            assert!(near(cs[0], 2.0));
+        }
+
+        // 3. FirstTokenWithKv with max_tokens = 3: first token travels with KV
+        // and commits at delivery; decoder runs only 2 pure decode steps.
+        {
+            let mut e = make_engine(p, HandoffConnector::FirstTokenWithKv);
+            e.submit(Request::new("r3".into(), 0, 0.0, 64, 3));
+            let outs = run(&mut e);
+            let h = handoffs(&outs);
+            assert_eq!(h.len(), 1, "P={p} FirstTokenWithKv out=3");
+            assert_eq!(h[0].legs.len(), p as usize);
+            let dec = progress_of(&outs, "r3", 1);
+            assert_eq!(dec.len(), 2, "P={p} FirstTokenWithKv dec={dec:?}");
+            assert!(dec.iter().all(|d| !d.1 && d.3 == 1), "P={p} pure decode: {dec:?}");
+            let cs = commits(&outs, "r3");
+            assert_eq!(cs.len(), 3, "P={p} FirstTokenWithKv commits={cs:?}");
+            let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+            assert_eq!(done.len(), 1);
+            let t = done[0];
+            assert_eq!(t.num_output_tokens, 3);
+            assert!(
+                near(t.first_token_time, t.handoff_done_time),
+                "P={p} FirstTokenWithKv: first_token {} vs handoff {}",
+                t.first_token_time,
+                t.handoff_done_time
+            );
+            assert!(near(cs[0], t.handoff_done_time));
+        }
+    }
 }
