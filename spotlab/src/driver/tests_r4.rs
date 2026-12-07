@@ -318,7 +318,10 @@ fn opf_interrupted_replacement_has_own_obligation() {
     );
     assert_eq!(launch_rows(&d), [(1, 10.0), (2, 11.0)]);
     assert_eq!(recovery_rows(&d, 0), [("notice", "launched", 10.0)]);
-    assert_eq!(recovery_rows(&d, 1), [("notice", "launched", 11.0)]);
+    // converge: the noticed pending replacement ends its rebuild (StartupNotice), so the loss
+    // (spec §3.1 Phase 5a) precedes the notice (5c) and the recovery is labelled "kill"; the
+    // launch time is unchanged.
+    assert_eq!(recovery_rows(&d, 1), [("kill", "launched", 11.0)]);
 }
 
 /// Test 5. The warm standby serves capacity before the kill; replenish only at the kill.
