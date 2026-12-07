@@ -28,6 +28,64 @@ impl DriverCtx<'_> {
         ControllerView::new(&self.d.loss)
     }
 
+    /// Launches this callback reserved (plain or in a plan) that have not applied yet.
+    fn queued_launches(&self) -> impl Iterator<Item = &LaunchAction> {
+        self.actions.iter().flat_map(|a| match a {
+            Action::Launch(l) => vec![l],
+            Action::Reconfigure(_, _, ls) => ls.iter().filter_map(|l| l.launch.as_ref()).collect(),
+            _ => Vec::new(),
+        })
+    }
+
+    /// Standbys a plan of this callback promotes.
+    fn queued_promotions(&self) -> Vec<InstanceId> {
+        self.actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Reconfigure(_, plan, _) => Some(plan),
+                _ => None,
+            })
+            .flat_map(|p| p.replicas.iter().flat_map(|r| &r.slots))
+            .filter_map(|t| match t {
+                SlotTarget::PromoteStandby(id) => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The view of `id` as of this callback's own actions (spec §2(f): an action's effect is
+    /// visible to the rest of the callback): a launch it reserved is a pending instance, a
+    /// standby a plan of it promotes is no longer a standby.
+    fn with_queued(&self, v: Option<InstanceView>, id: InstanceId) -> Option<InstanceView> {
+        let mut v = v.or_else(|| {
+            let l = self.queued_launches().find(|l| l.id == id)?;
+            Some(InstanceView {
+                id,
+                slot: spotlab_core::InstanceSlot {
+                    instance: id,
+                    pool: l.pool.clone(),
+                    key_ns: l.key_ns,
+                    slot: l.slot,
+                    age_s: 0.0,
+                },
+                market: l.market,
+                state: spotlab_core::LifecycleState::Pending,
+                notice_deadline: None,
+                standby: l.standby,
+                weights_resident: l.weights_resident,
+                queued: 0,
+                running: 0,
+                kv_used_frac: 0.0,
+                launched_s: self.d.now,
+                draining_since: None,
+            })
+        })?;
+        if v.standby && self.queued_promotions().contains(&id) {
+            v.standby = false;
+        }
+        Some(v)
+    }
+
     fn real_replica(&self, id: ReplicaId) -> Option<ReplicaView> {
         self.d.rt_replica_view(id)
     }
@@ -84,11 +142,26 @@ impl spotlab_core::Ctx for DriverCtx<'_> {
             .values()
             .filter_map(|i| self.view(i.id()).map(|v| (v, i.alive())))
             .collect();
-        self.cv().visible_instances(all)
+        let mut out: Vec<InstanceView> = self
+            .cv()
+            .visible_instances(all)
+            .into_iter()
+            .filter_map(|v| {
+                let id = v.id;
+                self.with_queued(Some(v), id)
+            })
+            .collect();
+        let queued: Vec<InstanceId> = self.queued_launches().map(|l| l.id).collect();
+        for id in queued {
+            if !out.iter().any(|v| v.id == id) {
+                out.extend(self.with_queued(None, id));
+            }
+        }
+        out
     }
 
     fn instance(&self, id: InstanceId) -> Option<InstanceView> {
-        self.view(id).map(|v| self.cv().instance_view(v))
+        self.with_queued(self.view(id).map(|v| self.cv().instance_view(v)), id)
     }
 
     fn replica(&self, id: ReplicaId) -> Option<ReplicaView> {
@@ -249,11 +322,15 @@ impl spotlab_core::Ctx for DriverCtx<'_> {
                 reserved.push(PlanLaunch { replica: r, slot: s, launch });
             }
         }
-        let first = plan.replicas.first().and_then(|p| match p.target {
-            ReplicaTarget::Existing(key) => Some(key),
-            ReplicaTarget::New => None,
-        });
-        let id = self.d.pp_action_id(first);
+        let keys: Vec<Option<ExecutionKey>> = plan
+            .replicas
+            .iter()
+            .map(|p| match p.target {
+                ReplicaTarget::Existing(key) => Some(key),
+                ReplicaTarget::New => None,
+            })
+            .collect();
+        let id = self.d.pp_action_id(&keys);
         self.actions.push(Action::Reconfigure(id, plan, reserved));
         Ok(PlanTicket { id, launches })
     }

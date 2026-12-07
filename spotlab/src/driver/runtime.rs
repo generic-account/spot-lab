@@ -122,7 +122,8 @@ pub(crate) struct ReplicaRuntime {
     drains: BTreeSet<ExecutionKey>,
     loads: BTreeSet<LoadIntent>,
     next_action: u64,
-    action_revision: BTreeMap<PpActionId, Option<u64>>,
+    /// Each target replica's revision at the call (`None` for a new replica), plan order.
+    action_revision: BTreeMap<PpActionId, Vec<Option<u64>>>,
     pub action_results: VecDeque<(PpActionId, PpActionOutcome)>,
     dispatching_actions: bool,
     pub collecting: bool,
@@ -502,11 +503,12 @@ impl Driver {
     // ---------------------------------------------------------------------------------------
     // plans (replica-keyed actions)
 
-    pub(super) fn pp_action_id(&mut self, key: Option<ExecutionKey>) -> PpActionId {
+    pub(super) fn pp_action_id(&mut self, keys: &[Option<ExecutionKey>]) -> PpActionId {
         let id = PpActionId(self.rt.next_action);
         self.rt.next_action += 1;
-        let revision = key.and_then(|k| self.rt.replicas.get(k.replica.0)).map(|r| r.revision);
-        self.rt.action_revision.insert(id, revision);
+        let revisions =
+            keys.iter().map(|k| k.and_then(|k| self.rt.replicas.get(k.replica.0)).map(|r| r.revision)).collect();
+        self.rt.action_revision.insert(id, revisions);
         id
     }
 
@@ -568,7 +570,10 @@ impl Driver {
                 Some((key, r))
             }
         };
-        let mut market = existing.map(|(_, r)| r.market);
+        // v3: the plan's slots set the replica's market (one per replica): an on-demand
+        // fallback launch or an on-demand standby re-markets a spot replica. Legacy PP plans
+        // keep the replica's market.
+        let mut market = if v3 { None } else { existing.map(|(_, r)| r.market) };
         let mut used = BTreeSet::new();
         for (slot, target) in target.slots.iter().enumerate() {
             let prior = existing.and_then(|(_, r)| r.slots[slot].occupant);
@@ -673,7 +678,7 @@ impl Driver {
                 return Err(InvalidPlan);
             }
         }
-        market.ok_or(InvalidPlan)
+        market.or(existing.map(|(_, r)| r.market)).ok_or(InvalidPlan)
     }
 
     /// SPOTLAB: PP recovery (pp.md §6.5 "Restart smaller on survivors"). A plan that changes a
@@ -744,15 +749,59 @@ impl Driver {
             self.rt_drop_plan_launches(pre);
             return self.apply_rolewide(id, plan);
         }
-        let revision = self.rt.action_revision.remove(&id).flatten();
+        let revisions = self.rt.action_revision.remove(&id).unwrap_or_default();
         let v3 = pre.is_some();
+        if plan.replicas.len() <= 1 {
+            let revision = revisions.first().copied().flatten();
+            return Ok(Some(match self.apply_one_plan(plan, revision, pre, v3, subject)? {
+                Ok(key) => PpActionOutcome::Applied { keys: vec![key], transaction: None },
+                Err(err) => PpActionOutcome::Rejected(err),
+            }));
+        }
+        // Several replicas in one plan (packed width-1 seats sharing one launch or promotion):
+        // each in plan order, so a later replica's `KeepReservation` sees the instance an
+        // earlier one launched or promoted. A rejection stops the plan: if nothing applied it
+        // is the outcome, else the applied prefix is (the rest's reserved launches are freed).
+        let mut pre = pre.unwrap_or_default();
+        let (role, scope, cutover) = (plan.role, plan.scope.clone(), plan.cutover);
+        let mut keys = Vec::new();
+        for (i, rp) in plan.replicas.into_iter().enumerate() {
+            let mine: Vec<PlanLaunch> = pre
+                .iter()
+                .filter(|l| l.replica == i)
+                .map(|l| PlanLaunch { replica: 0, ..l.clone() })
+                .collect();
+            pre.retain(|l| l.replica != i);
+            let one = PpPlan { role, scope: scope.clone(), cutover, replicas: vec![rp] };
+            let revision = revisions.get(i).copied().flatten();
+            match self.apply_one_plan(one, revision, v3.then_some(mine), v3, subject)? {
+                Ok(key) => keys.push(key),
+                Err(err) => {
+                    self.rt_drop_plan_launches(v3.then_some(std::mem::take(&mut pre)));
+                    if keys.is_empty() {
+                        return Ok(Some(PpActionOutcome::Rejected(err)));
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(Some(PpActionOutcome::Applied { keys, transaction: None }))
+    }
+
+    /// One replica's plan of [`Self::apply_pp_plan`]: validated, then applied.
+    fn apply_one_plan(
+        &mut self,
+        plan: PpPlan,
+        revision: Option<u64>,
+        pre: Option<Vec<PlanLaunch>>,
+        v3: bool,
+        subject: Option<InstanceId>,
+    ) -> Result<Result<ExecutionKey, PpActionError>, String> {
         let market = match self.validate_pp_plan(&plan, revision, v3) {
             Ok(market) => market,
             Err(err) => {
-                #[cfg(test)]
-                eprintln!("DBG t={} plan rejected {err:?}: {plan:?}", self.now);
                 self.rt_drop_plan_launches(pre);
-                return Ok(Some(PpActionOutcome::Rejected(err)));
+                return Ok(Err(err));
             }
         };
         let mut pre: BTreeMap<usize, Option<LaunchAction>> =
@@ -764,6 +813,9 @@ impl Driver {
         };
         let stopped = self.replica(key).state == ReplicaState::Orphaned;
         self.replica_mut(key).revision += 1;
+        if v3 {
+            self.replica_mut(key).market = market;
+        }
         if self.replica(key).layout != target.layout {
             // Re-slot (validated): release the old reservations, then reserve per the plan.
             let r = self.replica_mut(key);
@@ -823,7 +875,7 @@ impl Driver {
         if stopped {
             self.rt_authorize(key);
         }
-        Ok(Some(PpActionOutcome::Applied { keys: vec![key], transaction: None }))
+        Ok(Ok(key))
     }
 
     /// A plan rejected after its launches were reserved at the call: their slots are freed.
