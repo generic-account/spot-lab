@@ -2414,7 +2414,11 @@ impl Driver {
                 Action::Launch(l) => self.apply_launch(l, subject)?,
                 Action::Reconfigure(id, plan, launches) => {
                     // `None`: the outcome is held for a hidden cause (spec §3.3, B5).
+                    let old = self.rt.superseded.remove(&id);
                     if let Some(result) = self.apply_pp_plan(id, plan, Some(launches), subject)? {
+                        if let Some(old) = old {
+                            self.rt.action_results.push_back((old, result.clone()));
+                        }
                         self.rt.action_results.push_back((id, result));
                     }
                 }

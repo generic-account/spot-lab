@@ -1525,7 +1525,7 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `context_tokens` | u32 | no | tokens | positions resident before the pass (prefix KV of a prefill chunk; context of a decode) |
 | `num_tokens` | u32 | no | tokens | positions computed: the prefill chunk or the decode verify width |
 | `num_output` | u16 | no | tokens | output tokens the pass produced for the entry (saturates) |
-| `outcome` | dict | no | - | live (its attempt live at retirement) / stale (the request was preempted while the entry was in flight; num_output is the sampled token still delivered, 0 or 1) / cancelled (cancelled while in flight; num_output 0) / wasted (async V2: the request finished before this decode, formed past its EOS, retired; num_output 0). Non-live entries were computed and priced at submission |
+| `outcome` | dict | no | - | live (its attempt live at retirement) / stale (the request was preempted while the entry was in flight; num_output is the sampled token still delivered, 0 or 1) / cancelled (cancelled while in flight; num_output 0) / wasted (async V2: the request finished before this decode, formed past its EOS, retired; num_output 0) / killed (its replica was killed while the pass computed: the pass row is cut at the kill, `end` = kill time; num_output 0). Non-live entries were computed and priced at submission |
 
 **`pass_stages.parquet` (`pass_stages.v1`, `--passes` only): one row per stage of a retired pass.** Row order: (pass, stage) ascending.
 

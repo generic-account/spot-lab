@@ -3254,9 +3254,11 @@ fn packed_w1_standby_promotion_binds_k_replicas_on_one_inst() {
             _ => None,
         })
         .collect();
-    assert_eq!(ready_on_2, vec![0, 1], "{:?}", log.lock().unwrap());
+    // Make-before-break: the promotion seats two new replicas (4, 5) on the standby while the
+    // noticed replicas 0 and 1 drain.
+    assert_eq!(ready_on_2, vec![4, 5], "{:?}", log.lock().unwrap());
     let c = ctx::DriverCtx::new(&mut d, None);
-    for r in [0, 1] {
+    for r in [4, 5] {
         let v = Ctx::replica(&c, spotlab_core::ReplicaId(r)).unwrap();
         assert_eq!(v.members.iter().map(|m| m.instance).collect::<Vec<_>>(), vec![InstanceId(2)], "{v:?}");
     }
@@ -3287,8 +3289,11 @@ fn tie_timeout_while_held_for_detection() {
     let (t, lost) = l.iter().find(|(_, x)| x.failed_execution.is_some_and(|k| k.replica.0 == 0)).unwrap();
     assert_eq!(*t, 5.5);
     let status = |id: &str| d.requests().iter().find(|r| r.id.0 == id).unwrap().status;
-    assert_eq!(status("0/00000000"), Status::TimedOut);
-    assert_eq!(status("0/00000002"), Status::TimedOut);
+    let story = |id: &str| -> Vec<&String> {
+        d.trace.iter().filter(|s| s.contains(id) || s.starts_with("kill") || s.starts_with("defer_kill") || s.starts_with("on_replica_lost")).collect()
+    };
+    assert_eq!(status("0/00000000"), Status::TimedOut, "{:#?}", story("0/00000000"));
+    assert_eq!(status("0/00000002"), Status::TimedOut, "{:#?}", story("0/00000002"));
     let ids: Vec<&str> = lost.failures.iter().map(|f| f.id.0.as_str()).collect();
     assert!(!ids.contains(&"0/00000000") && !ids.contains(&"0/00000002"), "{ids:?}");
     assert!(ids.contains(&"0/00000004"), "the live held request is replayed: {ids:?}");

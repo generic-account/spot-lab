@@ -26,7 +26,6 @@
 use super::*;
 pub use crate::kv_cache::HandoffConnector;
 use crate::kv_cache::{KvLeg, KvTransferKind, KvTransferSpec};
-use crate::scheduler::PpRetired;
 
 /// SPOTLAB: PP package 4 & convergence WP3. Per-engine P/D transport state.
 #[derive(Debug, Default)]
@@ -190,50 +189,6 @@ impl Engine {
         }
     }
 
-    /// A retired batch of a prefill pool does not commit client tokens for
-    /// requests that will hand off: under NIXL the prefill token is internal
-    /// (`completed` is empty); under `FirstTokenWithKv`, 1-token requests that
-    /// finish on prefill keep their commit and first-token report, while
-    /// handing-off requests commit on delivery.
-    pub(super) fn pd_strip_prefill_outputs(role: PoolRole, retired: &mut PpRetired) {
-        if matches!(role, PoolRole::DisaggPrefill) {
-            if retired.completed.is_empty() {
-                retired.tokens.clear();
-                retired.prefilled.clear();
-            } else {
-                retired.tokens.retain(|(id, _)| {
-                    retired.completed.iter().any(|r| &r.request_id == id)
-                });
-                retired.prefilled.retain(|id| {
-                    retired.completed.iter().any(|r| &r.request_id == id)
-                });
-            }
-        }
-    }
-
-    /// After a retirement on PP prefill replica `(pool, slot)`: every
-    /// request whose prefill is complete leaves the pipeline, holding its
-    /// blocks, and its hand-off starts now.
-    pub(super) fn pd_hand_off_pp(&mut self, pool: PoolId, slot: usize) {
-        if !matches!(self.topology.role_for_pool(pool), PoolRole::DisaggPrefill) {
-            return;
-        }
-        let now = self.current_time;
-        let carry_resume = self.handoff_connector() == HandoffConnector::FirstTokenWithKv;
-        let w = self.topology.pools[pool].worker_mut(slot);
-        let gid = w.global_id;
-        let handed = w.scheduler.take_pp_prefill_complete();
-        for req in handed {
-            let id = req.request_id.clone();
-            if carry_resume && req.handoff_done_time.is_some() {
-                *self.handoff_carry.entry(id.clone()).or_default() += 1;
-            }
-            self.handoff_source.insert(id.clone(), gid);
-            self.queued_handoffs.insert(id.clone(), req);
-            self.push(now, EventKind::HandoffStart(id));
-        }
-    }
-
     /// NIXL delivery at the last leg: no client token; the decoder's first
     /// work recomputes the last input position (`L − 1`) and samples.
     pub(super) fn pd_land_nixl(req: &mut Request, now: f64) {
@@ -244,7 +199,7 @@ impl Engine {
         }
         let known = req.num_prompt_tokens + base;
         req.num_computed_tokens = req.num_computed_tokens.min(known.saturating_sub(1));
-        req.last_pass = None;
+        req.clear_pass_state();
         req.handoff_done_time = Some(now);
     }
 

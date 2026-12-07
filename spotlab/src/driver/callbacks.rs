@@ -39,8 +39,6 @@ impl Driver {
         let keys: Vec<ExecutionKey> =
             self.rt_replicas_on(id).into_iter().map(|r| self.rt.replicas[r.0].key()).collect();
         self.tr(|| format!("on_notice:{}", id.0));
-        #[cfg(test)]
-        eprintln!("DBG t={} notice {} keys={keys:?}", self.now, id.0);
         if keys.is_empty() {
             return self.dispatch(Some(id), |p, c| p.on_member_notice(c, None, id, deadline));
         }
@@ -70,6 +68,8 @@ impl Driver {
             for lost in losts {
                 if let Some(key) = lost.failed_execution {
                     self.tr(|| format!("on_replica_lost:{}", key.replica.0));
+                } else if let Some(key) = lost.expected_repair {
+                    self.tr(|| format!("on_replica_lost:seat:{}", key.replica.0));
                 } else {
                     self.tr(|| "on_replica_lost:standby".to_string());
                 }

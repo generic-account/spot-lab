@@ -487,6 +487,13 @@ impl OverprovisionFallback {
         if matches!(mode, Mode::Notice(_)) && self.replace_at == ReplaceAt::Kill {
             return Pick::Target(hold(occ));
         }
+        // A stopped (drained) replica's noticed member that is still alive is replaced at its
+        // loss under `replace_at = "kill"`, as legacy OPF: the loss names this replica again.
+        // A replica stopped by a peer's loss (another slot vacant) replaces it at once.
+        let others_held = view.slots.iter().enumerate().all(|(j, s)| j == i || occupant(s).is_some());
+        if alive && !serving && others_held && mode == Mode::Loss && self.replace_at == ReplaceAt::Kill {
+            return Pick::Pending;
+        }
         let od = call.od.contains(&x);
         let market = if od { Market::OnDemand } else { ob.lineage };
         round.launching.insert(x);

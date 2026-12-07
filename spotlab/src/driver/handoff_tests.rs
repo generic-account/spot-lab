@@ -963,9 +963,10 @@ fn shrunk_nixl_prefill_hands_off_to_a_pp1_decoder() {
 }
 
 /// Review (deferred kill, P/D): the PP2 prefill replica (spot) loses a member with zero lead at
-/// 5 s and `pp_detect_s = 30` keeps its dead worker routable until 35 s. The legacy PP1
-/// decoders run on their own spot type, killed at 10 s; their replacements launch inside the
-/// prefill's detection window. Placing a decoder validates hand-off paths from every prefill
+/// 5 s and `pp_detect_s = 30` keeps its dead worker routable until 35 s. The PP1 decoders run
+/// on their own spot type, killed at 1 s (zero lead); the one detection delay of every role
+/// (converge) detects them at 31 s, so their replacements launch inside the prefill's
+/// detection window. Placing a decoder validates hand-off paths from every prefill
 /// worker, and the dead one has already left the memory graph: it is skipped, so the launch
 /// succeeds, and every request completes exactly once.
 #[test]
@@ -974,7 +975,7 @@ fn decoder_launched_while_a_pp_prefill_member_awaits_detection() {
     let s = Setup { nic_gbps: 100.0, protocol: "rdma", n: 120, input: 2000, dt: 0.5, prefill: (1, 1.0), env: NONE };
     let (table, blocks) = pp2_prefill_with_p1_shrink();
     let env = "process = { name = \"scripted\", events = [ { event_id = 1, t_s = 5.0, pool = \"t.pd|z1|spot\", \
-               severity = { kind = \"fraction\", value = 0.5 } }, { event_id = 2, t_s = 10.0, \
+               severity = { kind = \"fraction\", value = 0.5 } }, { event_id = 2, t_s = 1.0, \
                pool = \"t.dec|z1|spot\", severity = { kind = \"fraction\", value = 1.0 } } ] }";
     let mut text = config_text(&dir, &s)
         .replace("policy = \"drain\"", "policy = \"pp_shrink_restart\"")
@@ -1008,7 +1009,7 @@ fn decoder_launched_while_a_pp_prefill_member_awaits_detection() {
         .map(|i| (i.role, i.end.unwrap().0))
         .collect();
     assert!(killed.contains(&(Role::Prefill, 5.0)), "{killed:?}");
-    assert!(killed.contains(&(Role::Decode, 10.0)), "{killed:?}");
+    assert!(killed.contains(&(Role::Decode, 1.0)), "{killed:?}");
     // A decoder replacement was placed inside the prefill's detection window.
     assert!(
         d.instances().any(|i| i.role == Role::Decode && i.running_s.is_some_and(|t| t > 5.0 && t < 35.0)),
