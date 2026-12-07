@@ -745,9 +745,11 @@ impl Observer {
             self.settle_series(l, 0, b);
         }
         let mut gauge: [RoleGauge; 3] = Default::default();
-        // Standby instances in planned-layout seats, [ready, booting] per role: a packed
-        // width-1 role's k per instance, a width-W role's one member each.
-        let mut standby_seats = [[0u64; 2]; 3];
+        // Unassigned, un-noticed standby instances in planned-layout seats, [ready, booting], per
+        // role and placement group (zone, market: a replica's members share both): a packed
+        // width-1 role's k per instance, a width-W role's one member each. A standby a plan has
+        // reserved or installed is counted by that replica below, not here.
+        let mut standby_seats: BTreeMap<(usize, &str, bool), [u64; 2]> = BTreeMap::new();
         for i in d.insts.values().filter(|i| i.alive()) {
             let g = &mut gauge[role_idx(i.role)];
             match i.state {
@@ -763,7 +765,9 @@ impl Observer {
             if i.noticed.is_some() {
                 g.inst_noticed += 1;
             }
-            if i.standby {
+            let assigned = !d.rt.reserved(i.id()).is_empty()
+                || d.rt.member_to_execs.get(&i.id()).is_some_and(|s| !s.is_empty());
+            if i.standby && i.noticed.is_none() && !assigned {
                 let ready = match i.state {
                     LifecycleState::Standby => 0,
                     LifecycleState::Pending
@@ -777,17 +781,16 @@ impl Observer {
                 } else {
                     1
                 };
-                standby_seats[role_idx(i.role)][ready] += u64::from(seats);
+                let group = (role_idx(i.role), i.phys.slot.pool.zone.as_str(), i.phys.market == spotlab_core::Market::Spot);
+                standby_seats.entry(group).or_default()[ready] += u64::from(seats);
             }
         }
-        for role in [Role::Aggregated, Role::Prefill, Role::Decode] {
-            let [ready, booting] = standby_seats[role_idx(role)];
-            if ready + booting == 0 {
-                continue;
-            }
+        for ((role, ..), [ready, booting]) in standby_seats {
+            let role = [Role::Aggregated, Role::Prefill, Role::Decode].into_iter().find(|&r| role_idx(r) == role).unwrap();
             let width = d.rt.planned(role).width as u64;
             let g = &mut gauge[role_idx(role)];
-            // Unassigned standbys: the replicas they could host (complete width-W sets).
+            // Unassigned standbys: the replicas they could host (complete width-W sets of one
+            // placement group).
             g.replicas_standby += ready / width;
             // Standbys still booting count as starting, as do the replicas below.
             g.replicas_starting += booting / width;

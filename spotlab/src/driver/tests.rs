@@ -3715,6 +3715,182 @@ fn packed_neighbour_drained_before_the_kill_is_repaired() {
     assert_no_dup_or_loss(&d);
 }
 
+// ---------------------------------------------------------------------------------------------
+// fin-recov review: concurrent loads on one instance, hidden staged seats, retirement of a
+// staged replacement, standby gauges.
+
+/// Busy width-1 replicas on [spot, on-demand] packed k = 2 (replicas 0, 1 on instance 0), a
+/// 100 s notice of instance 0 at 10 and 10 GB weight-load flows.
+fn packed_flow_fx() -> Fx {
+    let mut f = flow_fx(vec![active(Market::Spot), active(Market::OnDemand)], vec![ev(1, 10.0, spot_pool(), 1.0)]);
+    f.packed = 2;
+    f.notice = Some(Arc::new(FixedLead(100.0)));
+    f.reqs = (0..8).map(|_| (0.0, 64, 8000)).collect();
+    f.max_num_seqs = 8;
+    f.t_end = 300.0;
+    f
+}
+
+/// A packed seat staged on a replacement whose first load is still in flight starts a second
+/// load next to it; neither clobbers the other. Replica 0's staged replacement (instance 2)
+/// boots at 15 and loads; at 16 replica 1 is staged on its free seat. Both loads complete and
+/// both replicas join instance 2 once their executions stop. Before the fix the second load
+/// replaced the first's record, so replica 0 never joined.
+#[test]
+fn late_packed_seat_loads_beside_the_first() {
+    use crate::policy::repair::{member_request, single_plan};
+    use spotlab_core::SlotTarget;
+    let policy = Script::new("late_seat")
+        .on_notice(|c, key, _, _| {
+            if let Some(k) = key.filter(|k| k.replica.0 == 0) {
+                let v = c.replica(k.replica).unwrap();
+                c.reconfigure(single_plan(&v, vec![SlotTarget::Launch(member_request(&v))])).unwrap();
+                c.set_timer(16.0, 7);
+            }
+        })
+        .on_timer(|c, tag| {
+            if tag == 7 {
+                let v = c.replica(ReplicaId(1)).unwrap();
+                c.reconfigure(single_plan(&v, vec![SlotTarget::Use(InstanceId(2))])).unwrap();
+            }
+        })
+        .on_drained(|c, key| {
+            // The stop authorizes the staged seat (as the repair rule's `KeepReservation`).
+            let v = c.replica(key.replica).unwrap();
+            if let spotlab_core::SlotOccupancy::PendingLaunch(x) = v.slots[0] {
+                c.reconfigure(single_plan(&v, vec![SlotTarget::KeepReservation(x)])).unwrap();
+            }
+        })
+        .boxed();
+    let d = driver(packed_flow_fx(), policy).run().unwrap().driver;
+    let stop = d.rt.events.iter().find(|e| e.key.replica.0 == 0 && e.transition == "drained").unwrap().time;
+    let wl: Vec<_> = d.flows().iter().filter(|fl| fl.instance == InstanceId(2)).collect();
+    assert_eq!(wl.len(), 2, "{wl:?}");
+    assert!(wl.iter().all(|fl| fl.end.is_some() && !fl.cancelled), "{wl:?}");
+    assert!(close(wl[0].start, 15.0) && close(wl[1].start, 16.0), "{wl:?}");
+    for r in [0, 1] {
+        let join = d.rt.events.iter().find(|e| e.key.replica.0 == r && e.transition == "joined" && e.members == [InstanceId(2)]);
+        assert!(join.is_some_and(|e| e.time >= stop.max(16.0)), "replica {r}: {:?}", d.rt.events);
+        assert_eq!(d.rt.replicas[r].state, spotlab_core::ReplicaState::Serving);
+    }
+}
+
+/// A staged replacement retired with its replica stops loading: the replica (busy, noticed at
+/// 10) stages instance 2, whose 1 TB load (200 s) starts at 15; the policy retires the replica,
+/// so at its stop the staged seat is released and the load is cancelled.
+#[test]
+fn retired_staged_replacement_cancels_its_load() {
+    use crate::policy::repair::{member_request, single_plan};
+    use spotlab_core::SlotTarget;
+    let policy = Script::new("retire_staged")
+        .on_notice(|c, key, _, _| {
+            if let Some(k) = key {
+                let v = c.replica(k.replica).unwrap();
+                c.reconfigure(single_plan(&v, vec![SlotTarget::Launch(member_request(&v))])).unwrap();
+                c.retire_replica(k.replica);
+            }
+        })
+        .boxed();
+    let mut f = flow_fx(vec![active(Market::Spot), active(Market::OnDemand)], vec![ev(1, 10.0, spot_pool(), 1.0)]);
+    f.notice = Some(Arc::new(FixedLead(100.0)));
+    f.load = WeightLoad::Flow { bytes: 1_000_000_000_000, fetches: 1, cap_bytes_per_s: None, deser_s: 1.0 };
+    f.reqs = (0..8).map(|_| (0.0, 64, 8000)).collect();
+    f.max_num_seqs = 8;
+    f.t_end = 400.0;
+    let d = driver(f, policy).run().unwrap().driver;
+    let wl: Vec<_> = d.flows().iter().filter(|fl| fl.instance == InstanceId(2)).collect();
+    assert_eq!(wl.len(), 1, "{wl:?}");
+    let stop = stop_time(&d, InstanceId(0));
+    assert!(stop < 200.0 && wl[0].cancelled && close(wl[0].end.unwrap(), stop), "{wl:?} stop {stop}");
+    assert_eq!(d.rt.replicas[0].state, spotlab_core::ReplicaState::Retired);
+}
+
+/// Notice leads by pool event: a long notice for event 1, none (a zero-lead kill) otherwise.
+struct LeadByEvent;
+
+impl NoticeModel for LeadByEvent {
+    fn notice(&self, ev: &PoolEvent, _: &InstanceSlot, _: u64) -> spotlab_core::Notice {
+        let lead_s = if ev.id == EventId(1) { 1000.0 } else { 0.0 };
+        spotlab_core::Notice { lead_s, action: spotlab_core::DeadlineAction::Terminate, early_signal_s: None }
+    }
+}
+
+/// A hidden zero-lead kill of a staged replacement stays hidden until detection: replica 0
+/// (busy, its spot instance noticed at 1) stages an on-demand replacement (instance 2), which
+/// boots at 6 and is killed with zero lead at 7 while loading (detect_s = 5). Until 12 the
+/// policy still sees instance 2 alive and the replica's slot pending on it; after detection,
+/// neither.
+#[test]
+fn hidden_kill_of_a_staged_seat_stays_hidden() {
+    use crate::policy::repair::{member_request, single_plan};
+    use spotlab_core::{SlotOccupancy, SlotTarget};
+    type Seen = Vec<(u64, bool, Vec<SlotOccupancy>, Vec<usize>)>;
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let s2 = seen.clone();
+    let policy = Script::new("stage_od")
+        .on_notice(|c, key, _, _| {
+            if let Some(k) = key.filter(|k| k.replica.0 == 0) {
+                let v = c.replica(k.replica).unwrap();
+                let launch = spotlab_core::LaunchRequest { market: Market::OnDemand, ..member_request(&v) };
+                c.reconfigure(single_plan(&v, vec![SlotTarget::Launch(launch)])).unwrap();
+                c.set_timer(9.0, 2);
+                c.set_timer(13.0, 3);
+            }
+        })
+        .on_timer(move |c, tag| {
+            let alive = c.instance(InstanceId(2)).is_some_and(|v| !matches!(v.state, LifecycleState::Stopped | LifecycleState::Ended));
+            let slots = c.replica(ReplicaId(0)).unwrap().slots;
+            let on2 = c.instance_replicas(InstanceId(2)).into_iter().map(|k| k.replica.0).collect();
+            s2.lock().unwrap().push((tag, alive, slots, on2));
+        })
+        .boxed();
+    let mut f = flow_fx(
+        vec![active(Market::Spot), active(Market::Spot)],
+        vec![ev(1, 1.0, spot_pool(), 1.0), ev(2, 7.0, od_pool(), 1.0)],
+    );
+    f.notice = Some(Arc::new(LeadByEvent));
+    f.detect_s = 5.0;
+    f.reqs = (0..8).map(|_| (0.0, 64, 8000)).collect();
+    f.max_num_seqs = 8;
+    f.t_end = 60.0;
+    let d = driver(f, policy).run().unwrap().driver;
+    assert!(d.insts[&InstanceId(2)].end.is_some_and(|(t, _)| close(t, 7.0)), "{:?}", d.insts[&InstanceId(2)].end);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    let (_, alive, slots, on2) = &seen[0];
+    assert!(*alive, "{seen:?}");
+    assert_eq!(slots, &vec![SlotOccupancy::PendingLaunch(InstanceId(2))], "{seen:?}");
+    assert_eq!(on2, &vec![0], "{seen:?}");
+    let (_, alive, slots, on2) = &seen[1];
+    assert!(!*alive && on2.is_empty(), "{seen:?}");
+    assert!(!slots.contains(&SlotOccupancy::PendingLaunch(InstanceId(2))), "{seen:?}");
+}
+
+/// `replicas_standby` leaves out a noticed standby: the spot standby noticed at 100 (killed at
+/// 160) counts until the notice only.
+#[test]
+fn noticed_standby_is_not_counted() {
+    let f = Fx {
+        fleet: vec![active(Market::OnDemand), standby(Market::Spot)],
+        reqs: busy_reqs(50, 0.0, 1.0),
+        max_num_seqs: 8,
+        events: vec![ev(11, 100.0, spot_pool(), 1.0)],
+        notice: Some(Arc::new(FixedLead(60.0))),
+        t_end: 300.0,
+        ..Fx::default()
+    };
+    let mut d = driver(f, Box::new(drain()));
+    d.set_outputs_level(super::observe::Level::Full);
+    let d = d.run().unwrap().driver;
+    let standby = |lo: f64, hi: f64| -> Vec<u64> {
+        d.obs.role_rows.iter().filter(|r| r.t_lo >= lo && r.t_hi <= hi).map(|r| r.gauge[0].replicas_standby).collect()
+    };
+    let before = standby(20.0, 99.0);
+    assert!(!before.is_empty() && before.iter().all(|&n| n == 1), "{before:?}");
+    let noticed = standby(100.0, 159.0);
+    assert!(!noticed.is_empty() && noticed.iter().all(|&n| n == 0), "{noticed:?}");
+}
+
 // Deleted (converge): tests_pp's replay_hold_survives_duplicate_deferred_resubmit_timeout_and_
 // superseding_generation. Under v3 visibility no visible action can supersede the hidden
 // successor while the hold lasts (before detection the policy sees only the masked execution;

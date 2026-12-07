@@ -88,6 +88,18 @@ pub struct HiddenReplicaSnapshot {
     pub detect_at: Time,
 }
 
+/// A seat a hidden kill vacated without ending its execution (a staged replacement of a
+/// serving replica, or a stopped replica's reserved member): `ControllerView` keeps showing it
+/// as `PendingLaunch(instance)` until `detect_at`, while the execution is unchanged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HiddenSeat {
+    pub cause: CauseId,
+    pub key: ExecutionKey,
+    pub slot: usize,
+    pub instance: InstanceId,
+    pub detect_at: Time,
+}
+
 /// One execution invalidated by a cause.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AffectedExecution {
@@ -239,6 +251,8 @@ pub struct LossPipeline {
     /// cause reveals exactly the later snapshot (the state between the two losses).
     pub hidden_insts: BTreeMap<InstanceId, Vec<HiddenInstSnapshot>>,
     pub hidden_replicas: BTreeMap<ReplicaId, Vec<HiddenReplicaSnapshot>>,
+    /// Seats vacated by hidden kills, per replica (see [`HiddenSeat`]).
+    pub hidden_seats: BTreeMap<ReplicaId, Vec<HiddenSeat>>,
     pub hidden_epochs: BTreeMap<Role, Vec<(CauseId, RoleEpoch)>>,
     /// Dead deferred workers of hidden causes (still routable, reported idle).
     pub hidden_workers: BTreeMap<WorkerId, CauseId>,
@@ -397,6 +411,11 @@ impl LossPipeline {
         push_sorted(self.hidden_replicas.entry(snap.key.replica).or_default(), snap, |s| s.cause);
     }
 
+    /// Masks a seat vacated by `seat.cause` until its detection.
+    pub fn mask_seat(&mut self, seat: HiddenSeat) {
+        push_sorted(self.hidden_seats.entry(seat.key.replica).or_default(), seat, |s| s.cause);
+    }
+
     /// Masks a role-epoch advance by `cause`: `prev` is the epoch before the advance.
     pub fn mask_epoch(&mut self, role: Role, cause: CauseId, prev: RoleEpoch) {
         push_sorted(self.hidden_epochs.entry(role).or_default(), (cause, prev), |s| s.0);
@@ -409,6 +428,10 @@ impl LossPipeline {
             !v.is_empty()
         });
         self.hidden_replicas.retain(|_, v| {
+            v.retain(|s| s.cause != cause);
+            !v.is_empty()
+        });
+        self.hidden_seats.retain(|_, v| {
             v.retain(|s| s.cause != cause);
             !v.is_empty()
         });

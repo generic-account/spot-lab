@@ -94,9 +94,22 @@ impl<'a> ControllerView<'a> {
         out
     }
 
-    /// `replica(id)` / `instance_replicas`: the real view, or the pre-loss snapshot.
+    /// `replica(id)` / `instance_replicas`: the real view, or the pre-loss snapshot. Seats a
+    /// hidden kill vacated still show their instance pending while the execution is unchanged
+    /// (unless a later plan put another instance there).
     pub fn replica_view(&self, real: ReplicaView) -> ReplicaView {
         let Some(s) = self.replica_mask(real.key.replica) else {
+            let mut real = real;
+            for seat in self.loss.hidden_seats.get(&real.key.replica).into_iter().flatten() {
+                if seat.key != real.key {
+                    continue;
+                }
+                if let Some(o) = real.slots.get_mut(seat.slot) {
+                    if !matches!(o, SlotOccupancy::PendingLaunch(other) if *other != seat.instance) {
+                        *o = SlotOccupancy::PendingLaunch(seat.instance);
+                    }
+                }
+            }
             return real;
         };
         let members = s

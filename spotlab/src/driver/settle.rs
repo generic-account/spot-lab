@@ -16,9 +16,10 @@ use spotlab_core::{
 
 use super::buffer::{RecoveryMark, Status};
 use super::loss::{
-    detect_delay, AffectedExecution, CauseId, DetectedLoss, HiddenInstSnapshot, HiddenReplicaSnapshot, LostAttempt,
+    detect_delay, AffectedExecution, CauseId, DetectedLoss, HiddenInstSnapshot, HiddenReplicaSnapshot, HiddenSeat, LostAttempt,
     PendingDetection,
 };
+use super::instances::MemberKey;
 use super::Driver;
 
 /// An execution ended while its physical phases (kill reports) are still being collected.
@@ -53,6 +54,10 @@ pub(crate) struct Victim {
     /// Stopped replicas with a member slot reserved on this instance (no execution of theirs
     /// dies with it): their loss still names them as the repair target.
     pub seated: Vec<ReplicaId>,
+    /// Seats of current executions reserved on this instance but not installed there (a staged
+    /// replacement, a stopped replica's reservation): the end vacates them; a hidden cause
+    /// masks them until its detection.
+    pub vacated: Vec<MemberKey>,
 }
 
 /// Settlement and detection state around [`LossPipeline`] (driver side).
@@ -117,6 +122,15 @@ impl Driver {
                             || self.rt.reserved(id).iter().any(|m| m.execution == r.key())
                     })
                     .map(|r| r.key().replica)
+                    .collect()
+            },
+            vacated: {
+                let installed = self.rt.member_to_execs.get(&id);
+                self.rt
+                    .reserved(id)
+                    .iter()
+                    .filter(|m| self.rt_current(m.execution) && !installed.is_some_and(|e| e.contains(&m.execution)))
+                    .copied()
                     .collect()
             },
         };
@@ -253,9 +267,11 @@ impl Driver {
             // Stopped replicas seated on a victim (other than the executions this cause ends):
             // each is told of the loss as its repair target, whether or not the cause also ends
             // a serving execution (a packed neighbour that drained before its instance's kill).
+            // A serving replica whose staged seat it vacated is one too if it has stopped by the
+            // detection (the dispatch keeps only orphaned replicas).
             let mut seated: Vec<ReplicaId> = vs
                 .iter()
-                .flat_map(|v| v.seated.iter().copied())
+                .flat_map(|v| v.seated.iter().copied().chain(v.vacated.iter().map(|m| m.execution.replica)))
                 .filter(|r| !losses.iter().any(|(k, _)| k.replica == *r))
                 .collect();
             seated.sort();
@@ -331,6 +347,15 @@ impl Driver {
                     self.free_victim_slot(v.loss.instance);
                 }
                 if hidden {
+                    for m in &v.vacated {
+                        self.loss.mask_seat(HiddenSeat {
+                            cause,
+                            key: m.execution,
+                            slot: m.slot,
+                            instance: v.loss.instance,
+                            detect_at,
+                        });
+                    }
                     self.loss.mask_instance(HiddenInstSnapshot {
                         cause,
                         id: v.loss.instance,
