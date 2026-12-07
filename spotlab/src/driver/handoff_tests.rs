@@ -914,7 +914,6 @@ fn pp2_prefill_with_p1_shrink() -> (String, u64) {
 /// The manifest lists the shrink's layer split (`kv_layer_variants`); every request completes
 /// exactly once.
 #[test]
-#[ignore = "converge bug: PP P/D build fails: PP pool 0 requires explicit member-node placement (runtime)"]
 fn shrunk_nixl_prefill_hands_off_to_a_pp1_decoder() {
     let dir = tmp("pd-shrink");
     let s = Setup { nic_gbps: 100.0, protocol: "rdma", n: 400, input: 2000, dt: 0.5, prefill: (1, 1.0), env: NONE };
@@ -970,7 +969,6 @@ fn shrunk_nixl_prefill_hands_off_to_a_pp1_decoder() {
 /// worker, and the dead one has already left the memory graph: it is skipped, so the launch
 /// succeeds, and every request completes exactly once.
 #[test]
-#[ignore = "converge bug: PP P/D build fails: PP pool 0 requires explicit member-node placement (runtime)"]
 fn decoder_launched_while_a_pp_prefill_member_awaits_detection() {
     let dir = tmp("pd-dead-prefill");
     let s = Setup { nic_gbps: 100.0, protocol: "rdma", n: 120, input: 2000, dt: 0.5, prefill: (1, 1.0), env: NONE };

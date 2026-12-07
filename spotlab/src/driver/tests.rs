@@ -1122,7 +1122,6 @@ fn rule7_lazy_arrivals_at_join_time() {
 /// `on_replica_lost` (a `PolicyKillWorkers` retirement) with them, before the next ordering
 /// step.
 #[test]
-#[ignore = "converge bug: kill_workers at the notice marks no event on the victim and hits the reserved replacement (runtime rt_kill_execution)"]
 fn recursion_kill_workers_then_on_failed() {
     let (pol, log) = logged(replay(), false);
     let f = Fx {
@@ -1360,7 +1359,6 @@ fn kinds(d: &Driver, inst: u64) -> Vec<(f64, &'static str)> {
 }
 
 #[test]
-#[ignore = "converge: awaiting policy fix ReplaceAt::Kill launches at drain"]
 fn scripted_event_drain() {
     let d = scripted(
         Box::new(drain()),
@@ -1378,7 +1376,6 @@ fn scripted_event_drain() {
 }
 
 #[test]
-#[ignore = "converge bug: kill_workers at the notice marks no event on the victim and hits the reserved replacement (runtime rt_kill_execution)"]
 fn scripted_event_replay() {
     let d = scripted(
         Box::new(replay()),
@@ -1464,7 +1461,6 @@ fn idle_refund_tail_is_skipped_with_identical_bills() {
 /// Smoke-test fix A: Drain and Replay replace a killed standby with a standby (like-for-like),
 /// not an active instance.
 #[test]
-#[ignore = "converge: awaiting policy fix ReplaceAt::Kill launches at drain"]
 fn drain_and_replay_replace_standby_with_standby() {
     for policy in [Box::new(drain()) as Box<dyn RecoveryPolicy>, Box::new(replay())] {
         let d = scripted(policy, vec![active(Market::Spot), active(Market::OnDemand), standby(Market::Spot)]);
@@ -1484,7 +1480,6 @@ fn drain_and_replay_replace_standby_with_standby() {
 
 /// A standby noticed during promotion never joins, and the policy sees the fence immediately.
 #[test]
-#[ignore = "converge bug: overprovision_fallback never promotes its standby in the real driver (runtime)"]
 fn notice_during_promotion_voids_promote_done() {
     // At the notice of the promoting standby 2, the execution it was promoted into is no
     // longer installed-and-joining under that generation: the policy sees the fence at once.
@@ -1557,7 +1552,6 @@ fn notice_during_promotion_voids_promote_done() {
 
 /// OverprovisionFallback falls back to on-demand when spot is unavailable.
 #[test]
-#[ignore = "converge bug: overprovision_fallback never promotes its standby in the real driver (runtime)"]
 fn overprovision_fallback_on_demand_when_spot_unavailable() {
     let f = Fx {
         fleet: vec![active(Market::Spot), active(Market::OnDemand)],
@@ -1875,7 +1869,6 @@ fn regime(h: f64, seed: u64) -> RegimeCompound {
 /// The regime process's realized hazard on the driver's (replaced, standby-free) fleet matches
 /// its declared fully-exposed hazard: ~1200 pool events, ~480 losses over 30 days.
 #[test]
-#[ignore = "converge: awaiting policy fix ReplaceAt::Kill launches at drain"]
 fn regime_realized_hazard_on_driver_fleet_matches_declared() {
     let h = 2.0;
     let env = regime(h, 42);
@@ -2009,7 +2002,6 @@ fn crn_same_env_same_pool_events_and_victim_draws_on_shared_slots() {
 /// before the kill when boot + load + init < lead); a zero-lead loss is still replaced at its
 /// kill, and no instance is replaced twice.
 #[test]
-#[ignore = "converge bug: kill_workers at the notice marks no event on the victim and hits the reserved replacement (runtime rt_kill_execution)"]
 fn replace_at_notice_launches_at_the_notice() {
     for policy in [
         Box::new(Drain::new(ReplaceAt::Notice)) as Box<dyn RecoveryPolicy>,
@@ -2040,7 +2032,6 @@ fn replace_at_notice_launches_at_the_notice() {
 /// Causes: launch / promote events carry the cause event id and instance; a launch retried by
 /// a timer after `Unavailable` keeps the cause of the callback that set the timer.
 #[test]
-#[ignore = "converge bug: overprovision_fallback never promotes its standby in the real driver (runtime)"]
 fn causes_on_launch_promote_and_retried_launch() {
     let d = scripted(
         Box::new(opf()),
@@ -2138,7 +2129,6 @@ fn weight_load_is_one_flow_then_deserialization() {
 /// process), sharing the 5 GB/s source (2 x 10 GB: 4 s); deserialization starts only once
 /// both have arrived: ready = 15 + 4 + 1 + 5.
 #[test]
-#[ignore = "converge bug: WeightLoad::Flow fetches > 1 yields one wl flow (runtime)"]
 fn weight_load_with_k_fetches_waits_for_all() {
     let mut f = flow_fx(
         vec![active(Market::Spot), active(Market::OnDemand)],
@@ -2435,7 +2425,6 @@ fn t_gap_times_out_a_stalled_request_inside_il() {
 /// `pending_s`: a launch is Pending (unbilled, not exposed) for pending_s before running; the
 /// launch-to-ready time includes it; instances.jsonl records it.
 #[test]
-#[ignore = "converge: awaiting policy fix ReplaceAt::Kill launches at drain"]
 fn pending_delay_is_unbilled_and_delays_ready() {
     let mut f = Fx {
         fleet: vec![active(Market::Spot), active(Market::OnDemand)],
@@ -3241,7 +3230,6 @@ fn packed_w1_deferred_kill_hides_all_k_until_detect() {
 /// §3.4: one plan binds all k width-1 replicas onto one promoted standby instance (driver
 /// counterpart of the policy-level test in `policy/v3/opf_tests.rs`).
 #[test]
-#[ignore = "converge bug: overprovision_fallback never promotes its standby in the real driver (runtime)"]
 fn packed_w1_standby_promotion_binds_k_replicas_on_one_inst() {
     let f = Fx {
         packed: 2,
@@ -3312,7 +3300,6 @@ fn tie_timeout_while_held_for_detection() {
 /// `ReplicaLost { failed_execution: None, expected_repair: Some(..) }` (not a standby loss),
 /// and repairing from it launches exactly one replacement.
 #[test]
-#[ignore = "converge bug: Victim.seated misses an Orphaned successor whose slot is Attached (runtime)"]
 fn noticed_w1_early_drain_then_kill_repairs_once() {
     use crate::policy::v3::repair::{member_request, single_plan};
     // Repairs only from `expected_repair` (keeps the test about the driver's contract).

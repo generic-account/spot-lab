@@ -229,6 +229,8 @@ impl spotlab_core::Ctx for DriverCtx<'_> {
     }
 
     fn reconfigure(&mut self, plan: Plan) -> Result<PlanTicket, ActionError> {
+        #[cfg(test)]
+        eprintln!("DBG t={} reconfigure {plan:?} visible={:?}", self.d.now, self.check_plan_visible(&plan));
         self.check_plan_visible(&plan)?;
         let mut launches = Vec::new();
         let mut reserved = Vec::new();
