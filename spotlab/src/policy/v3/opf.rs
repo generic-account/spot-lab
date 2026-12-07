@@ -442,11 +442,6 @@ impl OverprovisionFallback {
             return Pick::Target(self.keep(ctx, x, x0, occ, round));
         }
         let alive = noticed_alive(ctx, x);
-        if alive && mode == Mode::Loss && !serving && self.replace_at == ReplaceAt::Kill {
-            // Stopped (drained) before its noticed member's loss: replaced at that loss, which
-            // reports this execution again (`expected_repair`). No plan until then.
-            return Pick::Pending;
-        }
         let now_ok = match mode {
             Mode::Notice(s) => x == s,
             Mode::Retry(s) => x == s || !serving,
@@ -529,6 +524,11 @@ impl OverprovisionFallback {
                     continue;
                 }
                 let occ = self.occupants(&view, fresh);
+                if mode == Mode::Loss && self.replace_at == ReplaceAt::Kill && self.awaits_kill(ctx, &view, &occ) {
+                    // Drained before its noticed member's loss: replaced at that loss, which
+                    // reports this execution again (`expected_repair`). No plan until then.
+                    continue;
+                }
                 let mut slots = Vec::with_capacity(occ.len());
                 let mut subj = Vec::new();
                 let mut pending = false;
@@ -616,6 +616,16 @@ impl OverprovisionFallback {
             SlotTarget::KeepReservation(sb) if round.promoting.contains(&sb) => Some(sb),
             _ => None,
         }
+    }
+
+    /// A stopped replica none of whose members is lost, with one noticed and still alive: it
+    /// drained early. (A replica lost through another member replaces its noticed one at once.)
+    fn awaits_kill(&self, ctx: &dyn Ctx, view: &ReplicaView, occ: &[Option<InstanceId>]) -> bool {
+        if view.state == ReplicaState::Serving {
+            return false;
+        }
+        let xs: Vec<InstanceId> = occ.iter().flatten().map(|&x0| self.chase(x0)).collect();
+        xs.iter().any(|&x| noticed_alive(ctx, x)) && xs.iter().all(|&x| available(ctx, x) || noticed_alive(ctx, x))
     }
 
     /// `replica` was replaced by a new one: it is left to drain and retire.
