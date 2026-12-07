@@ -22,12 +22,23 @@
 //! 3. **Publish** once every target is ready: all activate in one step, the epoch advances,
 //!    exported contexts land on their targets (a context that does not fit replays), and ready
 //!    callbacks follow.
-//! 4. **Abort** (the fence): any loss, notice or physical replacement of a device the transaction
-//!    depends on before publication (before cutover: the frozen sources' members and the
-//!    targets; after it: the targets and every donor with a leg still in flight; a donor leaves
-//!    the fence once its last leg completes), or any change of the role epoch other than the
-//!    transaction's own retirements: every execution of the transaction retires, every exported
-//!    context replays, and the policy plans again (from detection).
+//! 4. **Abort** (the [`TxnFence`]): any loss, notice or physical replacement of a device the
+//!    transaction depends on before publication (before cutover: the frozen sources' members and
+//!    the targets; after it: the targets and every donor with a leg still in flight; a live donor
+//!    leaves the fence once its last leg completes, a dead one never does:
+//!    [`TxnFence::dead_fenced`]), or any change of the role epoch other than the transaction's own
+//!    retirements: every execution of the transaction retires, every exported context replays,
+//!    and the policy plans again (from detection).
+//!
+//! Visibility (convergence spec §1 "SpotServe findings", §3.3). The fence is judged through
+//! [`ControllerView::fence_break`]: a known break aborts at the next start fence; a break by
+//! hidden causes only puts the transaction in [`TxnPhase::HeldForDetection`], which is never
+//! due (no same-`t` livelock) until [`Driver::rt_on_cause_detected`] re-judges it at `t_d`. A
+//! physical kill cancels the dead donor's outbound legs (`ReplicaRuntime::flows_by_donor`), so a
+//! dead donor never completes a leg or lets the transaction publish before `t_d`. Donors are
+//! only available devices (alive, not noticed), as in the fence. A role-wide plan validates
+//! `expected` against the visible epoch; a rejection caused by a hidden loss is held in
+//! `LossPipeline::held_reports` until `t_d` (B5).
 //!
 //! Staging (pp.md §6.5 "staging capacity"; estimated, pp.md §9): per device, old resident
 //! weights + fetched weights + held old KV + incoming KV must fit its usable HBM, and each
@@ -43,15 +54,16 @@
 //! resolved per-flow cap.
 
 use inference_lab::request::Request;
-use spotlab_core::{PpRoleTxnId, PpStageInfo};
+use spotlab_core::{PpActionId, PpRoleTxnId, PpStageInfo};
 
+use super::loss::{CauseId, HeldReport};
 use super::view::{ControllerView, FenceBreak};
 
 use super::*;
 use crate::policy::reshard_plan as rp;
 
 #[derive(Clone, Debug)]
-pub(in crate::driver) struct SsTarget {
+pub(in crate::driver) struct ReshardTarget {
     /// Existing replica identity, or `None` for a new replica (created at cutover).
     replica: Option<ReplicaId>,
     /// The serving execution whose contexts this target takes over.
@@ -61,7 +73,7 @@ pub(in crate::driver) struct SsTarget {
     devices: Vec<InstanceId>,
 }
 
-struct SsContext {
+struct ReshardContext {
     i: usize,
     req: Request,
     /// Logical bytes of the context at export.
@@ -71,7 +83,7 @@ struct SsContext {
 }
 
 #[derive(Clone, Debug)]
-struct SsLeg {
+struct ReshardLeg {
     bytes: u64,
     src: IlEndpoint,
     cap: Option<f64>,
@@ -82,32 +94,64 @@ struct SsLeg {
 
 /// One member's re-shard load: its legs and the checkpoint share of its stage bytes.
 #[derive(Clone, Debug, Default)]
-struct SsLoad {
-    legs: Vec<SsLeg>,
+struct MemberLoad {
+    legs: Vec<ReshardLeg>,
     checkpoint_frac: f64,
 }
 
-pub(in crate::driver) struct SsTxn {
+/// Where a re-shard transaction stands (convergence spec §2(d), SpotServe fix #1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::driver) enum TxnPhase {
+    /// Applied: the sources are frozen; cutover once every one has quiesced.
+    Freezing,
+    /// Cut over: targets are loading; publish once every target is ready.
+    Staging,
+    /// The fence is broken by hidden causes only. Never due (neither cutover, publish nor abort)
+    /// until one of `blocked_by` is detected.
+    HeldForDetection { blocked_by: BTreeSet<CauseId> },
+    /// A known break: abort at the next start fence.
+    Aborting,
+}
+
+/// The devices a transaction depends on (module docs, step 4), with their physical generations.
+#[derive(Clone, Debug, Default)]
+pub(in crate::driver) struct TxnFence {
+    devices: BTreeMap<InstanceId, u64>,
+    /// Fenced devices that died: they never leave the fence (SpotServe fix #2), so a dead donor
+    /// keeps the transaction broken until the abort.
+    dead_fenced: BTreeSet<InstanceId>,
+}
+
+impl TxnFence {
+    fn insert(&mut self, id: InstanceId, gen: u64) {
+        self.devices.insert(id, gen);
+    }
+
+    /// A live donor's last leg completed: it leaves the fence (a dead one never does).
+    fn release(&mut self, id: InstanceId) {
+        if !self.dead_fenced.contains(&id) {
+            self.devices.remove(&id);
+        }
+    }
+}
+
+pub(in crate::driver) struct ReshardTxn {
     id: PpRoleTxnId,
     role: Role,
     started: Time,
-    /// Cutover done: targets are loading.
-    pub(in crate::driver) staging: bool,
-    /// A loss broke the transaction (handled in the start phase).
-    abort: bool,
+    phase: TxnPhase,
     /// Frozen serving executions and their workers.
     sources: Vec<(ExecutionKey, WorkerId)>,
     /// Stopped replicas no target takes over.
     retire: Vec<ReplicaId>,
-    targets: Vec<SsTarget>,
+    targets: Vec<ReshardTarget>,
     /// Target executions after cutover, in target order.
-    pub(in crate::driver) keys: Vec<ExecutionKey>,
-    contexts: Vec<SsContext>,
-    loads: BTreeMap<MemberKey, SsLoad>,
+    keys: Vec<ExecutionKey>,
+    contexts: Vec<ReshardContext>,
+    loads: BTreeMap<MemberKey, MemberLoad>,
     /// The role epoch the transaction expects (updated after its own retirements).
     epoch: RoleEpoch,
-    /// Fenced devices and their physical generations (module docs, step 4).
-    fence: BTreeMap<InstanceId, u64>,
+    fence: TxnFence,
     /// Legs in flight per donor, and each submitted leg flow's donor.
     donor_legs: BTreeMap<InstanceId, usize>,
     leg_donor: BTreeMap<String, InstanceId>,
@@ -115,7 +159,7 @@ pub(in crate::driver) struct SsTxn {
 
 /// `summary.pp.<role>.spotserve` (docs/schemas.md §6.7).
 #[derive(Clone, Debug, Default, serde::Serialize)]
-pub(in crate::driver) struct SsStats {
+pub(in crate::driver) struct ReshardStats {
     pub reconfigurations: u64,
     pub aborted: u64,
     /// Role-seconds from a transaction's apply to its publication or abort.
@@ -139,12 +183,28 @@ pub(in crate::driver) struct SsStats {
     pub weight_checkpoint_planned_bytes: u64,
 }
 
+impl ReshardTxn {
+    /// Cut over (targets created), whatever the phase.
+    fn staged(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
+    /// The executions the fence covers: the targets once staged, else the frozen sources.
+    fn fenced_keys(&self) -> Vec<ExecutionKey> {
+        if self.staged() {
+            self.keys.clone()
+        } else {
+            self.sources.iter().map(|s| s.0).collect()
+        }
+    }
+}
+
 impl Driver {
     fn ss_spec(&self, role: Role) -> &PpReshardSpec {
         self.role_spec(role).and_then(|s| s.pp.as_ref()?.reshard.as_ref()).expect("pp_spotserve role")
     }
 
-    fn ss_stats(&mut self, role: Role) -> &mut SsStats {
+    fn ss_stats(&mut self, role: Role) -> &mut ReshardStats {
         self.rt.ss.entry(role).or_default()
     }
 
@@ -152,11 +212,21 @@ impl Driver {
         &self.insts[&id].phys.slot.pool.zone
     }
 
-    /// Validate and install a role-wide plan (`pp_spotserve`).
-    pub(in crate::driver) fn apply_pp_rolewide(&mut self, plan: PpPlan) -> Result<PpActionOutcome, String> {
+    /// Validate and install a role-wide plan (`pp_spotserve`). `None`: the plan was rejected
+    /// because of a hidden loss, and its `Rejected` outcome is held until that cause's `t_d`
+    /// (spec §3.3, B5).
+    pub(in crate::driver) fn apply_rolewide(
+        &mut self,
+        id: PpActionId,
+        plan: PpPlan,
+    ) -> Result<Option<PpActionOutcome>, String> {
         let txn = match self.validate_rolewide(&plan) {
             Ok(txn) => txn,
-            Err(e) => return Ok(PpActionOutcome::Rejected(e)),
+            Err(e) => {
+                let causes = self.rolewide_hidden_causes(&plan);
+                let held = HeldReport::Action(id, PpActionOutcome::Rejected(e.clone()));
+                return Ok(self.loss.hold_report(causes, held).map(|_| PpActionOutcome::Rejected(e)));
+            }
         };
         let keys: Vec<ExecutionKey> = plan
             .replicas
@@ -180,16 +250,63 @@ impl Driver {
         let ready = txn.sources.is_empty();
         self.rt.txn = Some(txn);
         if ready {
-            self.pp_txn_cutover()?;
+            self.txn_cutover()?;
         }
-        Ok(PpActionOutcome::Applied { keys, transaction: Some(id) })
+        Ok(Some(PpActionOutcome::Applied { keys, transaction: Some(id) }))
     }
 
-    fn validate_rolewide(&mut self, plan: &PpPlan) -> Result<SsTxn, PpActionError> {
+    /// The hidden causes a role-wide plan touches: masked advances of the role epoch since the
+    /// plan's `expected`, and hidden losses of the plan's devices and of the members of the
+    /// executions it names.
+    fn rolewide_hidden_causes(&self, plan: &PpPlan) -> BTreeSet<CauseId> {
+        let PlanScope::RoleWide { expected, retire } = &plan.scope else { return BTreeSet::new() };
+        let mut ids: BTreeSet<InstanceId> = plan
+            .replicas
+            .iter()
+            .flat_map(|r| &r.slots)
+            .filter_map(|s| match s {
+                SlotTarget::Use(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let named: Vec<ExecutionKey> = plan
+            .replicas
+            .iter()
+            .filter_map(|r| match r.target {
+                ReplicaTarget::Existing(k) => Some(k),
+                ReplicaTarget::New => None,
+            })
+            .chain(retire.iter().copied())
+            .collect();
+        for k in &named {
+            if let Some(r) = self.rt.replicas.get(k.replica.0) {
+                ids.extend(r.members.iter().map(|m| m.instance));
+            }
+        }
+        let view = ControllerView::new(&self.loss);
+        let real = self.rt.role_epochs.get(&plan.role).copied().unwrap_or(*expected);
+        let dead: Vec<InstanceId> =
+            ids.into_iter().filter(|id| self.insts.get(id).is_some_and(|i| !i.alive())).collect();
+        let mut causes = view.hidden_causes_for_instances(dead.iter().copied());
+        for k in named.into_iter().filter(|k| !self.rt_current(*k)) {
+            causes.extend(view.hidden_causes_for_execution(k));
+        }
+        if real > *expected {
+            if let FenceBreak::Hidden(c) = view.fence_break(plan.role, *expected, real, [], [], false) {
+                causes.extend(c);
+            }
+        }
+        causes
+    }
+
+    fn validate_rolewide(&mut self, plan: &PpPlan) -> Result<ReshardTxn, PpActionError> {
         use PpActionError::*;
         let PlanScope::RoleWide { expected, retire } = &plan.scope else { return Err(InvalidPlan) };
         let role = plan.role;
-        if self.rt.role_epochs.get(&role) != Some(expected) {
+        // B5: `expected` is judged against the visible (masked) epoch; a plan stale only
+        // against the real one is rejected too, its outcome held for the hidden cause.
+        let real = self.rt.role_epochs.get(&role).copied().ok_or(InvalidPlan)?;
+        if ControllerView::new(&self.loss).role_epoch(role, real) != *expected || real != *expected {
             return Err(StaleRoleEpoch);
         }
         if self.rt.txn.is_some() {
@@ -269,7 +386,7 @@ impl Driver {
                     continue;
                 }
             }
-            targets.push(SsTarget {
+            targets.push(ReshardTarget {
                 replica: existing.map(|k| k.replica),
                 source: serving,
                 layout: r.layout,
@@ -310,7 +427,7 @@ impl Driver {
         let id = PpRoleTxnId(self.rt.next_txn);
         self.rt.next_txn += 1;
         // Fence: the frozen sources' members and the targets' devices.
-        let mut fence = BTreeMap::new();
+        let mut fence = TxnFence::default();
         for &(k, _) in &sources {
             for m in &self.rt.replicas[k.replica.0].members {
                 fence.insert(m.instance, self.insts[&m.instance].gen);
@@ -321,12 +438,11 @@ impl Driver {
                 fence.insert(d, self.insts[&d].gen);
             }
         }
-        Ok(SsTxn {
+        Ok(ReshardTxn {
             id,
             role,
             started: self.now,
-            staging: false,
-            abort: false,
+            phase: TxnPhase::Freezing,
             sources,
             retire,
             targets,
@@ -340,90 +456,111 @@ impl Driver {
         })
     }
 
-    /// The fence (module docs, step 4): a fenced device lost, noticed or replaced, or the role
-    /// epoch moved by someone else.
-    /// The fence, physically: the role epoch moved, a fenced device is unavailable (noticed or
-    /// ended) or was relaunched, or one of the transaction's executions stopped.
-    pub(in crate::driver) fn ss_fence_broken(&self, t: &SsTxn) -> bool {
-        self.rt.role_epochs.get(&t.role) != Some(&t.epoch)
-            || t.fence.iter().any(|(id, &gen)| !self.rt_available(*id) || self.insts[id].gen != gen)
-            || if t.staging {
-                t.keys.iter().any(|k| !self.rt_current(*k))
-            } else {
-                t.sources.iter().any(|(k, _)| !self.rt_current(*k))
-            }
-    }
-
     /// The fence as the controller sees it (spec §3.3): broken by a known cause (abort now),
-    /// only by hidden causes (held until their detection), or intact.
-    fn ss_fence_view(&self, t: &SsTxn) -> FenceBreak {
+    /// only by hidden causes (held until their detection), or intact. Physically: a fenced
+    /// device ended, was noticed or relaunched, one of the transaction's executions stopped, or
+    /// the role epoch moved by someone else.
+    fn txn_fence_view(&self, t: &ReshardTxn) -> FenceBreak {
         let real = self.rt.role_epochs.get(&t.role).copied().unwrap_or(t.epoch);
-        let dead: Vec<InstanceId> = t.fence.keys().filter(|id| !self.insts[id].alive()).copied().collect();
+        let dead: Vec<InstanceId> = t.fence.devices.keys().filter(|id| !self.insts[id].alive()).copied().collect();
         // A noticed or relaunched device is known at once.
-        let other = t.fence.iter().any(|(id, &gen)| {
+        let other = t.fence.devices.iter().any(|(id, &gen)| {
             let i = &self.insts[id];
             i.alive() && (i.noticed.is_some() || i.gen != gen)
         });
-        let keys: Vec<ExecutionKey> =
-            if t.staging { t.keys.clone() } else { t.sources.iter().map(|(k, _)| *k).collect() };
-        let stopped: Vec<ExecutionKey> = keys.into_iter().filter(|k| !self.rt_current(*k)).collect();
+        let stopped: Vec<ExecutionKey> = t.fenced_keys().into_iter().filter(|k| !self.rt_current(*k)).collect();
         ControllerView::new(&self.loss).fence_break(t.role, t.epoch, real, dead, stopped, other)
     }
 
-    /// The fence is broken and the controller knows it: abort now.
-    fn ss_known_broken(&self, t: &SsTxn) -> bool {
-        self.ss_fence_view(t) == FenceBreak::Known
+    /// Re-judges the transaction's phase from its fence: a known break aborts, a hidden one
+    /// holds it (`HeldForDetection`), an intact fence re-arms a held one. Dead fenced devices
+    /// are pinned in the fence.
+    fn txn_refresh(&mut self) {
+        let Some(t) = self.rt.txn.as_ref() else { return };
+        if t.phase == TxnPhase::Aborting {
+            return;
+        }
+        let view = self.txn_fence_view(t);
+        let dead: Vec<InstanceId> = t.fence.devices.keys().filter(|id| !self.insts[id].alive()).copied().collect();
+        let t = self.rt.txn.as_mut().unwrap();
+        t.fence.dead_fenced.extend(dead);
+        let staged = t.staged();
+        let phase = match view {
+            FenceBreak::Known => TxnPhase::Aborting,
+            FenceBreak::Hidden(blocked_by) => TxnPhase::HeldForDetection { blocked_by },
+            FenceBreak::Intact if staged => TxnPhase::Staging,
+            FenceBreak::Intact => TxnPhase::Freezing,
+        };
+        if t.phase != phase {
+            let id = t.id.0;
+            let label = match &phase {
+                TxnPhase::HeldForDetection { blocked_by } => {
+                    format!("held:{}", blocked_by.iter().map(|c| c.0.to_string()).collect::<Vec<_>>().join(","))
+                }
+                TxnPhase::Aborting => "broken".into(),
+                _ => "rearm".into(),
+            };
+            t.phase = phase;
+            self.tr(|| format!("reshard:{id}:{label}"));
+        }
     }
 
-    /// Whether the transaction needs the start phase now (quiesced freeze, or an abort).
-    pub(in crate::driver) fn pp_txn_due(&self) -> bool {
-        self.rt.txn.as_ref().is_some_and(|t| {
-            t.abort
-                || self.ss_known_broken(t)
-                || (!t.staging
-                    && !self.ss_fence_broken(t)
-                    && t.sources.iter().all(|&(_, w)| self.engine.worker_quiesced(w)))
-        })
+    /// Phase 1 (spec §2(d)): `cause` was detected. A transaction held on it is re-judged: it
+    /// aborts if the break is now known, else re-arms (or stays held on its other causes).
+    pub(in crate::driver) fn rt_on_cause_detected(&mut self, cause: CauseId) -> Result<(), String> {
+        let held = self.rt.txn.as_ref().is_some_and(
+            |t| matches!(&t.phase, TxnPhase::HeldForDetection { blocked_by } if blocked_by.contains(&cause)),
+        );
+        if held {
+            self.txn_refresh();
+        }
+        Ok(())
+    }
+
+    /// Whether the transaction needs the start phase now: an abort (known break), or a cutover
+    /// (intact, every frozen worker quiesced). A held transaction is never due.
+    pub(in crate::driver) fn rt_txn_due(&self) -> bool {
+        let Some(t) = self.rt.txn.as_ref() else { return false };
+        match &t.phase {
+            TxnPhase::Aborting => true,
+            TxnPhase::HeldForDetection { .. } => false,
+            phase => match self.txn_fence_view(t) {
+                FenceBreak::Known => true,
+                FenceBreak::Hidden(_) => false,
+                FenceBreak::Intact => {
+                    *phase == TxnPhase::Freezing && t.sources.iter().all(|&(_, w)| self.engine.worker_quiesced(w))
+                }
+            },
+        }
     }
 
     /// Start phase: abort a broken transaction, or cut over once every frozen worker quiesced.
     /// Returns whether it acted (the caller settles the resulting retirements first).
-    pub(in crate::driver) fn pp_txn_step(&mut self) -> Result<bool, String> {
+    pub(in crate::driver) fn rt_txn_step(&mut self) -> Result<bool, String> {
+        self.txn_refresh();
         let Some(txn) = &self.rt.txn else { return Ok(false) };
-        if txn.abort || self.ss_known_broken(txn) {
-            self.pp_txn_abort()?;
-            return Ok(true);
-        }
-        if self.ss_fence_broken(txn) {
-            return Ok(false); // Held until the detection.
-        }
-        if !txn.staging && txn.sources.iter().all(|&(_, w)| self.engine.worker_quiesced(w)) {
-            self.pp_txn_cutover()?;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
-    /// After loss collection: a loss that touched the transaction breaks it.
-    pub(in crate::driver) fn pp_txn_check_abort(&mut self) {
-        let broken = match &self.rt.txn {
-            Some(t) if !t.abort => self.ss_known_broken(t),
-            _ => false,
-        };
-        if broken {
-            self.rt.txn.as_mut().unwrap().abort = true;
+        match txn.phase {
+            TxnPhase::Aborting => {
+                self.txn_abort()?;
+                Ok(true)
+            }
+            TxnPhase::Freezing if txn.sources.iter().all(|&(_, w)| self.engine.worker_quiesced(w)) => {
+                self.txn_cutover()?;
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 
-    fn pp_txn_abort(&mut self) -> Result<(), String> {
+    /// After loss settlement: a loss that touched the transaction breaks (or holds) it.
+    pub(in crate::driver) fn rt_txn_check_abort(&mut self) {
+        self.txn_refresh();
+    }
+
+    fn txn_abort(&mut self) -> Result<(), String> {
         let txn = self.rt.txn.take().unwrap();
         self.tr(|| format!("reshard:{}:abort", txn.id.0));
-        let live: Vec<ExecutionKey> = if txn.staging {
-            txn.keys.clone()
-        } else {
-            txn.sources.iter().map(|s| s.0).collect()
-        };
-        for k in live {
+        for k in txn.fenced_keys() {
             if self.rt_current(k) {
                 self.rt_invalidate(k, Some(PpRetirement::Reconfigure))?;
             }
@@ -448,8 +585,8 @@ impl Driver {
     }
 
     /// An exported context that will not land: back to the one-shot replay (released now).
-    fn ss_replay(&mut self, role: Role, c: SsContext) {
-        let SsContext { i, mut req, from, .. } = c;
+    fn ss_replay(&mut self, role: Role, c: ReshardContext) {
+        let ReshardContext { i, mut req, from, .. } = c;
         let r = &self.buf.reqs[i];
         if r.status != Status::InEngine || r.attempts != req.submission_attempt {
             return;
@@ -479,22 +616,21 @@ impl Driver {
     }
 
     /// A request ended (timeout, drop) while its context is owned by the transaction.
-    pub(in crate::driver) fn pp_txn_drop_context(&mut self, i: usize) -> bool {
+    pub(in crate::driver) fn rt_txn_drop_context(&mut self, i: usize) -> bool {
         let Some(txn) = self.rt.txn.as_mut() else { return false };
         let before = txn.contexts.len();
         txn.contexts.retain(|c| c.i != i);
         txn.contexts.len() < before
     }
 
-    fn pp_txn_cutover(&mut self) -> Result<(), String> {
+    fn txn_cutover(&mut self) -> Result<(), String> {
+        // Called with an intact fence only (the targets are fenced devices).
         let mut txn = self.rt.txn.take().unwrap();
         let role = txn.role;
-        // Targets must still be usable (an idle device can end without touching any execution).
-        let ok = txn.targets.iter().flat_map(|t| &t.devices).all(|&d| self.rt_available(d) && self.insts[&d].booted);
-        if !ok || self.ss_fence_broken(&txn) {
-            txn.abort = true;
+        if txn.targets.iter().flat_map(|t| &t.devices).any(|d| !self.insts[d].booted) {
+            txn.phase = TxnPhase::Aborting;
             self.rt.txn = Some(txn);
-            return self.pp_txn_abort();
+            return self.txn_abort();
         }
         self.tr(|| format!("reshard:{}:cutover", txn.id.0));
         // Old placements: the frozen sources' members (contexts are read there).
@@ -519,7 +655,7 @@ impl Driver {
                     .idx(&req.request_id)
                     .ok_or_else(|| format!("export of unknown request {}", req.request_id))?;
                 self.ss_stats(role).kv_exported_bytes += bytes;
-                txn.contexts.push(SsContext { i, req, bytes, target: t, from: worker });
+                txn.contexts.push(ReshardContext { i, req, bytes, target: t, from: worker });
             }
         }
         for &(k, _) in &txn.sources {
@@ -569,12 +705,11 @@ impl Driver {
         txn.keys = keys;
         txn.loads = self.ss_transfers(&txn, &old_members, &kv_ok, &no_reuse);
         // Fence from here: the targets, and each donor until its last leg completes.
-        txn.fence = txn
-            .targets
-            .iter()
-            .flat_map(|t| t.devices.iter().copied())
-            .map(|d| (d, self.insts[&d].gen))
-            .collect();
+        let mut fence = TxnFence::default();
+        for &d in txn.targets.iter().flat_map(|t| &t.devices) {
+            fence.insert(d, self.insts[&d].gen);
+        }
+        txn.fence = fence;
         for leg in txn.loads.values().flat_map(|l| &l.legs).filter(|l| l.bytes > 0) {
             if let Some(d) = leg.donor {
                 *txn.donor_legs.entry(d).or_default() += 1;
@@ -583,7 +718,7 @@ impl Driver {
         }
         let dropped = kv_ok.iter().zip(&txn.targets).filter(|(ok, t)| !**ok && t.source.is_some()).count();
         self.ss_stats(role).staging_dropped_replicas += dropped as u64;
-        txn.staging = true;
+        txn.phase = TxnPhase::Staging;
         let keys = txn.keys.clone();
         self.rt.txn = Some(txn);
         for key in keys {
@@ -596,7 +731,7 @@ impl Driver {
     /// their old weights before loading.
     fn ss_staging(
         &self,
-        txn: &SsTxn,
+        txn: &ReshardTxn,
         old: &BTreeMap<ExecutionKey, (LayoutId, Vec<InstanceId>)>,
         ctx_bytes: &BTreeMap<ExecutionKey, u64>,
     ) -> (Vec<bool>, BTreeSet<InstanceId>) {
@@ -677,11 +812,11 @@ impl Driver {
     /// missing ones come from a peer that holds them or the checkpoint; KV legs per old member.
     fn ss_transfers(
         &mut self,
-        txn: &SsTxn,
+        txn: &ReshardTxn,
         old: &BTreeMap<ExecutionKey, (LayoutId, Vec<InstanceId>)>,
         kv_ok: &[bool],
         no_reuse: &BTreeSet<InstanceId>,
-    ) -> BTreeMap<MemberKey, SsLoad> {
+    ) -> BTreeMap<MemberKey, MemberLoad> {
         let role = txn.role;
         let spec = self.ss_spec(role).clone();
         let stages = &spec.stages;
@@ -692,7 +827,8 @@ impl Driver {
             .filter(|g| g.role == role && !g.in_txn && g.state == ReplicaState::Serving)
             .flat_map(|g| g.members.iter().map(|m| m.instance))
             .collect();
-        // Donors: alive role devices holding a resident stage, not serving elsewhere.
+        // Donors: available role devices (alive, not noticed: as the fence judges them;
+        // SpotServe fix #3) holding a resident stage, not serving elsewhere.
         let donors: Vec<(InstanceId, usize, rp::Held)> = self
             .insts
             .values()
@@ -702,7 +838,7 @@ impl Driver {
             .collect();
         let node_of: BTreeMap<InstanceId, usize> = donors.iter().map(|d| (d.0, d.1)).collect();
         let mut out = BTreeMap::new();
-        let mut stats = SsStats::default();
+        let mut stats = ReshardStats::default();
         for (t, target) in txn.targets.iter().enumerate() {
             let st = &stages[&target.layout];
             let key = txn.keys[t];
@@ -713,10 +849,10 @@ impl Driver {
                     donors.iter().filter(|x| x.0 != d).map(|x| (x.0, x.2)).collect();
                 let sup = rp::supply(stages, target.layout, s, own, &others);
                 stats.weight_retained_bytes += sup.retained;
-                let mut load = SsLoad::default();
+                let mut load = MemberLoad::default();
                 for (id, bytes) in sup.peers {
                     stats.weight_peer_planned_bytes += bytes;
-                    load.legs.push(SsLeg {
+                    load.legs.push(ReshardLeg {
                         bytes,
                         src: IlEndpoint::Node(node_of[&id]),
                         cap: spec.flow_cap_bytes_per_s,
@@ -730,7 +866,7 @@ impl Driver {
                         Some(WeightLoad::Flow { cap_bytes_per_s, .. }) => *cap_bytes_per_s,
                         _ => None,
                     };
-                    load.legs.push(SsLeg {
+                    load.legs.push(ReshardLeg {
                         bytes: sup.checkpoint,
                         src: IlEndpoint::External(WEIGHT_SOURCE.into()),
                         cap,
@@ -766,7 +902,7 @@ impl Driver {
                     continue;
                 }
                 stats.kv_wire_planned_bytes += bytes;
-                out.entry(MemberKey { execution: key, slot: j }).or_insert_with(SsLoad::default).legs.push(SsLeg {
+                out.entry(MemberKey { execution: key, slot: j }).or_insert_with(MemberLoad::default).legs.push(ReshardLeg {
                     bytes,
                     src: IlEndpoint::Node(self.insts[&donor].node.unwrap()),
                     cap: spec.flow_cap_bytes_per_s,
@@ -785,12 +921,12 @@ impl Driver {
     }
 
     /// The load plan of a re-shard target member, if `key` is one, with each stage's donor.
-    pub(in crate::driver) fn pp_txn_load_plan(
+    pub(in crate::driver) fn rt_txn_load_plan(
         &mut self,
         key: MemberKey,
         instance: InstanceId,
     ) -> Result<Option<(LoadPlan, Vec<Option<InstanceId>>)>, String> {
-        let Some(load) = self.rt.txn.as_ref().filter(|t| t.staging).and_then(|t| t.loads.get(&key)).cloned() else {
+        let Some(load) = self.rt.txn.as_ref().filter(|t| t.staged()).and_then(|t| t.loads.get(&key)).cloned() else {
             return Ok(None);
         };
         let node = self.insts[&instance].node.ok_or_else(|| format!("PP member {} has no node", instance.0))?;
@@ -803,7 +939,7 @@ impl Driver {
         };
         // The device's old weights are being replaced: no longer a resident stage.
         self.insts.get_mut(&instance).unwrap().resident_stage = None;
-        let legs: Vec<SsLeg> = load.legs.into_iter().filter(|l| l.bytes > 0).collect();
+        let legs: Vec<ReshardLeg> = load.legs.into_iter().filter(|l| l.bytes > 0).collect();
         let donors = legs.iter().map(|l| l.donor).collect();
         let stages: Vec<LoadStage> = legs
             .into_iter()
@@ -824,7 +960,7 @@ impl Driver {
     }
 
     /// The flows `first..` were just submitted for a re-shard member's `donors` legs.
-    pub(in crate::driver) fn pp_txn_register_legs(&mut self, first: usize, donors: Vec<Option<InstanceId>>) {
+    pub(in crate::driver) fn rt_txn_register_legs(&mut self, first: usize, donors: Vec<Option<InstanceId>>) {
         let Some(txn) = self.rt.txn.as_mut() else { return };
         for (j, d) in donors.into_iter().enumerate() {
             if let (Some(d), Some(f)) = (d, self.flows.get(first + j)) {
@@ -835,14 +971,15 @@ impl Driver {
     }
 
     /// The node-to-node protocol of `instance`'s role's re-shard legs (`None`: the NICs' own).
-    pub(in crate::driver) fn ss_flow_protocol(&self, instance: InstanceId) -> Option<String> {
+    pub(in crate::driver) fn reshard_flow_protocol(&self, instance: InstanceId) -> Option<String> {
         let role = self.insts.get(&instance)?.role;
         self.role_spec(role)?.pp.as_ref()?.reshard.as_ref()?.flow_protocol.clone()
     }
 
     /// A re-shard leg completed: its donor leaves the fence after its last leg (review fix:
-    /// per leg, not per member).
-    pub(in crate::driver) fn pp_txn_leg_done(&mut self, fid: &str) {
+    /// per leg, not per member) unless it died ([`TxnFence::dead_fenced`]). A killed donor's
+    /// legs are cancelled at the kill (`rt_cancel_incident_flows`) and never complete.
+    pub(in crate::driver) fn rt_txn_leg_done(&mut self, fid: &str) {
         let Some(txn) = self.rt.txn.as_mut() else { return };
         let Some(d) = txn.leg_donor.remove(fid) else { return };
         let Some(n) = txn.donor_legs.get_mut(&d) else { return };
@@ -850,31 +987,39 @@ impl Driver {
         if *n == 0 {
             txn.donor_legs.remove(&d);
             if !txn.targets.iter().any(|t| t.devices.contains(&d)) {
-                txn.fence.remove(&d);
+                txn.fence.release(d);
             }
         }
     }
 
+    /// Whether the transaction can publish now: staged, fence intact in the controller's view
+    /// (a held one is never due), and every target ready at the start fence.
+    fn txn_publishable(&self, txn: &ReshardTxn) -> bool {
+        txn.phase == TxnPhase::Staging
+            && !txn.keys.is_empty()
+            && self.txn_fence_view(txn) == FenceBreak::Intact
+            && txn.keys.iter().all(|&key| {
+                let Some(&worker) = self.rt.pending_activations.get(&key) else { return false };
+                self.rt_current(key)
+                    && self.rt.replicas[key.replica.0].worker == Some(worker)
+                    && self.rt.replicas[key.replica.0].slots.iter().all(|s| {
+                        s.ready
+                            && s.occupant
+                                .is_some_and(|id| self.rt_available(id) && s.physical_gen == Some(self.insts[&id].gen))
+                    })
+            })
+    }
+
+    /// Phase 8: the transaction's targets are all ready to publish.
+    pub(in crate::driver) fn rt_txn_publish_due(&self) -> bool {
+        self.rt.txn.as_ref().is_some_and(|t| self.txn_publishable(t))
+    }
+
     /// Publish once every target is ready: one activation step, one epoch advance, contexts
     /// land, then ready callbacks. Returns whether it published.
-    pub(in crate::driver) fn pp_txn_publish(&mut self) -> Result<bool, String> {
-        let Some(txn) = self.rt.txn.as_ref().filter(|t| t.staging && !t.abort) else { return Ok(false) };
-        // Revalidated here; a broken fence aborts at the next start phase.
-        if self.ss_fence_broken(txn) {
+    pub(in crate::driver) fn rt_txn_publish(&mut self) -> Result<bool, String> {
+        if !self.rt_txn_publish_due() {
             return Ok(false);
-        }
-        for &key in &txn.keys {
-            let Some(&worker) = self.rt.pending_activations.get(&key) else { return Ok(false) };
-            if !self.rt_current(key) || self.rt.replicas[key.replica.0].worker != Some(worker) {
-                return Ok(false);
-            }
-            let group = &self.rt.replicas[key.replica.0];
-            if !group.slots.iter().all(|s| {
-                s.ready
-                    && s.occupant.is_some_and(|id| self.rt_available(id) && s.physical_gen == Some(self.insts[&id].gen))
-            }) {
-                return Ok(false);
-            }
         }
         let txn = self.rt.txn.take().unwrap();
         self.tr(|| format!("reshard:{}:publish", txn.id.0));
@@ -918,7 +1063,7 @@ impl Driver {
                 continue;
             }
             let (worker, first) = workers[c.target];
-            let SsContext { i, req, bytes, from, target } = c;
+            let ReshardContext { i, req, bytes, from, target } = c;
             match self.engine.import_pp_context(worker, req) {
                 Ok(()) => {
                     self.buf.reqs[i].instance = Some(first);
@@ -926,7 +1071,7 @@ impl Driver {
                     stats.kv_migrated_requests += 1;
                     stats.kv_landed_bytes += bytes;
                 }
-                Err(req) => self.ss_replay(role, SsContext { i, req: *req, bytes, target, from }),
+                Err(req) => self.ss_replay(role, ReshardContext { i, req: *req, bytes, target, from }),
             }
         }
         let stats = self.ss_stats(role);
@@ -967,7 +1112,7 @@ impl Driver {
     /// fleet had. `idle_billed_instance_s`: billed (running) instance-seconds of the role not
     /// attached to a live replica execution, counting each live attached device once.
     /// `*_moved_bytes`: bytes of re-shard legs that completed (cancelled legs excluded).
-    pub(in crate::driver) fn ss_summary(&self, role: Role, init_s: f64, planned_width: usize) -> serde_json::Value {
+    pub(in crate::driver) fn reshard_summary(&self, role: Role, init_s: f64, planned_width: usize) -> serde_json::Value {
         let (t0, t1) = (self.p.t_warm, self.p.t_end);
         let baseline = self.rt.warm.get(&role).map_or(0, |w| w.0);
         let events: Vec<_> = self.rt.events.iter().filter(|e| e.role == role).collect();
@@ -1020,7 +1165,7 @@ impl Driver {
                 .sum()
         };
         let stats = self.rt.ss.get(&role).cloned().unwrap_or_default();
-        let mut v = serde_json::to_value(&stats).expect("SsStats serializes");
+        let mut v = serde_json::to_value(&stats).expect("ReshardStats serializes");
         // Cancelled legs' partial bytes (billed as transfer).
         let partial: u64 = self
             .flows

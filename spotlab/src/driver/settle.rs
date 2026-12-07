@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use inference_lab::simulation::WorkerId;
 use serde_json::json;
 use spotlab_core::{
-    ExecutionKey, InstanceId, LifecycleState, LossCause, LostRequest, PpPhysicalLossKind, ReplicaLost, ReplicaState,
+    ExecutionKey, InstanceId, LifecycleState, LossCause, LostRequest, PhysicalLoss, PpPhysicalLossKind, RetirementKind, ReplicaLost, ReplicaState,
     Role, SlotOccupancy, Time,
 };
 
@@ -19,7 +19,6 @@ use super::loss::{
     detect_delay, AffectedExecution, DetectedLoss, HiddenInstSnapshot, HiddenReplicaSnapshot, LostAttempt,
     PendingDetection,
 };
-use super::view::shim::{PhysicalLoss, RetirementKind};
 use super::Driver;
 
 /// An execution ended while its physical phases (kill reports) are still being collected.
@@ -180,7 +179,7 @@ impl Driver {
         let victims = std::mem::take(&mut self.settle.victims);
         if open.is_empty() && victims.is_empty() {
             self.rt_retry_vacancies();
-            self.pp_txn_check_abort();
+            self.rt_txn_check_abort();
             return;
         }
         // Group victims and losses: losses sharing a victim form one cause; each retirement is
@@ -319,7 +318,7 @@ impl Driver {
             });
         }
         self.rt_retry_vacancies();
-        self.pp_txn_check_abort();
+        self.rt_txn_check_abort();
     }
 
     /// The runtime half of settling one failed execution: release its installations and
@@ -381,6 +380,7 @@ impl Driver {
             return Err("request failure outside the detection window during worker removal".into());
         }
         let hidden = det.hidden();
+        let cause = det.cause;
         let (kill_t, detect_s) = (det.occurred_at, det.detect_at - det.occurred_at);
         let victims: Vec<InstanceId> = det.victims.iter().map(|v| v.instance).collect();
         for a in &det.affected {
@@ -411,7 +411,8 @@ impl Driver {
         }
         let lost = self.rt_replica_lost(&detected);
         self.settle.detected.push((detected, lost));
-        Ok(())
+        // Re-arms (or aborts) a re-shard held on this cause (spec §3.1 Phase 1).
+        self.rt_on_cause_detected(cause)
     }
 
     /// The `ReplicaLost` of each affected execution of a detected cause (one with

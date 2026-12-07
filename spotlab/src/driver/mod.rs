@@ -969,6 +969,8 @@ impl Driver {
     /// Runs to the stop condition (arch §6.2: max(t_end + refund horizon, resolution of all
     /// counted work), capped at `t_end + max_tail`).
     pub fn run(mut self) -> Result<RunOutput, String> {
+        // Livelock guard: external steps at one time without the clock advancing.
+        let (mut last_tx, mut same_t) = (f64::NEG_INFINITY, 0u64);
         loop {
             let t_ext = self.next_external();
             // PP starts are released by the external phase after tie-time
@@ -995,7 +997,16 @@ impl Driver {
                 self.now = spotlab_core::max_time(self.now, o.time);
                 self.dispatch_engine(o)?;
             } else {
-                self.external_step(t_ext.expect("external time"))?;
+                let tx = t_ext.expect("external time");
+                if tx == last_tx {
+                    same_t += 1;
+                    if same_t > 100_000 {
+                        return Err(self.livelock_report(tx));
+                    }
+                } else {
+                    (last_tx, same_t) = (tx, 0);
+                }
+                self.external_step(tx)?;
             }
         }
         let sim_end = spotlab_core::max_time(self.now, self.tail_end());
@@ -1033,6 +1044,22 @@ impl Driver {
             self.rt_start_fence()?;
         }
         Ok(())
+    }
+
+    /// What keeps the run loop at `t` (the livelock guard's error).
+    fn livelock_report(&self, t: Time) -> String {
+        format!(
+            "driver livelock at t={t}: starts_due={} {} engine_pending_starts={} \
+             loss_due={:?} detected={} request_failures={} ext_head={:?} engine_next={:?}",
+            self.rt_starts_due(),
+            self.rt_debug_state(),
+            self.engine.has_pending_starts(),
+            self.loss_next_due(),
+            self.settle.detected.len(),
+            self.settle.request_failures.len(),
+            self.ext.first_key_value().map(|(k, _)| (k.0 .0, k.1)),
+            self.engine.next_queued_event_time(),
+        )
     }
 
     /// `Engine::step` with the external fence set first (spec §2(b) stepping rule 1).
@@ -1402,7 +1429,7 @@ impl Driver {
     /// (`cancel_pending` until `StepOutcome.cancelled` reports it).
     fn end_request(&mut self, i: usize, s: Status) -> Result<(), String> {
         // SPOTLAB: PP recovery (b). A context owned by a re-shard transaction is not in IL.
-        if self.buf.reqs[i].status == Status::InEngine && self.pp_txn_drop_context(i) {
+        if self.buf.reqs[i].status == Status::InEngine && self.rt_txn_drop_context(i) {
             self.set_final(i, s);
             let r = &mut self.buf.reqs[i];
             r.delivered = r.delivered.max(r.committed);
@@ -1885,7 +1912,7 @@ impl Driver {
             // edge); everything else the generic route.
             let submitted = match (stage.kind, &stage.src, &stage.dst) {
                 (LoadKind::ReshardWeights | LoadKind::ReshardKv, IlEndpoint::Node(a), IlEndpoint::Node(b)) => {
-                    let proto = self.ss_flow_protocol(id);
+                    let proto = self.reshard_flow_protocol(id);
                     self.engine.submit_pp_fabric_flow(&fid, *a, *b, stage.bytes, proto.as_deref(), stage.cap_bytes_per_s)
                 }
                 _ => self.engine.submit_flow(&fid, stage.src, stage.dst, stage.bytes, stage.cap_bytes_per_s),
@@ -1938,7 +1965,7 @@ impl Driver {
         self.flows[k].stat = stat;
         let id = self.flows[k].instance;
         self.tr(|| format!("flow_done:{fid}"));
-        self.pp_txn_leg_done(fid);
+        self.rt_txn_leg_done(fid);
         self.rt_flow_done(fid);
         let i = self.insts.get_mut(&id).unwrap();
         let Some(load) = i.load.as_mut() else { return Ok(()) };
@@ -2367,8 +2394,10 @@ impl Driver {
                 }
                 Action::Launch(l) => self.apply_launch(l, subject)?,
                 Action::Reconfigure(id, plan, launches) => {
-                    let result = self.apply_pp_plan(id, plan, Some(launches), subject)?;
-                    self.rt.action_results.push_back((id, result));
+                    // `None`: the outcome is held for a hidden cause (spec §3.3, B5).
+                    if let Some(result) = self.apply_pp_plan(id, plan, Some(launches), subject)? {
+                        self.rt.action_results.push_back((id, result));
+                    }
                 }
                 Action::DrainReplica(key) => self.rt_drain_replica(key)?,
                 Action::KillReplica(key) => self.rt_kill_execution(key)?,
