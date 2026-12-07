@@ -19,32 +19,16 @@ pub struct AisimPricer {
     memo: Mutex<PassMemo>,
 }
 
-/// One rank of a [`PassMemo`] key: every field of the encoded
-/// [`ScheduledRequestMetrics`] that [`AisimPricer::encode_rank`] sets (the
-/// five token aggregates) plus the bits of both variance floats. Every other
-/// field of the encoded [`ForwardPassMetrics`] is its default and `dp_rank`
-/// is the rank's position in the key, so equal keys are equal AISim queries.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct MemoRank([u32; 5], u64, u64);
-
-impl MemoRank {
-    fn of(m: &ScheduledRequestMetrics) -> Self {
-        Self(
-            [
-                m.num_prefill_requests,
-                m.sum_prefill_tokens,
-                m.sum_prefill_kv_tokens,
-                m.num_decode_requests,
-                m.sum_decode_kv_tokens,
-            ],
-            m.var_prefill_length.to_bits(),
-            m.var_decode_kv_tokens.to_bits(),
-        )
-    }
-}
+/// A non-CP rank's whole encoding: `[num_prefill_requests,
+/// sum_prefill_tokens, sum_prefill_kv_tokens, num_decode_requests,
+/// sum_decode_kv_tokens]`. [`AisimPricer::metrics_of`] builds the
+/// [`ForwardPassMetrics`] from these alone (every other field, the variance
+/// floats included, is its default; `dp_rank` is the rank's position), so a
+/// [`PassMemo`] key of them in rank order is exactly the AISim query.
+type RankAggregates = [u32; 5];
 
 /// Entries a [`PassMemo`] keeps before it clears: 7/8 of 2^20, so the table
-/// never grows past 2^20 buckets (about 70 MiB with single-rank keys).
+/// never grows past 2^20 buckets (about 50 MiB with single-rank keys).
 const PASS_MEMO_CAPACITY: usize = 917_504;
 
 /// Exact memo of non-CP passes: encoded per-rank aggregates to AISim's
@@ -54,9 +38,9 @@ const PASS_MEMO_CAPACITY: usize = 917_504;
 /// kept. CP pricers bypass it: they record per-pass counters.
 #[derive(Default)]
 struct PassMemo {
-    map: FxHashMap<Box<[MemoRank]>, f64>,
+    map: FxHashMap<Box<[RankAggregates]>, f64>,
     /// The key being looked up, reused across calls.
-    scratch: Vec<MemoRank>,
+    scratch: Vec<RankAggregates>,
 }
 
 #[derive(Default)]
@@ -254,11 +238,16 @@ impl AisimPricer {
                 ..Default::default()
             });
         }
-        let mut m = ScheduledRequestMetrics::default();
+        Ok(Self::metrics_of(Self::aggregates(rank, dispatch)?))
+    }
+
+    /// A non-CP rank's encoding as its [`RankAggregates`].
+    fn aggregates(rank: &RankBatch, dispatch: IterationDispatch) -> Result<RankAggregates, String> {
+        let mut a = [0_u32; 5];
         if rank.num_prefill_requests > 0 && rank.sum_prefill_tokens > 0 {
-            m.num_prefill_requests = rank.num_prefill_requests;
-            m.sum_prefill_tokens = rank.sum_prefill_tokens;
-            m.sum_prefill_kv_tokens = rank.sum_prefill_kv_tokens;
+            a[0] = rank.num_prefill_requests;
+            a[1] = rank.sum_prefill_tokens;
+            a[2] = rank.sum_prefill_kv_tokens;
         }
         if rank.num_decode_requests > 0 {
             let (rows, kv) = match dispatch {
@@ -292,13 +281,25 @@ impl AisimPricer {
                 }
                 IterationDispatch::Unsupported => return Err("Unsupported dispatch".into()),
             };
-            m.num_decode_requests = rows;
-            m.sum_decode_kv_tokens = kv;
+            a[3] = rows;
+            a[4] = kv;
         }
-        Ok(ForwardPassMetrics {
-            scheduled_requests: m,
+        Ok(a)
+    }
+
+    /// The metrics of a non-CP rank: its aggregates, every other field default.
+    fn metrics_of(a: RankAggregates) -> ForwardPassMetrics {
+        ForwardPassMetrics {
+            scheduled_requests: ScheduledRequestMetrics {
+                num_prefill_requests: a[0],
+                sum_prefill_tokens: a[1],
+                sum_prefill_kv_tokens: a[2],
+                num_decode_requests: a[3],
+                sum_decode_kv_tokens: a[4],
+                ..Default::default()
+            },
             ..Default::default()
-        })
+        }
     }
 
     fn encode_cp_rows(rank: &RankBatch) -> Result<ScheduledRequestMetrics, String> {
@@ -381,18 +382,31 @@ impl AisimPricer {
         let PassMemo { map, scratch } = &mut *memo;
         scratch.clear();
         for rank in ranks {
-            let Ok(m) = Self::encode_rank(rank, self.dispatch, false) else {
+            let Ok(a) = Self::aggregates(rank, self.dispatch) else {
                 drop(memo);
                 return self.price_ms_uncached(ranks);
             };
-            scratch.push(MemoRank::of(&m.scheduled_requests));
+            scratch.push(a);
         }
         if let Some(&ms) = map.get(scratch.as_slice()) {
             return Ok(ms);
         }
-        let key: Box<[MemoRank]> = scratch.as_slice().into();
+        let key: Box<[RankAggregates]> = scratch.as_slice().into();
         drop(memo);
-        let ms = self.price_ms_uncached(ranks)?;
+        // The miss prices the key itself: these are `encode_ranks`'s metrics.
+        let metrics = key
+            .iter()
+            .enumerate()
+            .map(|(i, &a)| {
+                let mut m = Self::metrics_of(a);
+                m.dp_rank = u32::try_from(i).map_err(|_| "rank index overflows u32")?;
+                Ok(m)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let ms = self
+            .engine
+            .forward_pass_time_ms(&metrics)
+            .map_err(|e| e.to_string())?;
         if let Ok(mut memo) = self.memo.lock() {
             if memo.map.len() >= PASS_MEMO_CAPACITY {
                 memo.map.clear();
