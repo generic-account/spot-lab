@@ -321,6 +321,10 @@ impl Driver {
                 }
             }
             for v in &vs {
+                if v.deferred && !hidden {
+                    // A deferred kill in an immediate (mixed-lead) cause: its slot frees now.
+                    self.free_victim_slot(v.loss.instance);
+                }
                 if hidden {
                     self.loss.mask_instance(HiddenInstSnapshot {
                         cause,
@@ -348,6 +352,13 @@ impl Driver {
             });
         }
         self.rt_txn_check_abort();
+    }
+
+    /// Frees an ended instance's CRN slot (deferred kills hold it until their cause is visible).
+    fn free_victim_slot(&mut self, id: InstanceId) {
+        let i = &self.insts[&id];
+        let (pool, ns, slot) = (i.pool().clone(), i.key_ns(), i.phys.slot.slot);
+        self.slots.free(&pool, ns, slot);
     }
 
     /// The runtime half of settling one failed execution: release its installations and
@@ -416,6 +427,8 @@ impl Driver {
         });
         if hidden {
             for &id in &victims {
+                // Spec §3.3 / §7 choice 3: a deferred kill's CRN slot frees at `t_d`.
+                self.free_victim_slot(id);
                 let ev = self.insts[&id].cause_event_id;
                 let at_detect: usize = detected.executions.iter().map(|e| e.failures.len() - e.at_kill).sum();
                 self.event(
