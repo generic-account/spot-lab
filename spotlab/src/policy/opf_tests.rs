@@ -122,6 +122,8 @@ fn standby_promoted_at_the_notice_carries_through_the_loss() {
     assert_eq!(m.slot_targets(), [SlotTarget::PromoteStandby(sb)]);
     assert_eq!(m.replicas[&r].state, ReplicaState::Serving, "the replica serves through the lead");
     assert!(standby_launches(&m).is_empty(), "the victim is still alive");
+    // The noticed replica is superseded once the plan is applied.
+    m.deliver_outcomes(&mut p);
     let new = new_replicas(&m, &[r]);
     m.activate(&mut p, new[0]);
     assert_eq!(m.instance_replicas_of(sb), new);
@@ -315,6 +317,7 @@ fn packed_w1_standby_promotion_binds_k_replicas_on_one_inst() {
     assert_eq!(plans.len(), 3);
     assert!(plans.iter().all(|p| p.replicas.len() == 1 && p.replicas[0].target == ReplicaTarget::New));
     assert_eq!(m.slot_targets(), vec![SlotTarget::PromoteStandby(sb); 3]);
+    m.deliver_outcomes(&mut p);
     m.now = 120.0;
     m.kill(&mut p, inst, &[]);
     assert_eq!(m.plans().len(), 3, "the noticed replicas retire");
@@ -493,6 +496,7 @@ fn spothedge_fallback_noticed_during_prespin_adopts_the_prespin() {
     m.standby_ready(&mut p, r);
     let last = m.plans().last().unwrap().replicas[0].clone();
     assert_eq!((last.target, last.slots), (ReplicaTarget::New, vec![SlotTarget::PromoteStandby(r)]));
+    m.deliver_outcomes(&mut p);
     m.now = 400.0;
     m.kill(&mut p, o, &[]);
     assert_eq!(m.launched().len(), 2, "the fallback and the adopted pre-spin only");
@@ -520,4 +524,73 @@ fn kill_mode_holds_a_drained_replicas_noticed_member_until_its_loss() {
     m.now = 120.0;
     m.kill(&mut p, inst, &[]);
     assert_eq!(launch_targets(&m), [(SPOT, LaunchPurpose::Replacement)]);
+}
+
+/// A standby that died without notice still looks ready until its loss is detected. OPF picks
+/// it at a serving member's notice; the driver rejects the promotion. The noticed replica is
+/// not retired: its member is repaired as if no standby were available (here, at its loss).
+#[test]
+fn rejected_promotion_of_an_undetected_dead_standby_repairs_normally() {
+    let mut m = MockCtx::new();
+    let fleet = m.add_fleet(ROLE, SPOT, 1);
+    let sb = m.add_instance(ROLE, "t1", SPOT, true);
+    let mut p = opf(ReplaceAt::Kill);
+    let (r, inst) = fleet[0];
+    m.hidden_dead.insert(sb);
+    m.notice(&mut p, inst, 120.0);
+    assert_eq!(m.slot_targets(), [SlotTarget::PromoteStandby(sb)]);
+    assert_eq!(m.replicas.len(), 1, "the make-before-break replica was not created");
+    m.deliver_outcomes(&mut p);
+    assert_eq!(m.plans().len(), 1, "kill mode without a usable standby: nothing until the loss");
+    assert!(notes(&m).contains(&PolicyNote::Recovery {
+        victim: inst,
+        phase: RecoveryPhase::Notice,
+        outcome: RecoveryOutcome::Open,
+    }));
+    // The standby's loss is detected: replenished once, like for like.
+    m.now = 30.0;
+    m.hidden_dead.remove(&sb);
+    m.kill(&mut p, sb, &[]);
+    assert_eq!(standby_launches(&m), [(SPOT, true, LaunchPurpose::Standby, true)]);
+    // The noticed member's loss repairs its replica.
+    m.now = 120.0;
+    m.kill(&mut p, inst, &["0/a"]);
+    assert_eq!(m.resubmitted(), ["0/a"]);
+    assert_eq!(launch_targets(&m), [(SPOT, LaunchPurpose::Replacement)]);
+    assert_eq!(m.plans().last().unwrap().replicas[0].target, ReplicaTarget::Existing(key(&m, r)));
+    m.activate(&mut p, r);
+    assert_eq!(m.replicas[&r].state, ReplicaState::Serving);
+    p.assert_no_recovery_bookkeeping();
+}
+
+/// Two members of a width-2 replica die together with on-demand fallback off: one spot launch
+/// is accepted and one refused, so the replica rebuilds on a partial plan. The recovery retry
+/// re-plans its vacant seat (keeping the accepted launch) instead of skipping the replica.
+#[test]
+fn retry_refills_the_vacant_seat_of_a_partially_rebuilt_replica() {
+    let mut m = MockCtx::new();
+    let ms: Vec<InstanceId> = (0..2).map(|_| m.add_instance(ROLE, "t1", SPOT, false)).collect();
+    let r = m.add_replica(LayoutId(0), &ms);
+    let params = OpfParams { od_fallback: false, ..OpfParams::default() };
+    let mut p = OverprovisionFallback::new(false, ReplaceAt::Kill, params);
+    m.launch_script = [None, Some(200.0)].into();
+    m.kill_together(&mut p, &ms, &["0/a"]);
+    assert_eq!(m.launch_attempts(), [(SPOT, true), (SPOT, false)]);
+    let first = m.launched()[0];
+    assert_eq!(m.replicas[&r].state, ReplicaState::Reconfiguring);
+    assert_eq!(m.replicas[&r].slots, [SlotOccupancy::PendingLaunch(first), SlotOccupancy::Vacant]);
+    assert!(notes(&m).contains(&PolicyNote::Recovery {
+        victim: ms[1],
+        phase: RecoveryPhase::Kill,
+        outcome: RecoveryOutcome::Retry { at: 200.0 },
+    }));
+    m.fire_timers(&mut p, 200.0);
+    assert_eq!(m.launch_attempts(), [(SPOT, true), (SPOT, false), (SPOT, true)], "the vacant seat is retried");
+    let last = m.plans().last().unwrap().replicas[0].clone();
+    assert_eq!(last.target, ReplicaTarget::Existing(key(&m, r)));
+    assert_eq!(last.slots[0], SlotTarget::KeepReservation(first), "the accepted launch is kept");
+    assert!(matches!(last.slots[1], SlotTarget::Launch(_)));
+    m.activate(&mut p, r);
+    assert!(m.timers.is_empty());
+    p.assert_no_recovery_bookkeeping();
 }

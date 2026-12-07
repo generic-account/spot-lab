@@ -1005,3 +1005,26 @@ fn opf_simultaneous_fallback_kill_and_prespin_notice() {
         Some((151.0, EndKind::ProviderKill))
     );
 }
+
+/// Review finding (OPF make-before-break onto a hidden-dead standby). The standby 1 dies
+/// without notice at 5 (detected at 65, `detect_s = 60`) and still looks ready; the notice on
+/// the serving instance 0 at 10 picks it. The driver rejects the promotion, so the noticed
+/// replica is not retired: OPF repairs it as with no standby (`replace_at = "notice"`: a
+/// replacement launch at 10), and the standby's detected loss replenishes it at 65.
+#[test]
+fn opf_rejected_promotion_of_hidden_dead_standby_repairs_normally() {
+    let mut f = fixture(
+        vec![ev(1, 5.0, spot_pool(), 1.0), ev(2, 10.0, spot_pool(), 1.0)],
+        vec![(2, 120.0)],
+        ScriptedLaunch::default(),
+    );
+    f.fleet.push(standby(Market::Spot));
+    f.victim = Some(Box::new(FirstSlots(vec![(1, vec![1]), (2, vec![0])])));
+    f.detect_s = 60.0;
+    let (d, p, _) = run_inspected(f, legacy_params());
+    assert_eq!(recovery_rows(&d, 0), [("notice", "promoted", 10.0), ("notice", "launched", 10.0)]);
+    assert_eq!(launch_rows(&d), [(2, 10.0), (3, 65.0)], "the replacement, then one replenishment");
+    assert!(!d.insts[&InstanceId(2)].standby);
+    assert!(d.insts[&InstanceId(3)].standby);
+    p.lock().unwrap().assert_no_recovery_bookkeeping();
+}

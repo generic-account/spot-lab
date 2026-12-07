@@ -7,10 +7,14 @@
 //! width-`W` replica, or the single slot of each of the `k` width-1 replicas packed on it. The
 //! replacement is
 //! * a ready warm standby, promoted into the slot(s) (`SlotTarget::PromoteStandby`; the other
-//!   packed replicas keep a reservation on it), at the notice or at the loss;
+//!   packed replicas keep a reservation on it), at the notice or at the loss. A serving replica
+//!   replaced make-before-break is superseded only once the plan is applied (`on_action`); a
+//!   rejected promotion (a standby that died before its loss was detected) reopens its victims,
+//!   which are repaired as if no standby were available;
 //! * otherwise, at the loss (or at the notice with `replace_at = "notice"`), a launch of the
 //!   victim's lineage market; a refused spot launch falls back to on-demand (`od_fallback`), and
-//!   a launch refused in every allowed market is retried at the earliest `until`.
+//!   a launch refused in every allowed market is retried at the earliest `until` (also for a
+//!   slot of a replica already rebuilding on its other, accepted launches).
 //!
 //! A replica that loses one member keeps its surviving members (`SlotTarget::Use`): capacity is
 //! counted in replicas and member slots, never whole instances. A noticed member of a replica
@@ -33,7 +37,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::api::{
-    Ctx, Cutover, ExecutionKey, InstanceId, LaunchPurpose, LaunchRequest, LifecycleState, Market,
+    ActionId, ActionOutcome, Ctx, Cutover, ExecutionKey, InstanceId, LaunchPurpose, LaunchRequest, LifecycleState, Market,
     NoteReason, Plan, PlanScope, PolicyNote, ProbeDeferrals, RebalanceTransition, RecoveryOutcome,
     RecoveryPhase, RecoveryPolicy, ReplicaId, ReplicaLost, ReplicaPlan, ReplicaState,
     ReplicaTarget, ReplicaView, Role, SlotOccupancy, SlotTarget, Time,
@@ -123,6 +127,17 @@ enum Pick {
     Target(SlotTarget),
     /// Waits for a launch made earlier in this round for the same victim (packed replicas).
     Pending,
+}
+
+/// An issued plan whose outcome OPF waits for: a make-before-break plan (`new`) supersedes
+/// `replica` only once applied, and a rejected promotion of `standbys` is undone and the
+/// slots repaired as if no standby were available (a standby that died undetected still looks
+/// ready through the controller view).
+struct Staged {
+    replica: ReplicaId,
+    new: bool,
+    standbys: Vec<InstanceId>,
+    mode: Mode,
 }
 
 /// Per plan round: standbys promoted and victims launched for, so packed replicas share them.
@@ -217,6 +232,10 @@ pub struct OverprovisionFallback {
     /// Serving replicas replaced make-before-break by a promoted standby: they drain and
     /// retire, and are never repaired.
     superseded: BTreeSet<ReplicaId>,
+    /// Plans awaiting their `on_action` outcome.
+    staged: BTreeMap<ActionId, Staged>,
+    /// Standbys whose promotion was rejected: never picked again (until their loss).
+    refused: BTreeSet<InstanceId>,
     targets: BTreeMap<Role, u32>,
     deferrals: BTreeMap<Role, ProbeDeferrals>,
     timers: TagAlloc<Timer>,
@@ -239,6 +258,8 @@ impl OverprovisionFallback {
             dead: BTreeSet::new(),
             retrying: BTreeSet::new(),
             superseded: BTreeSet::new(),
+            staged: BTreeMap::new(),
+            refused: BTreeSet::new(),
             targets: BTreeMap::new(),
             deferrals: BTreeMap::new(),
             timers: TagAlloc::new(),
@@ -324,6 +345,7 @@ impl OverprovisionFallback {
                     && s.slot.key_ns.role() == role
                     && s.slot.pool.instance_type == instance_type
                     && !self.owner.contains_key(&s.id)
+                    && !self.refused.contains(&s.id)
                     && !round.promoting.contains(&s.id)
                     && !self.is_successor(s.id)
             })
@@ -531,14 +553,19 @@ impl OverprovisionFallback {
             // One plan per replica (a single-scope plan names exactly one).
             let mut plans: Vec<(Plan, Vec<(usize, Subject)>, ReplicaId)> = Vec::new();
             for &key in &keys {
-                if self.superseded.contains(&key.replica) {
+                if self.superseded.contains(&key.replica)
+                    || self.staged.values().any(|s| s.new && s.replica == key.replica)
+                {
                     continue;
                 }
                 let Some(view) = ctx.replica(key.replica) else { continue };
                 // Serving (staged at a notice) or orphaned (awaiting repair); a replica being
                 // rebuilt already has its plan, unless this call made it (an on-demand
-                // follow-up for a refused spot slot).
-                let rebuilding = view.state == ReplicaState::Reconfiguring && !last.contains_key(&key.replica);
+                // follow-up for a refused spot slot) or this is the retry of a slot its plan
+                // left vacant (a refused launch of a partially filled replica).
+                let rebuilding = view.state == ReplicaState::Reconfiguring
+                    && !last.contains_key(&key.replica)
+                    && !self.retries_vacant_seat(&view, mode);
                 if view.key != key || rebuilding {
                     continue;
                 }
@@ -588,10 +615,22 @@ impl OverprovisionFallback {
             let mut issued = false;
             for (plan, subj, replica) in plans {
                 let new = plan.replicas[0].target == ReplicaTarget::New;
+                let standbys: Vec<InstanceId> = plan.replicas[0]
+                    .slots
+                    .iter()
+                    .filter_map(|t| match t {
+                        SlotTarget::PromoteStandby(s) => Some(*s),
+                        SlotTarget::KeepReservation(s) if round.promoting.contains(s) => Some(*s),
+                        _ => None,
+                    })
+                    .collect();
                 let Ok(ticket) = ctx.reconfigure(plan.clone()) else { continue };
                 issued = true;
+                if new || !standbys.is_empty() {
+                    self.staged.insert(ticket.id, Staged { replica, new, standbys, mode });
+                }
                 if new {
-                    self.supersede(replica);
+                    // Superseded once applied (`on_action`); skipped by later rounds meanwhile.
                     continue;
                 }
                 let mut eff: Vec<SlotTarget> = plan.replicas[0]
@@ -610,6 +649,61 @@ impl OverprovisionFallback {
             }
             if !issued {
                 break;
+            }
+        }
+    }
+
+    /// The recovery timer of the victim that a vacant slot of `view` waits for: the retry
+    /// re-plans that slot even though the replica is already being rebuilt (its other slots
+    /// were filled by the plan whose launch for this one was refused).
+    fn retries_vacant_seat(&self, view: &ReplicaView, mode: Mode) -> bool {
+        let Mode::Retry(x) = mode else { return false };
+        view.slots.iter().enumerate().any(|(i, s)| {
+            *s == SlotOccupancy::Vacant && self.seats.get(&(view.key.replica, i)).is_some_and(|v| self.chase(*v) == x)
+        })
+    }
+
+    /// A staged promotion was rejected (the standby is not available, e.g. it died before its
+    /// loss was detected): the victims it was to replace are open again and their slots are
+    /// repaired as if no standby were available. The noticed replica is not superseded.
+    fn promotion_rejected(&mut self, ctx: &mut dyn Ctx, st: Staged) {
+        let mut victims = Vec::new();
+        for &sb in &st.standbys {
+            self.refused.insert(sb);
+            let mine: Vec<InstanceId> = self
+                .obligations
+                .iter()
+                .filter(|(_, o)| o.state == State::Promoted { sb })
+                .map(|(x, _)| *x)
+                .collect();
+            for &x in &mine {
+                self.obligations.get_mut(&x).unwrap().state = State::Open;
+            }
+            // A dead victim's promotion already replenished the standby: its own loss must not
+            // replenish it again.
+            if mine.iter().any(|&x| self.obligations[&x].dead || !noticed_alive(ctx, x)) {
+                self.dismissed.insert(sb);
+            }
+            victims.extend(mine);
+        }
+        if victims.is_empty() {
+            return;
+        }
+        let mut keys: Vec<ExecutionKey> = victims.iter().flat_map(|&x| self.related_keys(ctx, x)).collect();
+        keys.extend(ctx.replica(st.replica).map(|v| v.key));
+        // A notice-time plan is redone at the notice while the noticed victim is alive, else
+        // as at a loss.
+        let mode = match st.mode {
+            Mode::Notice(s) if noticed_alive(ctx, s) => st.mode,
+            Mode::Notice(_) => Mode::Loss,
+            m => m,
+        };
+        self.plan(ctx, &keys, mode, &[]);
+        if matches!(mode, Mode::Notice(_)) {
+            for x in victims {
+                if self.obligations.get(&x).is_some_and(|o| o.state == State::Open) {
+                    recovery(ctx, x, RecoveryPhase::Notice, RecoveryOutcome::Open);
+                }
             }
         }
     }
@@ -687,6 +781,7 @@ impl OverprovisionFallback {
     /// executions to plan (those a lost successor was to fill).
     fn victim_lost(&mut self, ctx: &mut dyn Ctx, x: InstanceId, unassigned: bool, retired: bool) -> Vec<ExecutionKey> {
         self.noticed.remove(&x);
+        self.refused.remove(&x);
         if self.dismissed.remove(&x) {
             self.lineage.remove(&x);
             return Vec::new();
@@ -1020,6 +1115,18 @@ impl RecoveryPolicy for OverprovisionFallback {
         let keys = self.related_keys(ctx, s);
         if !keys.is_empty() {
             self.plan(ctx, &keys, Mode::Loss, &[]);
+        }
+    }
+
+    fn on_action(&mut self, ctx: &mut dyn Ctx, id: ActionId, outcome: &ActionOutcome) {
+        let Some(st) = self.staged.remove(&id) else { return };
+        match outcome {
+            ActionOutcome::Applied { .. } => {
+                if st.new {
+                    self.supersede(st.replica);
+                }
+            }
+            ActionOutcome::Rejected(_) => self.promotion_rejected(ctx, st),
         }
     }
 
