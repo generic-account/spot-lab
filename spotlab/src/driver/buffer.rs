@@ -89,6 +89,9 @@ pub struct LReq {
     pub stall_count: u32,
     /// Current T_gap deadline (key in [`Buffer::gap`]).
     pub gap_deadline: Option<Time>,
+    /// Pending T_abandon deadline (key in [`Buffer::abandon`]); dropped when the request is
+    /// final, so a resolved request schedules no wake-up.
+    pub abandon_deadline: Option<Time>,
     /// `cancel_request` was deferred to a pass boundary; cleared by `StepOutcome.cancelled`.
     pub cancel_pending: bool,
     /// Delivered output tokens: completions plus `FailedRequest.request.num_output_tokens`.
@@ -272,7 +275,7 @@ impl Buffer {
         }
         let i = self.reqs.len();
         self.seq += 1;
-        let lr = LReq {
+        let mut lr = LReq {
             id: r.id.clone(),
             unit: r.unit.clone(),
             thread: r.thread.clone(),
@@ -296,6 +299,7 @@ impl Buffer {
             max_gap: 0.0,
             stall_count: 0,
             gap_deadline: None,
+            abandon_deadline: None,
             cancel_pending: false,
             delivered: 0,
             cached_per_attempt: Vec::new(),
@@ -313,7 +317,9 @@ impl Buffer {
         self.by_unit.entry(lr.unit.clone()).or_default().push(i);
         self.pending.insert((OrdF64(due), self.seq), i);
         if t_abandon.is_finite() {
-            self.abandon.insert((OrdF64(lr.release_t + t_abandon), i), ());
+            let dl = lr.release_t + t_abandon;
+            self.abandon.insert((OrdF64(dl), i), ());
+            lr.abandon_deadline = Some(dl);
         }
         self.reqs.push(lr);
         Ok(i)
@@ -377,6 +383,14 @@ impl Buffer {
         }
         if t_gap.is_finite() {
             self.set_gap_deadline(i, Some(t + t_gap));
+        }
+    }
+
+    /// Drops request `i`'s T_abandon check (it is final: the check would be a no-op, and a far
+    /// deadline would otherwise keep the clock running after the work has drained).
+    pub fn clear_abandon(&mut self, i: usize) {
+        if let Some(dl) = self.reqs[i].abandon_deadline.take() {
+            self.abandon.remove(&(OrdF64(dl), i));
         }
     }
 
