@@ -3040,7 +3040,6 @@ fn visible_max_output_is_the_engine_cap() {
 #[path = "tests_r3.rs"]
 mod r3;
 
-#[cfg(any())]
 #[path = "tests_r4.rs"]
 mod r4;
 
