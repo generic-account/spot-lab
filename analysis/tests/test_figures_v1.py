@@ -81,6 +81,23 @@ def test_aligned_capacity_cost_and_recovery(frames):
     assert replacement.loc["ready_join", "t_s"] - replacement.loc["launch", "t_s"] == 20
 
 
+def test_aligned_carries_the_frozen_tail_to_the_window_end():
+    # A drained run: Δ = 10 rows to 50, then one frozen row [50, 400). Anchor at 40.
+    t_lo = [0, 10, 20, 30, 40, 50]
+    t_hi = [10, 20, 30, 40, 50, 400]
+    rows = pd.DataFrame({"grid": "role", "t_lo": t_lo, "t_hi": t_hi, "replicas_serving": [2, 2, 2, 2, 1, 3],
+                         "event_t": 40.0})
+    rows["t_rel"] = rows["t_lo"] - 40.0
+    out = explore._carry_last_level(rows, (-300, 900))
+    tail = out.loc[out["carried"]]
+    assert len(tail) == 1
+    assert tail.iloc[0]["t_rel"] == 360 and tail.iloc[0]["replicas_serving"] == 3
+    assert tail.iloc[0]["t_lo"] == tail.iloc[0]["t_hi"] == 400
+    # Clipped to the window's end.
+    out = explore._carry_last_level(rows, (-300, 100))
+    assert out.loc[out["carried"], "t_rel"].tolist() == [100]
+
+
 def test_report_envelope_selects_before_heldout():
     data = pd.DataFrame([
         dict(candidate_id=c, rep=rep, split=split, cost=cost, status="ok", mode="long_horizon",
