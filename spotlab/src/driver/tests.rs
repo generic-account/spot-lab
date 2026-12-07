@@ -3281,23 +3281,23 @@ fn packed_w1_standby_promotion_binds_k_replicas_on_one_inst() {
 /// detection window is omitted from that loss's replay list at t_d.
 #[test]
 fn tie_timeout_while_held_for_detection() {
-    // Round robin: requests 0, 2, 4 land on instance 0 (killed at 2, detected at 7). 0 and 2
-    // (released at ~0, still decoding at 2) abandon at ~4, inside the window; 4 arrives at the
-    // dead worker in the window (3.5) and abandons at 7.5, after the detection.
+    // Round robin: requests 0, 2, 4 land on instance 0 (killed at 0.5, detected at 5.5). 0 and
+    // 2 (released at ~0, still decoding at 0.5) abandon at ~2, inside the window; 4 arrives at
+    // the dead worker in the window (4.0) and abandons at 6.0, after the detection.
     let f = Fx {
-        reqs: vec![(0.0, 64, 8000), (0.01, 64, 8000), (0.02, 64, 8000), (0.03, 64, 8000), (3.5, 64, 8000), (3.51, 64, 8000)],
-        events: vec![ev(1, 2.0, spot_pool(), 1.0)],
+        reqs: vec![(0.0, 64, 8000), (0.01, 64, 8000), (0.02, 64, 8000), (0.03, 64, 8000), (4.0, 64, 8000), (4.01, 64, 8000)],
+        events: vec![ev(1, 0.5, spot_pool(), 1.0)],
         notice: Some(Arc::new(LeadZero)),
         fleet: vec![active(Market::Spot), active(Market::OnDemand)],
         detect_s: 5.0,
-        t_abandon: 4.0,
+        t_abandon: 2.0,
         ..Fx::default()
     };
     let (pol, _, calls) = recorded(drain(), false);
     let d = driver(f, pol).run().unwrap().driver;
     let l = losts(&calls);
     let (t, lost) = l.iter().find(|(_, x)| x.failed_execution.is_some_and(|k| k.replica.0 == 0)).unwrap();
-    assert_eq!(*t, 7.0);
+    assert_eq!(*t, 5.5);
     let status = |id: &str| d.requests().iter().find(|r| r.id.0 == id).unwrap().status;
     assert_eq!(status("0/00000000"), Status::TimedOut);
     assert_eq!(status("0/00000002"), Status::TimedOut);
