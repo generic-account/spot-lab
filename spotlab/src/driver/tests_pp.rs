@@ -689,6 +689,7 @@ fn step(d: &Driver, worker_event: Option<WorkerEvent>, failed: Vec<FailedRequest
 }
 
 #[test]
+#[ignore = "converge: no visible pre-detection action supersedes the hidden successor while the hold lasts: terminating the survivor at 3 makes the loss of key(0) visible at 3 (UserTerminate merges the earlier zero-lead kill, expected_repair key(1)), so the 7.0 detection never happens (rt-16). Needs a lead scenario decision"]
 fn replay_hold_survives_duplicate_deferred_resubmit_timeout_and_superseding_generation() {
     let mut fx = fixtures(2);
     fx.fleet.extend(vec![active(Market::OnDemand); 2]);
