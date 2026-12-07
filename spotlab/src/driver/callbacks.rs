@@ -30,14 +30,24 @@ impl Driver {
             .map(|m| m.instance)
             .filter(|id| self.insts[id].noticed.is_some())
             .min_by(|a, b| self.insts[a].noticed.unwrap().1.total_cmp(&self.insts[b].noticed.unwrap().1));
+        self.tr(|| format!("on_replica_drained:{}", successor.replica.0));
         self.dispatch(subject, |policy, ctx| policy.on_replica_drained(ctx, successor))
     }
 
     /// Positive-lead notices (Phase 5b): one `on_member_notice` per execution with a member
     /// slot on the instance, in `ReplicaId` order (`None` for an unassigned standby).
     pub(super) fn dispatch_notice(&mut self, id: InstanceId, deadline: Time) -> Result<(), String> {
-        let keys: Vec<ExecutionKey> =
-            self.rt_replicas_on(id).into_iter().map(|r| self.rt.replicas[r.0].key()).collect();
+        // The policy's view (spec §3.3): a hidden-dead execution shows its pre-kill key.
+        let role = self.insts[&id].role;
+        let reals: Vec<_> = (0..self.rt.replicas.len())
+            .filter(|&i| self.rt.replicas[i].role == role)
+            .filter_map(|i| self.rt_replica_view(spotlab_core::ReplicaId(i)))
+            .collect();
+        let keys: Vec<ExecutionKey> = super::view::ControllerView::new(&self.loss)
+            .instance_replicas(id, reals)
+            .into_iter()
+            .map(|v| v.key)
+            .collect();
         self.tr(|| format!("on_notice:{}", id.0));
         if keys.is_empty() {
             return self.dispatch(Some(id), |p, c| p.on_member_notice(c, None, id, deadline));

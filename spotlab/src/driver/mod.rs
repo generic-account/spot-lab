@@ -983,6 +983,8 @@ impl Driver {
     pub fn run(mut self) -> Result<RunOutput, String> {
         // Livelock guard: external steps at one time without the clock advancing.
         let (mut last_tx, mut same_t) = (f64::NEG_INFINITY, 0u64);
+        // Second guard: loop iterations of any kind (engine or external) at one time.
+        let (mut last_any, mut same_any) = (f64::NEG_INFINITY, 0u64);
         loop {
             let t_ext = self.next_external();
             // PP starts are released by the external phase after tie-time
@@ -995,6 +997,14 @@ impl Driver {
             };
             if self.should_stop(t_next) {
                 break;
+            }
+            if t_next == last_any {
+                same_any += 1;
+                if same_any > 2_000_000 {
+                    return Err(format!("driver: {same_any} steps at one time; {}", self.livelock_report(t_next)));
+                }
+            } else {
+                (last_any, same_any) = (t_next, 0);
             }
             // Run outputs v1: sample the state on [now, t_next) and close series boundaries
             // ≤ t_next (read-only; observe.rs).

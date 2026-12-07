@@ -563,7 +563,16 @@ impl Driver {
                 }
                 // v3 `WhenStopped` plans on a serving replica are staged (its seats reserved,
                 // authorized when it stops), as for a draining one; legacy PP plans conflict.
-                if r.authorized || (r.state == ReplicaState::Serving && !r.draining && !v3) {
+                // A v3 plan may fill the vacant slots of a replica being built (a standby
+                // assignment): its reservations are kept as they are.
+                let fills = v3
+                    && r.layout == target.layout
+                    && r.slots.iter().zip(&target.slots).all(|(s, t)| match (s.occupant, t) {
+                        (Some(o), SlotTarget::KeepReservation(id) | SlotTarget::Use(id)) => o == *id,
+                        (Some(_), _) => false,
+                        (None, _) => s.launch_req.is_none(),
+                    });
+                if (r.authorized && !fills) || (r.state == ReplicaState::Serving && !r.draining && !v3) {
                     return Err(Conflict);
                 }
                 if r.layout != target.layout {
@@ -577,14 +586,18 @@ impl Driver {
         // keep the replica's market.
         let mut market = if v3 { None } else { existing.map(|(_, r)| r.market) };
         let mut used = BTreeSet::new();
+        // A v3 plan for a stopped replica decides every slot: a survivor's reservation carried
+        // over from the stop (`rt_settle_loss`) yields to a launch, a promotion or a vacancy.
+        let overridable = v3 && existing.is_some_and(|(_, r)| r.state == ReplicaState::Orphaned);
         for (slot, target) in target.slots.iter().enumerate() {
             let prior = existing.and_then(|(_, r)| r.slots[slot].occupant);
+            let blocking = prior.filter(|_| !overridable);
             let current = existing.and_then(|(_, r)| {
                 (r.state == ReplicaState::Serving).then(|| r.members.get(slot)).flatten().map(|m| m.instance)
             });
             let wanted_market = match target {
                 SlotTarget::Vacant => {
-                    if prior.is_some() {
+                    if blocking.is_some() {
                         return Err(Conflict);
                     }
                     continue;
@@ -597,7 +610,7 @@ impl Driver {
                     {
                         return Err(InvalidPlan);
                     }
-                    if prior.is_some() || current.is_some_and(|id| self.rt_available(id)) {
+                    if blocking.is_some() || current.is_some_and(|id| self.rt_available(id)) {
                         return Err(Conflict);
                     }
                     launch.market
@@ -612,7 +625,7 @@ impl Driver {
                         .filter(|i| i.standby || i.promote_applied_s.is_some())
                         .ok_or(UnavailableTarget)?;
                     if !used.insert(*id)
-                        || prior.is_some()
+                        || blocking.is_some()
                         || current.is_some_and(|old| self.rt_available(old))
                         || self.rt_free_seats(*id, existing.map(|(k, _)| k), width) == 0
                     {
@@ -658,8 +671,11 @@ impl Driver {
                         return Err(Conflict);
                     }
                     if let Some(owner) = self.rt.owner(*id) {
+                        // Installed for this execution: its attached member, or the slot's own
+                        // occupant while it is being built.
                         if !existing.is_some_and(|(key, r)| {
-                            owner == key && r.members.get(slot).is_some_and(|m| m.instance == *id)
+                            owner == key
+                                && (r.members.get(slot).is_some_and(|m| m.instance == *id) || prior == Some(*id))
                         }) {
                             return Err(Conflict);
                         }
@@ -852,6 +868,17 @@ impl Driver {
             r.layout = target.layout;
             for id in old.iter().filter_map(|s| s.occupant) {
                 self.rt_unreserve(id, |m| m.execution == key);
+            }
+        }
+        if v3 && stopped {
+            for (slot, t) in target.slots.iter().enumerate() {
+                let occ = self.replica(key).slots[slot].occupant;
+                let kept = matches!(t, SlotTarget::KeepReservation(id) | SlotTarget::Use(id) if Some(*id) == occ);
+                if let (Some(id), false) = (occ, kept) {
+                    let member = MemberKey { execution: key, slot };
+                    self.rt_unreserve(id, |m| *m == member);
+                    self.replica_mut(key).slots[slot].occupant = None;
+                }
             }
         }
         for (slot, target) in target.slots.into_iter().enumerate() {
@@ -1730,7 +1757,10 @@ impl Driver {
             if !inst.alive() {
                 continue;
             }
-            if inst.standby {
+            // A standby promoted into a build that never served waits as a standby again (its
+            // promotion stands: it stays reserved for the successor, or may be assigned anew).
+            let unserved = inst.launched_standby && inst.promoted_s.is_none() && !was_serving;
+            if inst.standby || unserved {
                 if inst.noticed.is_none() {
                     inst.set_state(self.now, LifecycleState::Standby);
                 }

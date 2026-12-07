@@ -13,7 +13,15 @@ use spotlab_core::{
 
 use std::collections::BTreeMap;
 
-use spotlab_core::ReplicaPlan;
+use spotlab_core::{ReplicaPlan, ReplicaState, SlotOccupancy};
+
+fn occupant_of(s: &SlotOccupancy) -> Option<InstanceId> {
+    match s {
+        SlotOccupancy::Attached(m) => Some(m.instance),
+        SlotOccupancy::PendingLaunch(id) => Some(*id),
+        SlotOccupancy::Vacant => None,
+    }
+}
 
 use super::super::view::ControllerView;
 use super::{Action, DriverCtx, LaunchAction};
@@ -92,8 +100,35 @@ impl DriverCtx<'_> {
         Some(v)
     }
 
+    /// The real view of `id`, with a plan of this callback for the stopped replica already in
+    /// its slots (spec §2(f): the plan applies at once; a staged plan waits for the stop).
     fn real_replica(&self, id: ReplicaId) -> Option<ReplicaView> {
-        self.d.rt_replica_view(id)
+        let mut v = self.d.rt_replica_view(id)?;
+        if v.state == ReplicaState::Serving {
+            return Some(v);
+        }
+        let queued = self.actions.iter().rev().find_map(|a| match a {
+            Action::Reconfigure(_, p, ls) => match p.replicas.as_slice() {
+                [r] if r.target == ReplicaTarget::Existing(v.key) && r.slots.len() == v.slots.len() => Some((r, ls)),
+                _ => None,
+            },
+            _ => None,
+        });
+        if let Some((rp, launches)) = queued {
+            for (slot, t) in rp.slots.iter().enumerate() {
+                v.slots[slot] = match t {
+                    SlotTarget::Vacant => SlotOccupancy::Vacant,
+                    SlotTarget::KeepReservation(x) | SlotTarget::Use(x) if occupant_of(&v.slots[slot]) == Some(*x) => continue,
+                    SlotTarget::KeepReservation(x) | SlotTarget::Use(x) | SlotTarget::PromoteStandby(x) => SlotOccupancy::PendingLaunch(*x),
+                    SlotTarget::Launch(_) => launches
+                        .iter()
+                        .find(|l| l.replica == 0 && l.slot == slot)
+                        .and_then(|l| l.launch.as_ref())
+                        .map_or(SlotOccupancy::Vacant, |l| SlotOccupancy::PendingLaunch(l.id)),
+                };
+            }
+        }
+        Some(v)
     }
 
     fn visible_replica(&self, id: ReplicaId) -> Option<ReplicaView> {
@@ -313,7 +348,8 @@ impl spotlab_core::Ctx for DriverCtx<'_> {
         // A later plan of this callback for the same replica supersedes an earlier one not yet
         // applied (e.g. an on-demand follow-up for a refused spot slot): the earlier plan's
         // launches the new one keeps a reservation on carry over, the rest are freed, and the
-        // earlier plan's ticket gets the new plan's outcome.
+        // earlier plan's ticket gets the new plan's outcome. An identical plan supersedes
+        // nothing: it competes, and the second is rejected as stale when applied.
         let mut carried: BTreeMap<(usize, usize), LaunchAction> = BTreeMap::new();
         let mut superseded = None;
         if let [ReplicaPlan { target: ReplicaTarget::Existing(key), .. }] = plan.replicas.as_slice() {
@@ -322,6 +358,7 @@ impl spotlab_core::Ctx for DriverCtx<'_> {
                 matches!(a, Action::Reconfigure(_, p, _)
                     if matches!(p.replicas.as_slice(), [r] if r.target == ReplicaTarget::Existing(key)))
             });
+            let earlier = earlier.filter(|&pos| !matches!(&self.actions[pos], Action::Reconfigure(_, p, _) if *p == plan));
             if let Some(pos) = earlier {
                 let Action::Reconfigure(old_id, _, old_launches) = self.actions.remove(pos) else { unreachable!() };
                 let mut old: BTreeMap<InstanceId, LaunchAction> =
