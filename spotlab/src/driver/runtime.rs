@@ -699,7 +699,27 @@ impl Driver {
         for target in &plan.replicas[0].slots {
             match target {
                 SlotTarget::Vacant => {}
-                SlotTarget::KeepReservation(_) | SlotTarget::PromoteStandby(_) => return Err(InvalidPlan),
+                SlotTarget::KeepReservation(id) | SlotTarget::PromoteStandby(id) => {
+                    // A booted standby promoted into the new layout, or an instance already
+                    // reserved for this execution (its replacement), kept.
+                    let promote = matches!(target, SlotTarget::PromoteStandby(_));
+                    let inst = self
+                        .insts
+                        .get(id)
+                        .filter(|i| i.role == plan.role && self.rt_available(*id))
+                        .filter(|i| if promote { i.standby && i.booted } else { !i.standby })
+                        .ok_or(UnavailableTarget)?;
+                    if inst.phys.market != r.market {
+                        return Err(InvalidPlan);
+                    }
+                    if !used.insert(*id) || self.rt.member_to_execs.get(id).is_some_and(|e| e.iter().any(|k| *k != key)) {
+                        return Err(Conflict);
+                    }
+                    let reserved = self.rt.reserved(*id);
+                    if reserved.iter().any(|res| res.execution != key) || (!promote && reserved.is_empty()) {
+                        return Err(Conflict);
+                    }
+                }
                 SlotTarget::Launch(launch) => {
                     if launch.role != plan.role
                         || launch.instance_type != instance_type
