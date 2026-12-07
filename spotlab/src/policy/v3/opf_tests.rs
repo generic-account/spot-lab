@@ -133,6 +133,7 @@ fn standby_promoted_at_the_notice_carries_through_the_loss() {
     assert_eq!(m.plans().len(), 1);
     assert_eq!(standby_launches(&m).len(), 1, "exactly one replenishment");
     assert!(launch_targets(&m).is_empty());
+    p.assert_no_recovery_bookkeeping();
 }
 
 /// Replicas the policy created (not among `old`).
@@ -324,6 +325,7 @@ fn packed_w1_standby_promotion_binds_k_replicas_on_one_inst() {
         m.activate(&mut p, *r);
     }
     assert_eq!(m.instance_replicas_of(sb), new);
+    p.assert_no_recovery_bookkeeping();
 }
 
 #[test]

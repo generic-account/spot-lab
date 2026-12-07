@@ -249,6 +249,19 @@ impl OverprovisionFallback {
         }
     }
 
+    /// No recovery is pending: no open, retrying or promoted obligation, no vacant seat awaiting
+    /// a victim's replacement, no replica retry, no pre-spin owned or dismissed, no rebalance
+    /// cutover in flight (as the legacy policy's check, plus the v3 replica state).
+    #[cfg(test)]
+    pub(crate) fn assert_no_recovery_bookkeeping(&self) {
+        assert!(self.obligations.is_empty(), "obligations: {:?}", self.obligations.keys().collect::<Vec<_>>());
+        assert!(self.dismissed.is_empty(), "dismissed: {:?}", self.dismissed);
+        assert!(self.owner.is_empty(), "owned pre-spins: {:?}", self.owner);
+        assert!(self.seats.is_empty(), "seats: {:?}", self.seats);
+        assert!(self.swap.is_empty(), "swaps: {:?}", self.swap);
+        assert!(self.retrying.is_empty(), "replica retries: {:?}", self.retrying);
+    }
+
     fn spothedge(&self) -> bool {
         self.params.rebalance == Rebalance::Spothedge
     }
@@ -682,7 +695,7 @@ impl OverprovisionFallback {
 
     /// A lost instance, once (a packed instance is reported once per replica). Returns other
     /// executions to plan (those a lost successor was to fill).
-    fn victim_lost(&mut self, ctx: &mut dyn Ctx, x: InstanceId, unassigned: bool) -> Vec<ExecutionKey> {
+    fn victim_lost(&mut self, ctx: &mut dyn Ctx, x: InstanceId, unassigned: bool, retired: bool) -> Vec<ExecutionKey> {
         self.noticed.remove(&x);
         if self.dismissed.remove(&x) {
             self.lineage.remove(&x);
@@ -713,11 +726,18 @@ impl OverprovisionFallback {
         if matches!(ob.state, State::Promoted { .. }) {
             self.replenish_standby(ctx, ob.role, ob.instance_type.clone());
         }
-        if !unassigned {
+        if !unassigned && !retired {
             return Vec::new();
         }
         let mut keys = self.related_keys(ctx, x);
         keys.retain(|k| !self.superseded.contains(&k.replica));
+        if !unassigned {
+            // The loss of a retired (superseded) replica's member: nothing left to repair.
+            if keys.is_empty() && !matches!(ob.state, State::Retry { .. }) {
+                self.obligations.remove(&x);
+            }
+            return Vec::new();
+        }
         if keys.is_empty() && !matches!(ob.state, State::Retry { .. }) {
             self.obligations.remove(&x);
         }
@@ -953,10 +973,11 @@ impl RecoveryPolicy for OverprovisionFallback {
         resubmit_lost(ctx, lost);
         let fresh = victims(lost);
         let unassigned = lost.failed_execution.is_none();
+        let retired = lost.failed_execution.is_some_and(|k| self.superseded.contains(&k.replica));
         let mut keys = Vec::new();
         for &x in &fresh {
             if self.dead.insert(x) {
-                keys.extend(self.victim_lost(ctx, x, unassigned));
+                keys.extend(self.victim_lost(ctx, x, unassigned, retired));
             }
         }
         keys.extend(lost.expected_repair);
