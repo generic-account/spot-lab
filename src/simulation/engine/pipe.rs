@@ -661,6 +661,16 @@ impl Engine {
             .any(|p| p.live().any(|w| w.pipe.as_ref().is_some_and(|pp| pp.in_flight() > 0)))
     }
 
+    /// Whether a live stage-timed (`Timeline::Stages`) replica has a batch in flight: the run-end
+    /// hold for cancelled work still crossing stages (pp.md §3.3 A5). A one-stage pass has no
+    /// hops to finish, so `P = 1` pools never hold the run.
+    pub fn has_stage_batches_in_flight(&self) -> bool {
+        self.topology.pools.iter().any(|p| {
+            (p.spec.pp_timing.is_some() || p.spec.pp_variants.iter().any(|v| v.timing.is_some()))
+                && p.live().any(|w| w.pipe.as_ref().is_some_and(|pp| pp.is_stages() && pp.in_flight() > 0))
+        })
+    }
+
     /// Execute one settled [`StartIntent`] at the current time (no heap round-trip). `Ok(None)`
     /// when no start is pending; otherwise `Some(outcome)`, possibly empty.
     pub fn flush_next_start(&mut self) -> Result<Option<StepOutcome>, String> {

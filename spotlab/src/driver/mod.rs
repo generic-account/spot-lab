@@ -940,8 +940,10 @@ impl Driver {
         }
         let base = self.tail_end();
         // SPOTLAB: PP package 3. A cancelled request's batches still occupy compute and hops
-        // (pp.md §3.3 A5): run their stage events to retirement first.
-        let pp_busy = self.engine.has_batches_in_flight();
+        // (pp.md §3.3 A5): run their stage events to retirement first. Only stage-timed
+        // (`P >= 2`) batches hold the run: at `P = 1` a batch is always in flight while work
+        // remains, so the hold would run every open-loop run to the end of its trace.
+        let pp_busy = self.engine.has_stage_batches_in_flight();
         match self.workload {
             Workload::Sessions(_) => t_next > base.max(p.t_end + p.t_sess_max) && !pp_busy,
             Workload::Open(_) => {
