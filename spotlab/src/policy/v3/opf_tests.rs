@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use super::api::{
     ExecutionKey, InstanceId, LaunchPurpose, LayoutId, Market, NoteReason, PolicyNote,
     RebalanceTransition, RecoveryOutcome, RecoveryPhase, RecoveryPolicy, ReplicaId, ReplicaState,
-    ReplicaTarget, Role, SlotTarget,
+    ReplicaTarget, Role, SlotOccupancy, SlotTarget,
 };
 use super::{build_v3, OverprovisionFallback};
 use crate::driver::doubles::{Act, MockCtx};
@@ -501,4 +501,23 @@ fn spothedge_fallback_noticed_during_prespin_adopts_the_prespin() {
     m.activate(&mut p, new[0]);
     assert_eq!(m.instance_replicas_of(r), new);
     assert_ne!(m.replicas[&r0].state, ReplicaState::Serving, "r0 retired");
+}
+
+/// `replace_at = "kill"`: a replica that drains during its member's notice lead is not repaired
+/// at the drain; the noticed member (still attached, as the driver shows it) is replaced at its
+/// loss.
+#[test]
+fn kill_mode_holds_a_drained_replicas_noticed_member_until_its_loss() {
+    let mut m = MockCtx::new();
+    let fleet = m.add_fleet(ROLE, SPOT, 1);
+    let mut p = opf(ReplaceAt::Kill);
+    let (r, inst) = fleet[0];
+    m.notice(&mut p, inst, 120.0);
+    m.now = 10.0;
+    m.drained(&mut p, r);
+    assert!(matches!(m.replicas[&r].slots[0], SlotOccupancy::Attached(_)), "{:?}", m.replicas[&r]);
+    assert!(launch_targets(&m).is_empty(), "held until the loss: {:?}", m.plans());
+    m.now = 120.0;
+    m.kill(&mut p, inst, &[]);
+    assert_eq!(launch_targets(&m), [(SPOT, LaunchPurpose::Replacement)]);
 }
