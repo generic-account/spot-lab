@@ -385,8 +385,7 @@ fn hybrid_timers_and_repair_retries_use_disjoint_tags() {
     put(&mut m, w0, running("a", 1_000_000, 10, 0.0));
     let mut h = hybrid(HybridKind::Jit, params(1.0), f64::INFINITY, vec![]);
     m.notice(&mut h, fleet[0].1, 10.0);
-    // A lost standby's replacement is refused until 5: a repair retry beside the issue timer
-    // (a refused replica launch is the driver's own retry, not a policy timer).
+    // A lost standby's replacement is refused until 5: a repair retry beside the issue timer.
     let sb = m.add_instance(ROLE, "t1", Market::Spot, true);
     m.unavailable.insert(Market::Spot, 5.0);
     m.kill(&mut h, sb, &[]);
