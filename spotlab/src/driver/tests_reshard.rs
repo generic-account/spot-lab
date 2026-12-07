@@ -741,3 +741,17 @@ fn reshard_never_picks_noticed_donor() {
     );
     assert_no_dup_or_loss(&d);
 }
+
+#[test]
+fn zz_diag_trace() {
+    let mut fx = fx2x4();
+    let script: Arc<KillScript> = Arc::new([(EventId(1), (vec![InstanceId(1)], 0.0))].into_iter().collect());
+    fx.events = vec![ev(1, 5.0, spot_pool(), 1.0)];
+    fx.victim = Some(Box::new(KillEvents(Arc::clone(&script))));
+    fx.notice = Some(Arc::new(KillEvents(script)));
+    let (policy, log, _) = recorded(SpotServe::new(ReplaceAt::Kill), false);
+    let d = driver(fx, policy).run().unwrap().driver;
+    let tr: Vec<&String> =
+        d.trace.iter().filter(|s| !s.starts_with("flow_") && !s.starts_with("pass")).take(200).collect();
+    panic!("LOG {:#?}\nTRACE {:#?}\nEVENTS {:?}", log.lock().unwrap(), tr, events(&d));
+}

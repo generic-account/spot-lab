@@ -106,11 +106,51 @@ fn run(f: Fx, params: OpfParams) -> Driver {
     .driver
 }
 
-/// The run's request failures by reason, in callback order: kill-time and window failures
-/// reach the policy inside `on_replica_lost`, request-only ones through `on_request_failed`
-/// (the legacy `on_failed` heard both).
-fn run_inspected(f: Fx, params: OpfParams) -> (Driver, (), Vec<FailKind>) {
-    let (policy, _, calls) = recorded(OverprovisionFallback::new(true, ReplaceAt::Notice, params), false);
+/// A shared handle on a policy, so the test can inspect it after the run.
+struct Shared<P>(Arc<Mutex<P>>);
+
+impl<P: RecoveryPolicy> RecoveryPolicy for Shared<P> {
+    fn name(&self) -> &'static str {
+        self.0.lock().unwrap().name()
+    }
+    fn on_member_notice(&mut self, c: &mut dyn Ctx, e: Option<ExecutionKey>, i: InstanceId, t: Time) {
+        self.0.lock().unwrap().on_member_notice(c, e, i, t)
+    }
+    fn on_replica_lost(&mut self, c: &mut dyn Ctx, l: &ReplicaLost) {
+        self.0.lock().unwrap().on_replica_lost(c, l)
+    }
+    fn on_request_failed(&mut self, c: &mut dyn Ctx, f: &[FailedInfo]) {
+        self.0.lock().unwrap().on_request_failed(c, f)
+    }
+    fn on_replica_ready(&mut self, c: &mut dyn Ctx, e: Option<ExecutionKey>, s: Option<InstanceId>) {
+        self.0.lock().unwrap().on_replica_ready(c, e, s)
+    }
+    fn on_replica_drained(&mut self, c: &mut dyn Ctx, e: ExecutionKey) {
+        self.0.lock().unwrap().on_replica_drained(c, e)
+    }
+    fn on_timer(&mut self, c: &mut dyn Ctx, tag: u64) {
+        self.0.lock().unwrap().on_timer(c, tag)
+    }
+    fn on_migration(&mut self, c: &mut dyn Ctx, ev: &MigrationReport) {
+        self.0.lock().unwrap().on_migration(c, ev)
+    }
+    fn on_action(&mut self, c: &mut dyn Ctx, id: ActionId, o: &ActionOutcome) {
+        self.0.lock().unwrap().on_action(c, id, o)
+    }
+    fn set_role_targets(&mut self, t: &BTreeMap<Role, u32>) {
+        self.0.lock().unwrap().set_role_targets(t)
+    }
+    fn probe_deferrals(&self, role: Role) -> spotlab_core::ProbeDeferrals {
+        self.0.lock().unwrap().probe_deferrals(role)
+    }
+}
+
+/// The run, the policy (for its bookkeeping assertions), and the request failures by reason in
+/// callback order: kill-time and window failures reach the policy inside `on_replica_lost`,
+/// request-only ones through `on_request_failed` (the legacy `on_failed` heard both).
+fn run_inspected(f: Fx, params: OpfParams) -> (Driver, Arc<Mutex<OverprovisionFallback>>, Vec<FailKind>) {
+    let p = Arc::new(Mutex::new(OverprovisionFallback::new(true, ReplaceAt::Notice, params)));
+    let (policy, _, calls) = recorded(Shared(p.clone()), false);
     let d = driver(f, policy).run().unwrap().driver;
     let failures = calls
         .lock()
@@ -122,10 +162,7 @@ fn run_inspected(f: Fx, params: OpfParams) -> (Driver, (), Vec<FailKind>) {
             _ => Vec::new(),
         })
         .collect();
-    // TODO(WP6 contract): the v3 OPF has no `assert_no_recovery_bookkeeping()` (the legacy
-    // one's `#[cfg(test)]` check that obligations, dismissals and owners are empty at the end);
-    // the callers' check is skipped until it exists.
-    (d, (), failures)
+    (d, p, failures)
 }
 
 fn transitions(d: &Driver) -> Vec<&str> {
@@ -342,7 +379,7 @@ fn check_abandoned(lead: Time) {
         fallback_fixture(vec![ev(2, 31.0, spot_pool(), 1.0)], vec![(2, lead)]),
         hedge(),
     );
-    let () = p; // TODO(WP6 contract): assert_no_recovery_bookkeeping
+    p.lock().unwrap().assert_no_recovery_bookkeeping();
     assert_eq!(
         transitions(&d),
         [
@@ -529,7 +566,7 @@ fn opf_timeout_or_provider_interruption_of_draining_fallback() {
         );
         assert_eq!(launch_rows(&d), [(1, 10.0), (2, 30.0)]);
         if interrupt {
-            let () = p; // TODO(WP6 contract): assert_no_recovery_bookkeeping
+            p.lock().unwrap().assert_no_recovery_bookkeeping();
             assert_eq!(transitions(&d).last(), Some(&"drain_interrupted"));
             assert_eq!(
                 d.insts[&InstanceId(1)].end,
@@ -731,7 +768,7 @@ fn opf_same_time_fallback_interruption_wins_over_commit() {
         };
         let baseline = run(make(), legacy_params());
         let (d, p, _) = run_inspected(make(), hedge());
-        let () = p; // TODO(WP6 contract): assert_no_recovery_bookkeeping
+        p.lock().unwrap().assert_no_recovery_bookkeeping();
         assert_eq!(
             transitions(&d),
             ["fallback_created", "prespin_started", "adopted_as_recovery"]
@@ -906,7 +943,7 @@ fn opf_kill_during_prespin_adopts_without_retry() {
         fallback_fixture(vec![ev(2, 31.0, od_pool(), 1.0)], vec![]),
         hedge(),
     );
-    let () = p; // TODO(WP6 contract): assert_no_recovery_bookkeeping
+    p.lock().unwrap().assert_no_recovery_bookkeeping();
     assert_eq!(
         transitions(&d),
         ["fallback_created", "prespin_started", "adopted_as_recovery"]
@@ -925,7 +962,7 @@ fn opf_simultaneous_fallback_kill_and_prespin_notice() {
         ),
         hedge(),
     );
-    let () = p; // TODO(WP6 contract): assert_no_recovery_bookkeeping
+    p.lock().unwrap().assert_no_recovery_bookkeeping();
     assert_eq!(
         transitions(&d),
         [
