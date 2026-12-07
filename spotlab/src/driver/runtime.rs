@@ -1261,7 +1261,14 @@ impl Driver {
     /// The engine attachment of a ready replica on `nodes` (shim until `Placement::Nodes`).
     fn place_worker(&mut self, role: Role, nodes: &[usize]) -> Result<WorkerId, String> {
         let pool = self.role_spec(role).unwrap().il_pool;
-        self.engine.add_worker_at(pool, Placement::Nodes(nodes), None)
+        // A PP pool attaches on member nodes at every width (a shrunk P' = 1 replica too);
+        // `Nodes(&[n])` would map to the legacy single-node placement.
+        let placement = if self.role_spec(role).unwrap().pp.is_some() {
+            Placement::MemberNodes(nodes)
+        } else {
+            Placement::Nodes(nodes)
+        };
+        self.engine.add_worker_at(pool, placement, None)
     }
 
     // ---------------------------------------------------------------------------------------
