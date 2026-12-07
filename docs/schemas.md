@@ -1438,7 +1438,7 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `inst_workers_killed` | u16 | no | instances | gauge: WorkersKilled |
 | `inst_noticed` | u16 | no | instances | gauge: not ended and noticed (orthogonal to the states above) |
 | `replicas_serving` | u16 | no | replicas | gauge: replicas in state serving, noticed or draining |
-| `replicas_starting` | u16 | no | replicas | gauge: replicas being built (replica state `reconfiguring`: placed, loading or initializing, not yet joined) |
+| `replicas_starting` | u16 | no | replicas | gauge: replicas being built: `reconfiguring` replicas (placed, loading or initializing, not yet joined), staged replacements of serving replicas, and the replicas booting standbys will host |
 | `replicas_standby` | u16 | no | replicas | gauge: replicas the role's unassigned warm standbys could host in its planned layout (`k` per standby instance for a packed width-1 role; complete width-W sets for a wider one) |
 | `running` | u32 | no | requests | gauge: Σ running over the role's serving replicas (migration shells excluded) |
 | `waiting` | u32 | no | requests | gauge: Σ waiting over serving replicas |

@@ -3594,10 +3594,30 @@ fn ts_role_counts_starting_and_standby_replicas() {
     let d = d.run().unwrap().driver;
     let before = rows_in(&d, 20.0, 99.0);
     assert!(!before.is_empty() && before.iter().all(|r| r.2 == 1), "{before:?}");
+    // The replacement standby boots from 220: it counts as starting until it is ready.
+    let booting = rows_in(&d, 221.0, 232.0);
+    assert!(!booting.is_empty() && booting.iter().all(|r| r.1 == 1 && r.2 == 0), "{booting:?}");
     // The run's last interval (after 233; the grid stops at the last event).
     let last = d.obs.role_rows.last().unwrap();
     assert!(last.t_lo >= 233.0, "{}", last.t_lo);
     assert_eq!((last.gauge[0].replicas_starting, last.gauge[0].replicas_standby), (0, 1));
+
+    // A staged notice-time replacement counts as starting while the noticed replica still
+    // serves (launch 100, joins 113), as a reconfiguring one does after the stop.
+    let f = Fx {
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        reqs: busy_reqs(200, 0.0, 1.0),
+        max_num_seqs: 8,
+        events: vec![ev(11, 100.0, spot_pool(), 1.0)],
+        t_end: 400.0,
+        ..Fx::default()
+    };
+    let mut d = driver(f, Box::new(Drain::new(ReplaceAt::Notice)));
+    d.set_outputs_level(super::observe::Level::Full);
+    let d = d.run().unwrap().driver;
+    assert_eq!(kinds(&d, 2), vec![(100.0, "launch"), (113.0, "ready_join")]);
+    let starting = rows_in(&d, 100.0, 113.0);
+    assert!(starting.len() == 13 && starting.iter().all(|r| r.1 == 1), "{starting:?}");
 }
 
 /// OPF make-before-break: the replica superseded by the promoted standby drains and retires.
