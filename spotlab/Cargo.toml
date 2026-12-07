@@ -30,6 +30,8 @@ toml = "0.8"
 zstd = "0.13"
 # env.availability.v3 params integrity (availability.md §4.1); already in Cargo.lock.
 sha2 = "0.10"
+# Fast deterministic hashing for hot id maps (no iteration over them); already in Cargo.lock via IL.
+rustc-hash = "2"
 # Run outputs v1 (docs/design/outputs.md §3): already in Cargo.lock via aisim-core.
 parquet = { version = "59", default-features = false, features = ["arrow", "zstd"] }
 arrow-array = { version = "59", default-features = false }

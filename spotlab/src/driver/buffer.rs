@@ -5,6 +5,7 @@
 //! until the policy resubmits or drops it, or it times out.
 
 use std::collections::BTreeMap;
+use rustc_hash::FxHashMap;
 
 use inference_lab::request::Request;
 use spotlab_core::{InstanceId, Release, RequestId, Time, UnitId};
@@ -241,7 +242,8 @@ impl ReqObs {
 #[derive(Default)]
 pub struct Buffer {
     pub reqs: Vec<LReq>,
-    pub index: BTreeMap<RequestId, usize>,
+    /// Id -> slot in `reqs`. Lookups only, never iterated, so hash order cannot reach outputs.
+    pub index: FxHashMap<RequestId, usize>,
     /// Pending submissions by `(due, seq)`.
     pub pending: BTreeMap<(OrdF64, u64), usize>,
     /// T_abandon checks by `(deadline, idx)`.
