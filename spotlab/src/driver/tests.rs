@@ -3349,6 +3349,12 @@ fn noticed_w1_early_drain_then_kill_repairs_once() {
 // note_rows_follow_their_action_rows, spot_share_*, deficit_integral_clips_and_floors,
 // event_digest_equal_across_used_pools, subwindow_*, daily_attribution_is_the_pre_r3_arithmetic,
 // avail_outputs_fixture_is_current.
+//
+// Deleted (converge): tests_pp's replay_hold_survives_duplicate_deferred_resubmit_timeout_and_
+// superseding_generation. Under v3 visibility no visible action can supersede the hidden
+// successor while the hold lasts (before detection the policy sees only the masked execution;
+// terminating the survivor makes the loss visible at once), so the situation it protected
+// cannot arise.
 #[cfg(any())]
 #[path = "tests_r3.rs"]
 mod r3;

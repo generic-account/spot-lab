@@ -688,44 +688,6 @@ fn step(d: &Driver, worker_event: Option<WorkerEvent>, failed: Vec<FailedRequest
     }
 }
 
-#[test]
-#[ignore = "converge: no visible pre-detection action supersedes the hidden successor while the hold lasts: terminating the survivor at 3 makes the loss of key(0) visible at 3 (UserTerminate merges the earlier zero-lead kill, expected_repair key(1)), so the 7.0 detection never happens (rt-16). Needs a lead scenario decision"]
-fn replay_hold_survives_duplicate_deferred_resubmit_timeout_and_superseding_generation() {
-    let mut fx = fixtures(2);
-    fx.fleet.extend(vec![active(Market::OnDemand); 2]);
-    fx.detect_s = 5.0;
-    fx.reqs = vec![(0.0, 64, 10), (0.0, 64, 10), (0.1, 64, 10)];
-    fx.max_num_seqs = 1;
-    fx.t_abandon = 4.0;
-    // converge (spec visibility): before the detection at 7 the policy sees only the masked
-    // replica (key(0), both members), so it names no hidden successor. It terminates the
-    // survivor at 3 (the loss then expects no repair); after the detection it repairs the now
-    // visible key(1) (launches 4 and 5) and terminating launch 4 supersedes that generation.
-    let repair = plan(ReplicaTarget::Existing(key(1)), vec![launch(), launch()]);
-    let (mut d, log) = scenario(fx, None, &[(1, 2.0, &[1], 0.0)], vec![
-        (3.0, Command::Terminate(InstanceId(0))),
-        (7.5, Command::Plans(vec![repair])),
-        (7.75, Command::Terminate(InstanceId(4))),
-    ]);
-    before(&mut d, 3.0);
-    let held: Vec<_> = d.requests().iter().enumerate().filter(|(_, r)| r.status == Status::HeldFailed)
-        .map(|(i, r)| (i, r.id.clone())).collect();
-    assert!(!held.is_empty());
-    let duplicate = report(&d, held[0].0, Some(WorkerId(0)), FailureReason::WorkerKilled);
-    d.dispatch_engine(step(&d, None, vec![duplicate.clone()])).unwrap();
-    d.dispatch(None, |_, c| c.resubmit(&[held[0].1.clone()], c.now())).unwrap();
-    for (i, _) in &held { assert_eq!(d.requests()[*i].status, Status::HeldFailed); }
-    before(&mut d, 8.0);
-    assert_eq!(d.rt.replicas[0].generation, 2);
-    assert!(log.lock().unwrap().failure.iter().any(|(t, f)| *t == 7.0
-        && f.failed_execution == Some(key(0)) && f.expected_repair.is_none()), "{:?}", log.lock().unwrap().failure);
-    d.dispatch_engine(step(&d, None, vec![duplicate])).unwrap();
-    let d = d.run().unwrap().driver;
-    assert!(d.requests().iter().any(|r| r.status == Status::TimedOut && r.attempts == 1));
-    assert!(d.requests().iter().any(|r| r.status == Status::Completed && r.attempts == 2));
-    assert!(d.requests().iter().all(|r| r.attempts <= 2));
-}
-
 /// arch §8.9, aligned with legacy `[policy].detect_s`: `pp_detect_s` delays only zero-lead
 /// provider kills. A kill at a noticed deadline (lead 3 s: notice at 2, kill at 5) reaches
 /// the policy at the kill; a zero-lead kill at 2 reaches it at 2 + 5. Meanwhile the dead
