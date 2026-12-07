@@ -15,9 +15,11 @@
 //!   of the noticed source. A clairvoyant *surrogate* reference within that class, not a proven
 //!   upper bound: analysis keeps `oracle_*` out of c_F / Pareto / regret selection.
 //!
-//! The unit of a notice is the noticed *execution* (`on_member_notice` with a key): a packed
-//! instance's k notices each plan their own replica's requests (each replica has its own worker
-//! and engine queue; they share the node NIC through the flow model's projections). A later
+//! The unit of a notice is the noticed *execution* (`on_member_notice` with a key). A packed
+//! instance's k notices arrive one by one and are planned together once the last is in, and
+//! re-planned together (one schedule per source worker, one deadline, one re-plan timer), as
+//! the legacy per-instance notice was: planning them apart let one replica's re-plan prune
+//! (and cancel) a queued copy because of its neighbour's later copies on the shared NIC. A later
 //! member notice of an execution already planned re-plans it if its deadline is earlier. An
 //! unassigned standby's notice only goes to the repair.
 //!
@@ -120,6 +122,9 @@ pub struct Hybrid {
     g: f64,
     r: Repair,
     notices: BTreeMap<ExecutionKey, Noticed>,
+    /// Notices of a packed instance's executions received so far, planned together once the
+    /// last of them arrives (as one notice per instance was).
+    waiting: BTreeMap<InstanceId, Vec<ExecutionKey>>,
     items: BTreeMap<RequestId, Item>,
     /// Requests given a final decision (fallback or eviction), per noticed execution.
     settled: Settled,
@@ -137,6 +142,7 @@ impl Hybrid {
             g: inputs.max_gap_g_s,
             r: Repair::with_tag_base(replace_at, 1),
             notices: BTreeMap::new(),
+            waiting: BTreeMap::new(),
             items: BTreeMap::new(),
             settled: BTreeSet::new(),
             timers: TagAlloc::with_base(TIMER_BASE),
@@ -271,19 +277,25 @@ impl Hybrid {
         admission_rank(delta_p_slo(&x, self.g), gpu_s, c.bytes, self.p.lambda)
     }
 
-    fn on_notice_impl(&mut self, ctx: &mut dyn Ctx, key: ExecutionKey, deadline: Time) {
-        let Some(view) = ctx.replica(key.replica) else { return };
+    /// The notice of executions `keys` (one, or the k width-1 replicas of a packed instance):
+    /// their requests are selected and planned together, as one notice per instance was.
+    fn on_notice_impl(&mut self, ctx: &mut dyn Ctx, keys: &[ExecutionKey], deadline: Time) {
+        let Some(view) = keys.first().and_then(|k| ctx.replica(k.replica)) else { return };
         let role = view.role;
         let mut cands: Vec<Candidate> = Vec::new();
         let mut max_out: BTreeMap<RequestId, u32> = BTreeMap::new();
-        for src in ctx.workers(key.replica) {
-            let held = ctx.worker_requests(src);
-            max_out.extend(held.iter().map(|r| (r.id.clone(), r.max_output_tokens)));
-            settle_unstarted(ctx, key, src, role, &held, deadline, self.p.safety_s, &mut self.settled);
-            cands.extend(candidates(&*ctx, src));
+        let mut owner: BTreeMap<WorkerRef, ExecutionKey> = BTreeMap::new();
+        for &key in keys {
+            for src in ctx.workers(key.replica) {
+                owner.insert(src, key);
+                let held = ctx.worker_requests(src);
+                max_out.extend(held.iter().map(|r| (r.id.clone(), r.max_output_tokens)));
+                settle_unstarted(ctx, key, src, role, &held, deadline, self.p.safety_s, &mut self.settled);
+                cands.extend(candidates(&*ctx, src));
+            }
+            self.notices.insert(key, Noticed { deadline, role, replan_timer: false });
         }
         sort_by_density(&mut cands);
-        self.notices.insert(key, Noticed { deadline, role, replan_timer: false });
         // One `busy_until` per source worker for the selection and the initial plan.
         let busy = self.busy_of(&*ctx, &cands, role);
         // Selection: the set planned (ordered later by `plan`).
@@ -306,13 +318,14 @@ impl Hybrid {
         };
         for (c, rank) in planned {
             let max_output = max_out.get(&c.id).copied().unwrap_or(u32::MAX);
+            let key = owner[&c.src];
             self.items.insert(c.id.clone(), Item { src: c.src, key, max_output, rank, state: State::Pending });
         }
         for c in rest {
             let m = max_out.get(&c.id).copied().unwrap_or(u32::MAX);
-            self.fallback(ctx, key, &c.id, c.src, m, deadline);
+            self.fallback(ctx, owner[&c.src], &c.id, c.src, m, deadline);
         }
-        self.plan(ctx, key, true, Some(busy));
+        self.plan(ctx, keys, true, Some(busy));
     }
 
     /// The oracle's best plan of its class; returns (planned with rank, the rest).
@@ -431,20 +444,43 @@ impl Hybrid {
         self.fallback(ctx, it.key, req, it.src, it.max_output, deadline);
     }
 
-    /// Re-plan the pending and queued requests of noticed `key`: refresh, order, prune against
-    /// the deadline (withdrawing pruned queued ones), then issue now or set issue timers.
-    fn plan(&mut self, ctx: &mut dyn Ctx, key: ExecutionKey, initial: bool, busy: Option<BTreeMap<WorkerRef, Time>>) {
-        let Some(n) = self.notices.get(&key).cloned() else { return };
-        let now = ctx.now();
-        if !execution_serving(&*ctx, key) {
-            return;
+    /// The noticed executions planned together with `key`: those sharing a member instance
+    /// with it (a packed instance's replicas), in key order.
+    fn group(&self, ctx: &dyn Ctx, key: ExecutionKey) -> Vec<ExecutionKey> {
+        let mut out = BTreeSet::from([key]);
+        if let Some(v) = ctx.replica(key.replica) {
+            for m in &v.members {
+                out.extend(ctx.instance_replicas(m.instance).into_iter().filter(|k| self.notices.contains_key(k)));
+            }
         }
+        out.into_iter().collect()
+    }
+
+    /// Re-plans `key`'s group ([`Hybrid::group`]) together.
+    fn replan(&mut self, ctx: &mut dyn Ctx, key: ExecutionKey) {
+        let keys = self.group(&*ctx, key);
+        self.plan(ctx, &keys, false, None);
+    }
+
+    /// Re-plan the pending and queued requests of noticed executions `keys` together (one
+    /// schedule per source worker, one deadline, one re-plan timer): refresh, order, prune
+    /// against the deadline (withdrawing pruned queued ones), then issue now or set issue timers.
+    fn plan(&mut self, ctx: &mut dyn Ctx, keys: &[ExecutionKey], initial: bool, busy: Option<BTreeMap<WorkerRef, Time>>) {
+        let keys: Vec<ExecutionKey> = keys
+            .iter()
+            .copied()
+            .filter(|k| self.notices.contains_key(k) && execution_serving(&*ctx, *k))
+            .collect();
+        let Some(&lead) = keys.first() else { return };
+        let mut n = self.notices[&lead].clone();
+        n.deadline = keys.iter().map(|k| self.notices[k].deadline).fold(n.deadline, f64::min);
+        let now = ctx.now();
         // Members: the planned requests whose copy has not begun. A frozen copy, or an issued one
         // whose flow has started, is never re-planned or withdrawn.
         let members: Vec<(RequestId, Item, Option<Candidate>)> = self
             .items
             .iter()
-            .filter(|(r, it)| it.key == key && !matches!(it.state, State::Frozen { .. }) && !ctx.migration_copying(r))
+            .filter(|(r, it)| keys.contains(&it.key) && !matches!(it.state, State::Frozen { .. }) && !ctx.migration_copying(r))
             .map(|(r, it)| (r.clone(), it.clone(), Self::refresh(&*ctx, r, it)))
             .collect();
         let busy = busy.unwrap_or_else(|| {
@@ -477,7 +513,7 @@ impl Hybrid {
                     if it.state == State::Pending {
                         self.items.remove(req);
                         let gone = Self::view(&*ctx, it.src, req).is_none();
-                        if !gone && self.settled.insert((key, req.clone())) {
+                        if !gone && self.settled.insert((it.key, req.clone())) {
                             ctx.evict(req);
                         }
                     }
@@ -524,7 +560,7 @@ impl Hybrid {
             self.unplan(ctx, &c.id, n.deadline);
         }
         // This plan supersedes the issue timers of the previous one.
-        self.timers.cancel_where(|t| matches!(t, Timer::Issue { key: k, .. } if *k == key));
+        self.timers.cancel_where(|t| matches!(t, Timer::Issue { key: k, .. } if keys.contains(k)));
         let mut pending = false;
         for (c, start) in kept.into_iter().zip(starts) {
             if self.items.get(&c.id).map(|it| it.state) != Some(State::Pending) {
@@ -534,15 +570,16 @@ impl Hybrid {
                 self.issue(ctx, &c.id);
             } else {
                 pending = true;
+                let key = self.items[&c.id].key;
                 self.timer(ctx, start, Timer::Issue { req: c.id.clone(), key });
             }
         }
         let replan_at = now + self.p.replan_s;
         if pending && replan_at.is_finite() && replan_at < n.deadline && !n.replan_timer {
-            if let Some(ns) = self.notices.get_mut(&key) {
+            if let Some(ns) = self.notices.get_mut(&lead) {
                 ns.replan_timer = true;
             }
-            self.timer(ctx, replan_at, Timer::Replan { key });
+            self.timer(ctx, replan_at, Timer::Replan { key: lead });
         }
     }
 
@@ -636,10 +673,27 @@ impl RecoveryPolicy for Hybrid {
             Some(n) => {
                 if deadline < n.deadline {
                     n.deadline = deadline;
-                    self.plan(ctx, key, false, None);
+                    self.replan(ctx, key);
                 }
             }
-            None => self.on_notice_impl(ctx, key, deadline),
+            None => {
+                // A packed instance's replicas are noticed one by one (`ReplicaId` order): plan
+                // them together once the last serving one is in.
+                let got = self.waiting.entry(inst).or_default();
+                if !got.contains(&key) {
+                    got.push(key);
+                }
+                let expected: Vec<ExecutionKey> = ctx
+                    .instance_replicas(inst)
+                    .into_iter()
+                    .filter(|k| execution_serving(&*ctx, *k) && !self.notices.contains_key(k))
+                    .collect();
+                let got = &self.waiting[&inst];
+                if expected.iter().all(|k| got.contains(k)) {
+                    let keys = self.waiting.remove(&inst).unwrap_or_default();
+                    self.on_notice_impl(ctx, &keys, deadline);
+                }
+            }
         }
     }
 
@@ -692,9 +746,9 @@ impl RecoveryPolicy for Hybrid {
                 }
             }
         }
-        self.plan(ctx, it.key, false, None);
-        if let Some(k) = adopted.filter(|&k| k != it.key) {
-            self.plan(ctx, k, false, None);
+        self.replan(ctx, it.key);
+        if let Some(k) = adopted.filter(|&k| !self.group(&*ctx, it.key).contains(&k)) {
+            self.replan(ctx, k);
         }
     }
 
@@ -739,7 +793,7 @@ impl RecoveryPolicy for Hybrid {
                 if let Some(n) = self.notices.get_mut(&key) {
                     n.replan_timer = false;
                 }
-                self.plan(ctx, key, false, None);
+                self.replan(ctx, key);
             }
             None => {}
         }
