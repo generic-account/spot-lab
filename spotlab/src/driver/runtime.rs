@@ -548,7 +548,9 @@ impl Driver {
                 if r.role != plan.role {
                     return Err(InvalidPlan);
                 }
-                if r.authorized || (r.state == ReplicaState::Serving && !r.draining) {
+                // v3 `WhenStopped` plans on a serving replica are staged (its seats reserved,
+                // authorized when it stops), as for a draining one; legacy PP plans conflict.
+                if r.authorized || (r.state == ReplicaState::Serving && !r.draining && !v3) {
                     return Err(Conflict);
                 }
                 if r.layout != target.layout {
