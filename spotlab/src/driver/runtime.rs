@@ -843,11 +843,6 @@ impl Driver {
             }
         };
         let pre_list = pre.unwrap_or_default();
-        let refused: BTreeMap<usize, Time> = pre_list
-            .iter()
-            .filter(|l| l.replica == 0)
-            .filter_map(|l| l.refused_until.map(|u| (l.slot, u)))
-            .collect();
         let mut pre: BTreeMap<usize, Option<LaunchAction>> =
             pre_list.into_iter().filter(|l| l.replica == 0).map(|l| (l.slot, l.launch)).collect();
         let target = plan.replicas.into_iter().next().unwrap();
@@ -899,21 +894,14 @@ impl Driver {
                         self.rt_reserve(member, instance);
                     }
                 }
-                SlotTarget::Launch(req) if v3 => {
-                    // Reserved at the call. A refused launch leaves the slot vacant; on a stopped
-                    // replica (rebuilding now) the driver retries it at its `until`.
+                SlotTarget::Launch(_) if v3 => {
+                    // Reserved at the call. A refused launch leaves the slot vacant: the policy
+                    // saw the refusal (its `until`) on the ticket and owns the retry.
                     if let Some(Some(l)) = pre.remove(&slot) {
                         let instance = l.id;
                         self.rt_reserve(member, instance);
                         self.apply_launch(l, subject)?;
                         self.rt_install_member(member, instance);
-                    } else if let (true, Some(&until)) = (stopped, refused.get(&slot)) {
-                        let placement = self.replica(key).members.get(slot).map(|m| m.instance);
-                        let entry = &mut self.replica_mut(key).slots[slot];
-                        entry.launch_req = Some(req);
-                        entry.retry = None;
-                        entry.launch_subject = entry.launch_subject.or(placement).or(subject);
-                        self.rt_schedule_retry(member, until);
                     }
                 }
                 SlotTarget::Launch(req) => {
@@ -928,9 +916,9 @@ impl Driver {
                 }
             }
         }
-        // A stopped replica starts rebuilding once a slot has an occupant or a driver-retried
-        // launch; a plan with nothing to build (every slot vacant) leaves it orphaned, so its
-        // policy can plan it again.
+        // A stopped replica starts rebuilding once a slot has an occupant (or, legacy PP, a
+        // driver-retried launch); a plan with nothing to build (every slot vacant, e.g. every
+        // launch refused) leaves it orphaned, so its policy can plan it again.
         let builds = stopped && self.replica(key).slots.iter().any(|s| s.occupant.is_some() || s.launch_req.is_some());
         if builds {
             let r = self.replica_mut(key);

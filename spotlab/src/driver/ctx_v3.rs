@@ -31,10 +31,8 @@ use super::{Action, DriverCtx, LaunchAction};
 pub struct PlanLaunch {
     pub replica: usize,
     pub slot: usize,
-    /// `None`: refused at the call (the slot stays vacant).
+    /// `None`: refused at the call (the slot stays vacant; the policy owns the retry).
     pub launch: Option<LaunchAction>,
-    /// A refused launch's `until`: the driver retries it then on a stopped replica's rebuild.
-    pub refused_until: Option<Time>,
 }
 
 impl DriverCtx<'_> {
@@ -390,15 +388,11 @@ impl spotlab_core::Ctx for DriverCtx<'_> {
         for (r, rp) in plan.replicas.iter().enumerate() {
             for (s, slot) in rp.slots.iter().enumerate() {
                 if let Some(l) = carried.remove(&(r, s)) {
-                    reserved.push(PlanLaunch { replica: r, slot: s, launch: Some(l), refused_until: None });
+                    reserved.push(PlanLaunch { replica: r, slot: s, launch: Some(l) });
                     continue;
                 }
                 let SlotTarget::Launch(req) = slot else { continue };
                 let outcome = self.reserve_launch(req.clone());
-                let refused_until = match outcome {
-                    LaunchOutcome::Unavailable { until } => Some(until),
-                    _ => None,
-                };
                 let launch = match outcome {
                     LaunchOutcome::Unavailable { .. } => None,
                     _ => match self.actions.pop() {
@@ -407,7 +401,7 @@ impl spotlab_core::Ctx for DriverCtx<'_> {
                     },
                 };
                 launches.push((r, s, outcome));
-                reserved.push(PlanLaunch { replica: r, slot: s, launch, refused_until });
+                reserved.push(PlanLaunch { replica: r, slot: s, launch });
             }
         }
         let keys: Vec<Option<ExecutionKey>> = plan
