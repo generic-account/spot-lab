@@ -1124,6 +1124,8 @@ impl RecoveryPolicy for OverprovisionFallback {
             ActionOutcome::Applied { .. } => {
                 if st.new {
                     self.supersede(st.replica);
+                    // Not orphaned once it stops: it retires (summary.replicas).
+                    ctx.retire_replica(st.replica);
                 }
             }
             ActionOutcome::Rejected(_) => self.promotion_rejected(ctx, st),

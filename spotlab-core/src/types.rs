@@ -80,6 +80,10 @@ pub enum ReplicaState {
     Reconfiguring,
     /// Its execution ended. The last placement remains available for attribution.
     Orphaned,
+    /// Its policy retired it (`Ctx::retire_replica`) and its last execution ended: it holds no
+    /// placement and is never repaired or planned again (a replica superseded by a
+    /// make-before-break swap). Terminal; not orphaned or degraded.
+    Retired,
 }
 
 /// A logical replica as a recovery policy sees it (convergence.md §2f): width `W >= 1`, keyed by

@@ -2284,6 +2284,7 @@ impl Driver {
                 Action::Reconfigure(..) => ("reconfigure", None),
                 Action::DrainReplica(_) => ("drain_replica", None),
                 Action::KillReplica(_) => ("kill_workers", None),
+                Action::RetireReplica(_) => ("retire_replica", None),
                 // availability.md §3.5.3: notes are not `policy_action` rows.
                 Action::Note(_) => continue,
             };
@@ -2495,8 +2496,9 @@ impl Driver {
                         self.rt.action_results.push_back((id, result));
                     }
                 }
-                Action::DrainReplica(key) => self.rt_drain_replica(key)?,
+                Action::DrainReplica(key) => self.rt_policy_drain(key)?,
                 Action::KillReplica(key) => self.rt_kill_execution(key)?,
+                Action::RetireReplica(id) => self.rt_retire(id),
                 Action::Resubmit(idxs, at) => {
                     let at = spotlab_core::max_time(at, now);
                     for i in idxs {

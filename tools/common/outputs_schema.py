@@ -144,8 +144,8 @@ RECOVERY_KINDS = ("noticed", "failed", "migrated", "evicted", "reroute", "resubm
 SESSION_STATUS = ("completed", "abandoned", "censored")
 ROLES = ("aggregated", "prefill", "decode")
 REPLICA_STATES = ("starting", "standby", "serving", "noticed", "draining", "ended")
-REPLICA_TRANSITIONS = ("planned", "attached", "joined", "drained", "invalidated")
-EXECUTION_STATES = ("orphaned", "reconfiguring", "serving")
+REPLICA_TRANSITIONS = ("planned", "attached", "joined", "drained", "invalidated", "retired")
+EXECUTION_STATES = ("orphaned", "reconfiguring", "serving", "retired")
 RELOAD_MODES = ("remote_all", "local_survivors")
 FLOW_CLASSES = ("wl", "rec", "handoff")
 HANDOFF_OUTCOMES = ("delivered", "cancelled", "source_killed", "destination_killed")
@@ -154,7 +154,7 @@ ACTION_KINDS = ("mig_begin", "mig_frozen", "mig_delivered", "mig_aborted", "mig_
 POLICY_ACTIONS = ("drain", "kill_workers", "terminate", "launch", "promote", "resubmit", "drop",
                   "timer", "migrate", "cancel_migration", "evict",
                   # replica-keyed actions (convergence.md §2f)
-                  "reconfigure", "drain_replica", "launch_standby",
+                  "reconfigure", "drain_replica", "launch_standby", "retire_replica",
                   # their pre-convergence names (outputs.v1 / v2 directories)
                   "reconfigure_pp", "assign_pp_standby")
 ABORT_REASONS = ("no_capacity", "precondition", "source_killed", "dest_killed", "finished",
@@ -335,8 +335,8 @@ TS_ROLE = _KEY + [
     Col("inst_workers_killed", "u16", False, "instances", "gauge: WorkersKilled"),
     Col("inst_noticed", "u16", False, "instances", "gauge: not ended and noticed (orthogonal to the states above)"),
     Col("replicas_serving", "u16", False, "replicas", "gauge: replicas in state serving, noticed or draining"),
-    Col("replicas_starting", "u16", False, "replicas", "gauge: replicas in state starting"),
-    Col("replicas_standby", "u16", False, "replicas", "gauge: replicas in state standby"),
+    Col("replicas_starting", "u16", False, "replicas", "gauge: replicas being built (replica state `reconfiguring`: placed, loading or initializing, not yet joined)"),
+    Col("replicas_standby", "u16", False, "replicas", "gauge: replicas the role's unassigned warm standbys could host in its planned layout (`k` per standby instance for a packed width-1 role; complete width-W sets for a wider one)"),
     Col("running", "u32", False, "requests", "gauge: Σ running over the role's serving replicas (migration shells excluded)"),
     Col("waiting", "u32", False, "requests", "gauge: Σ waiting over serving replicas"),
     Col("inbound", "u32", False, "requests", "gauge: Σ migration inbound shells"),
@@ -400,7 +400,7 @@ REPLICA_EVENTS = [
     Col("replica_id", "u64", False, "-", "logical replica ID"),
     Col("generation", "u64", False, "-", "execution generation, retiring key on invalidation and drain"),
     Col("layout_id", "u64", False, "-", "role layout"),
-    Col("transition", "dict", False, "-", "planned, attached, joined, drained or invalidated"),
+    Col("transition", "dict", False, "-", "planned, attached, joined, drained, invalidated or retired"),
     Col("state", "dict", False, "-", "resulting state"),
     Col("p", "u32", False, "members", "number of slots in the layout (pipeline width W; 1 for a single-instance replica)"),
     Col("worker", "u32", True, "-", "historical IL leader, where attached"),
@@ -857,7 +857,8 @@ def _check_replica_events(t: pa.Table, schema: str) -> List[str]:
             placement = (row["role"], row["replica_id"], row["generation"], row["layout_id"], members)
             if placements.setdefault(worker, placement) != placement:
                 errs.append(f"replica_events row {i}: inconsistent historical worker placement")
-        if ((transition in ("drained", "invalidated") and state != "orphaned")
+        if ((transition in ("drained", "invalidated") and state not in ("orphaned", "retired"))
+                or (transition == "retired") != (state == "retired" and transition not in ("drained", "invalidated"))
                 or (transition == "joined" and state != "serving")
                 or (transition == "attached" and state != "reconfiguring")):
             errs.append(f"replica_events row {i}: invalid resulting state")
@@ -990,6 +991,8 @@ def replica_seconds(events: dict, window, planned_width: Optional[Dict[str, int]
                                        "serving_replica_s_by_p": {}})
         if state == "serving":
             tot["serving_replica_s_by_p"][str(p)] = tot["serving_replica_s_by_p"].get(str(p), 0.0) + dt
+        elif state == "retired":
+            pass  # retired by its policy (a make-before-break swap): gone, not degraded
         else:
             tot[f"{state}_replica_s"] += dt
 

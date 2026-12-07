@@ -745,6 +745,7 @@ impl Observer {
             self.settle_series(l, 0, b);
         }
         let mut gauge: [RoleGauge; 3] = Default::default();
+        let mut standby_members = [0u64; 3];
         for i in d.insts.values().filter(|i| i.alive()) {
             let g = &mut gauge[role_idx(i.role)];
             match i.state {
@@ -760,6 +761,27 @@ impl Observer {
             if i.noticed.is_some() {
                 g.inst_noticed += 1;
             }
+            // Unassigned standbys, in replicas of the planned layout they could host: a
+            // packed width-1 role's k per instance; a width-W role's complete replicas below.
+            if i.standby && i.state == LifecycleState::Standby {
+                let k = d.role_spec(i.role).map_or(1, |s| s.replicas_per_instance.max(1));
+                if d.rt.planned(i.role).width == 1 {
+                    g.replicas_standby += u64::from(k);
+                } else {
+                    standby_members[role_idx(i.role)] += 1;
+                }
+            }
+        }
+        for role in [Role::Aggregated, Role::Prefill, Role::Decode] {
+            let n = standby_members[role_idx(role)];
+            if n > 0 {
+                gauge[role_idx(role)].replicas_standby += n / d.rt.planned(role).width as u64;
+            }
+        }
+        // Replicas being (re)built: placed and loading or initializing, not yet joined
+        // (convergence.md §1 item 5; `reconfiguring` in replica_events).
+        for r in d.rt.replicas.iter().filter(|r| r.state == spotlab_core::ReplicaState::Reconfiguring) {
+            gauge[role_idx(r.role)].replicas_starting += 1;
         }
         let mut kv: [Vec<f64>; 3] = Default::default();
         for (leader, rep) in &self.reps {
@@ -777,8 +799,8 @@ impl Observer {
                         kv[rep.role].push(kv_util(w));
                     }
                 }
-                "starting" => g.replicas_starting += 1,
-                "standby" => g.replicas_standby += 1,
+                // Starting and standby replicas are counted from the runtime above (a
+                // starting replica has no worker until it attaches).
                 _ => {}
             }
         }

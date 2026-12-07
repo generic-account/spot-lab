@@ -18,6 +18,7 @@
 {"details":{"note":"rebalance","od":2,"reason":"none","spot":3,"transition":"prespin_started"},"event_id":2,"instance":2,"kind":"opf_note","t_s":1540.0}
 {"details":{"standby":true},"event_id":null,"instance":3,"kind":"ready_join","t_s":1553.0}
 {"details":{"cause_instance":3,"weights_resident":true},"event_id":2,"instance":3,"kind":"promote","t_s":1553.0}
+{"details":{"generation":1,"replica":0},"event_id":2,"instance":2,"kind":"drain","t_s":1553.0}
 {"details":{"note":"rebalance","od":2,"reason":"none","spot":3,"transition":"committed"},"event_id":2,"instance":2,"kind":"opf_note","t_s":1553.0}
 {"details":{"age_s":1333.0},"event_id":null,"instance":2,"kind":"terminate","t_s":1553.0}
 {"details":{"note":"rebalance","od":2,"reason":"none","spot":null,"transition":"drained"},"event_id":null,"instance":2,"kind":"opf_note","t_s":1553.0}

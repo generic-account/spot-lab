@@ -3501,6 +3501,162 @@ fn open_loop_p1_stops_at_the_tail_end_not_the_trace_end() {
     assert!(counted.iter().all(|r| r.status == Status::Completed));
 }
 
+// ---------------------------------------------------------------------------------------------
+// PP1 reference recheck findings (convergence.md "As built"): staged replacements load before
+// the cutover, ts_role starting/standby gauges, retired-by-swap replicas, policy drain rows.
+
+/// The time `inst`'s replica (the first one it served) stopped: its first `drained` or
+/// `invalidated` row.
+fn stop_time(d: &Driver, inst: InstanceId) -> Time {
+    let replica = d.rt.events.iter().find(|e| e.transition == "joined" && e.members.contains(&inst)).unwrap().key.replica;
+    d.rt.events
+        .iter()
+        .find(|e| e.key.replica == replica && matches!(e.transition, "drained" | "invalidated"))
+        .unwrap()
+        .time
+}
+
+/// A `replace_at = "notice"` replacement is a separate instance: its weight-load flow starts
+/// when it has booted (5 + 5), not when the noticed replica stops; it is ready at 10 + 2 + 1
+/// + 5 = 18 and joins when the old execution stops (long requests keep it draining to its
+/// kill at 65). Before the fix its load waited for the stop.
+#[test]
+fn staged_replacement_loads_before_the_cutover() {
+    for policy in [
+        Box::new(Drain::new(ReplaceAt::Notice)) as Box<dyn RecoveryPolicy>,
+        Box::new(Replay::new(ReplaceAt::Notice)),
+    ] {
+        let replay = policy.name() == "replay";
+        let mut f = flow_fx(vec![active(Market::Spot), active(Market::OnDemand)], vec![ev(11, 5.0, spot_pool(), 1.0)]);
+        f.notice = Some(Arc::new(FixedLead(60.0)));
+        f.reqs = (0..16).map(|_| (0.0, 64, 8000)).collect();
+        f.max_num_seqs = 8;
+        f.t_end = 400.0;
+        let d = driver(f, policy).run().unwrap().driver;
+        let wl: Vec<_> = d.flows().iter().filter(|fl| fl.instance == InstanceId(2)).collect();
+        assert_eq!(wl.len(), 1, "{wl:?}");
+        assert!(close(wl[0].start, 10.0) && close(wl[0].end.unwrap(), 12.0), "{wl:?}");
+        let stop = stop_time(&d, InstanceId(0));
+        if replay {
+            // Replay kills the workers at the notice: the stop is at once.
+            assert!(close(stop, 5.0), "{stop}");
+        } else {
+            assert!(stop > 18.0, "the old replica must still serve when the replacement is ready: {stop}");
+        }
+        let join = kinds(&d, 2).into_iter().find(|(_, k)| *k == "ready_join").unwrap().0;
+        assert!(close(join, stop.max(18.0)), "join {join}, stop {stop}");
+        assert_no_dup_or_loss(&d);
+    }
+}
+
+/// `ts_role.replicas_starting` counts replicas being rebuilt (`reconfiguring`): the drain
+/// replacement launched at the kill (220) starts until it joins at 233. `replicas_standby`
+/// counts the replicas warm standbys could host.
+#[test]
+fn ts_role_counts_starting_and_standby_replicas() {
+    let rows_in = |d: &Driver, lo: f64, hi: f64| -> Vec<(f64, u64, u64)> {
+        d.obs
+            .role_rows
+            .iter()
+            .filter(|r| r.t_lo >= lo && r.t_hi <= hi)
+            .map(|r| (r.t_lo, r.gauge[0].replicas_starting, r.gauge[0].replicas_standby))
+            .collect()
+    };
+    let f = Fx {
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        reqs: busy_reqs(200, 0.0, 1.0),
+        max_num_seqs: 8,
+        events: vec![ev(11, 100.0, spot_pool(), 1.0)],
+        t_end: 400.0,
+        ..Fx::default()
+    };
+    let mut d = driver(f, Box::new(drain()));
+    d.set_outputs_level(super::observe::Level::Full);
+    let d = d.run().unwrap().driver;
+    assert_eq!(kinds(&d, 2), vec![(220.0, "launch"), (233.0, "ready_join")]);
+    let starting = rows_in(&d, 221.0, 232.0);
+    assert!(!starting.is_empty() && starting.iter().all(|r| r.1 == 1), "{starting:?}");
+    let quiet: Vec<_> = rows_in(&d, 120.0, 219.0).into_iter().chain(rows_in(&d, 240.0, 400.0)).collect();
+    assert!(!quiet.is_empty() && quiet.iter().all(|r| r.1 == 0 && r.2 == 0), "{quiet:?}");
+
+    // OPF: one standby before the notice (promoted at 100); its spot replacement is a ready
+    // standby from 233.
+    let f = Fx {
+        fleet: vec![active(Market::Spot), active(Market::OnDemand), standby(Market::OnDemand)],
+        reqs: busy_reqs(200, 0.0, 1.0),
+        max_num_seqs: 8,
+        events: vec![ev(11, 100.0, spot_pool(), 1.0)],
+        t_end: 400.0,
+        ..Fx::default()
+    };
+    let mut d = driver(f, Box::new(opf()));
+    d.set_outputs_level(super::observe::Level::Full);
+    let d = d.run().unwrap().driver;
+    let before = rows_in(&d, 20.0, 99.0);
+    assert!(!before.is_empty() && before.iter().all(|r| r.2 == 1), "{before:?}");
+    // The run's last interval (after 233; the grid stops at the last event).
+    let last = d.obs.role_rows.last().unwrap();
+    assert!(last.t_lo >= 233.0, "{}", last.t_lo);
+    assert_eq!((last.gauge[0].replicas_starting, last.gauge[0].replicas_standby), (0, 1));
+}
+
+/// OPF make-before-break: the replica superseded by the promoted standby drains and retires.
+/// Its last row shows `retired` and it adds no orphaned (degraded) replica-seconds; the
+/// policy's `retire_replica` is a `policy_action` row.
+#[test]
+fn make_before_break_retires_the_superseded_replica() {
+    let f = Fx {
+        fleet: vec![active(Market::Spot), active(Market::OnDemand), standby(Market::OnDemand)],
+        reqs: busy_reqs(200, 0.0, 1.0),
+        max_num_seqs: 8,
+        events: vec![ev(11, 100.0, spot_pool(), 1.0)],
+        t_end: 400.0,
+        ..Fx::default()
+    };
+    let mut d = driver(f, Box::new(opf()));
+    d.set_outputs_level(super::observe::Level::Full);
+    let d = d.run().unwrap().driver;
+    assert_eq!(kinds(&d, 2), vec![(100.0, "promote"), (130.0, "ready_join")]);
+    let old = d.rt.events.iter().find(|e| e.transition == "joined" && e.members == [InstanceId(0)]).unwrap().key.replica;
+    let last = d.rt.events.iter().rev().find(|e| e.key.replica == old).unwrap();
+    assert_eq!(last.state, spotlab_core::ReplicaState::Retired, "{last:?}");
+    assert_eq!(d.rt.replicas[old.0].state, spotlab_core::ReplicaState::Retired);
+    let s = super::readout::RuntimeReadout::role_replica_summary(&d, Role::Aggregated, 400.0);
+    assert_eq!(s.orphaned_replica_s, 0.0, "{s:?}");
+    // The promoted replica rebuilds for the promotion latency only.
+    assert!(close(s.degraded_replica_s, 30.0), "{s:?}");
+    assert!(d.obs.actions.iter().any(|a| a.action == Some("retire_replica")));
+    check_bills(&d);
+    assert_no_dup_or_loss(&d);
+}
+
+/// A policy drain (`Ctx::drain_replica`) writes a `drain` row per member instance when the
+/// drain starts; the notice's own drain writes none.
+#[test]
+fn policy_drain_writes_a_drain_row() {
+    let policy = Script::new("drain_other")
+        .on_notice(|c, _, _, _| {
+            let other = c.instance_replicas(InstanceId(1))[0];
+            c.drain_replica(other);
+            // A second request for the same drain starts nothing.
+            c.drain_replica(other);
+        })
+        .boxed();
+    let f = Fx {
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        reqs: busy_reqs(50, 0.0, 1.0),
+        max_num_seqs: 8,
+        events: vec![ev(11, 30.0, spot_pool(), 1.0)],
+        t_end: 400.0,
+        ..Fx::default()
+    };
+    let d = driver(f, policy).run().unwrap().driver;
+    let drains: Vec<_> = d.instance_events().iter().filter(|e| e.kind == "drain").collect();
+    assert_eq!(drains.len(), 1, "{drains:?}");
+    assert_eq!((drains[0].t, drains[0].instance), (30.0, Some(InstanceId(1))));
+    assert!(drains[0].details["replica"].is_u64() && drains[0].details["generation"] == 0, "{:?}", drains[0]);
+}
+
 // Deleted (converge): tests_pp's replay_hold_survives_duplicate_deferred_resubmit_timeout_and_
 // superseding_generation. Under v3 visibility no visible action can supersede the hidden
 // successor while the hold lasts (before detection the policy sees only the masked execution;
