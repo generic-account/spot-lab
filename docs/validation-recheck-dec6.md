@@ -12,8 +12,8 @@ session-form) and all 36 benchmark scenarios (81 points).
 - The 8 cases that moved by more than 1 pp all moved because of SpotLab fixes that landed after
   their records, or because the case config is stale. None of them points to a timing
   regression.
-- One simulator bug was found (memory blow-up with far session windows). It is reported below,
-  not fixed.
+- One simulator bug was found (memory blow-up with far session windows). It is reported below;
+  it was fixed later (branch `fin-obs`, arch.md §6.2 "Drained run").
 
 ## Runs
 
@@ -115,7 +115,7 @@ All 81 points were re-run, including the 27 closed-loop scenarios that hit the b
   - L40S: offline +15.7%; server −1.10%, −33.0%, −42.4%.
   - All are unchanged.
 
-## Bug: session-form runs with far windows exhaust memory (not fixed)
+## Bug: session-form runs with far windows exhaust memory (fixed later, branch `fin-obs`)
 
 - **Symptom.** Every `spotlab-run` session-form config written by
   `tools/validation/agentx_prepare.py` or `bench/bench.py prepare` (`t_end_s` = `t_sess_max_s` =
