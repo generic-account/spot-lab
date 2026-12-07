@@ -174,8 +174,9 @@ def test_graceful_notice_drain_waits_for_the_pending_handoff(tmp_path):
                    capture_output=True, env=dict(os.environ, SPOTLAB_DATA_ROOT=str(data)))
     cf = closed_form()
     land = cf["prefill_done"] + cf["handoff"]
-    ev = pd.read_parquet(out / "pp_replica_events.parquet")
-    drained = ev[(ev["transition"] == "drained") & (ev["generation"] == 0)]
+    # outputs.v3: one replica_events table for every role (was pp_replica_events, PP roles).
+    ev = pd.read_parquet(out / "replica_events.parquet")
+    drained = ev[(ev["transition"] == "drained") & (ev["generation"] == 0) & (ev["role"] == "prefill")]
     assert drained["t_s"].tolist() == pytest.approx([land], rel=1e-6)
     f = pd.read_parquet(out / "flows.parquet")
     h = f[(f["class"] == "handoff") & (f["req_id"] == "00000000")].iloc[0]
