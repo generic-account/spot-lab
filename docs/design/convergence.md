@@ -1,10 +1,21 @@
 # Convergence Spec v2: One Serving Path (`P = 1` as a Degenerate Pipeline)
 
-**Status:** Owner-approved target design; single source of truth for the convergence packages.
+**Status:** Implemented (on branch `converge`, Dec 2026). Owner-approved design; the deviations decided during integration are listed under "As built" below.
 **Changelog:** rev. 2.1 folds in interface review round 1 (blockers B1–B8 and its notes; marked *(r1 Bn)* below) and the new package grouping (§4). The review file `convergence-review-r1.md` is deleted.
 **Base commit:** `main` at `0b56388`. All `file:line` citations refer to `0b56388` unless noted.
 **Supersedes:** `origin/design-convergence:docs/design/convergence.md` (draft v1, which kept two engine runners).
 **Crate roots:** `src/` = Inference Lab (`inference-lab`), `spotlab-core/src/` = shared traits/types, `spotlab/src/` = driver/policies/outputs, `tools/` & `analysis/` = Python schema/readers.
+
+## As built
+
+Deviations from the design below, decided during integration:
+
+- **Policies own retries.** The driver never re-launches a refused launch; the policy sees the refusal's `until` (on the `PlanTicket` or `LaunchOutcome`) and retries on its own timer (the shared repair rule: `Retry::Replica`).
+- **The driver names `expected_repair` for orphaned seats.** A loss that kills no execution but takes a seat of a stopped replica yields one `ReplicaLost` per such replica (`failed_execution: None`, `expected_repair` = that replica's current key); for a failed execution, `expected_repair` is its successor while that successor is still current and orphaned.
+- **OPF make-before-break.** A ready standby promoted for a noticed serving replica takes over before the old execution stops; the replaced replica drains and retires and is never repaired.
+- **`ReplaceAt::Kill` holds a noticed-alive member.** Under `replace_at = "kill"`, a repair that finds a noticed member still alive keeps it and replaces it only when the provider kill arrives.
+- **`replay_hold` deleted.** Under the replica-keyed visibility no visible action can supersede the hidden successor while the hold lasts, so its test scenario cannot arise; the test was removed.
+- **`tests_r3` stays gated.** The availability round-3 driver tests are still built on the legacy `Tracker` policy and remain `#[cfg(any())]`-gated in `spotlab/src/driver/tests.rs`, with a TODO list of the uncovered tests.
 
 ---
 

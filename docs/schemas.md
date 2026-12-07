@@ -36,7 +36,7 @@ Ordering of times uses `f64::total_cmp`.
 
 - **Data files:** JSON Lines, `.jsonl` or `.jsonl.zst`, each with a `<name>.meta.json` sidecar.
 - **Configs:** TOML.
-- **Run artifacts:** the legacy optional artifacts (§6.4) are `.jsonl.zst`. Outputs v1 (§6.7) tables are Parquet written by Rust and are the source of truth for their contents.
+- **Run artifacts:** the legacy optional artifacts (§6.4) are `.jsonl.zst`. Run-output (§6.7) tables are Parquet written by Rust and are the source of truth for their contents.
 
 ### 0.3 Versioning
 
@@ -876,7 +876,7 @@ One directory per run: `runs/<experiment>/<run_id>/`.
 
 ### 6.1 `run.toml`
 
-The expanded single-run config (`schema = "run.v2"`). Its keys, defaults and validation are documented in the module doc of `spotlab/src/driver/config.rs` (serde, `deny_unknown_fields`): sections `[engine]` (+ per-role `[engine.prefill]` / `[engine.decode]`), `[workload]`, `[windows]`, `[[slo]]`, `[timeouts]`, `[candidate]` (+ role tables, optional `variant`, `scheduler_profile`), optional `[policy]` (migration parameters; `detect_s`, the router detection delay of zero-lead kills of legacy roles, s, finite ≥ 0, default 0, arch.md §8.9, entering the run identity only when non-zero (an explicit 0 leaves run.v2 and run.v3 ids unchanged); `overprovision_fallback`: `rebalance`, `rebalance_probe_s`, `rebalance_cooldown_s`, `rebalance_budget_frac`, `rebalance_drain_timeout_s`, `od_fallback`, availability.md §4.4), `[lifecycle]`, `[network]` (`weight_source`, `deser_gbps`, `parallel_streams`, `loader`, `burst_s`, `transport_efficiency`, `sharing`, `class_weights`, `class_priority`, `handoff_flow_cap`, `handoff_protocol`, PP: `pp_hop_latency_us`, `pp_hop_streams`), `[environment]` (episode windows: `unavailable = { params, params_sha256, scale, … }` and `launch.on_demand.in_spot_window`, availability.md §4.1), `[runs]`, optional `[outputs]` (`fleet_mix`, `policy_notes`, `event_digest`, `subwindow_s`, availability.md §4.4), optional `[pair]` and `[roles.<role>.spec]`.
+The expanded single-run config (`schema = "run.v2"`). Its keys, defaults and validation are documented in the module doc of `spotlab/src/driver/config.rs` (serde, `deny_unknown_fields`): sections `[engine]` (+ per-role `[engine.prefill]` / `[engine.decode]`), `[workload]`, `[windows]`, `[[slo]]`, `[timeouts]`, `[candidate]` (+ role tables, optional `variant`, `scheduler_profile`); `[engine].handoff_connector` (P/D hand-off connector: `"nixl"`, the default at every pipeline width, or the opt-in `"first_token_with_kv"`, SGLang / Dynamo style), optional `[policy]` (migration parameters; `detect_s`, the detection delay of zero-lead kills for every role (`pp_detect_s` is an alias; both set and different is an error), s, finite ≥ 0, default 0, arch.md §8.9, entering the run identity only when non-zero (an explicit 0 leaves run.v2 and run.v3 ids unchanged); `overprovision_fallback`: `rebalance`, `rebalance_probe_s`, `rebalance_cooldown_s`, `rebalance_budget_frac`, `rebalance_drain_timeout_s`, `od_fallback`, availability.md §4.4), `[lifecycle]`, `[network]` (`weight_source`, `deser_gbps`, `parallel_streams`, `loader`, `burst_s`, `transport_efficiency`, `sharing`, `class_weights`, `class_priority`, `handoff_flow_cap`, `handoff_protocol`, PP: `pp_hop_latency_us`, `pp_hop_streams`), `[environment]` (episode windows: `unavailable = { params, params_sha256, scale, … }` and `launch.on_demand.in_spot_window`, availability.md §4.1), `[runs]`, optional `[outputs]` (`fleet_mix`, `policy_notes`, `event_digest`, `subwindow_s`, availability.md §4.4), optional `[pair]` and `[roles.<role>.spec]`.
 
 **PP stage timing and memory (pp.md §3.2–3.3, §4; package 3).** A configured aggregated PP role with width P > 1 (`multi_instance = "pp"`, `vllm_restart`) must carry `[roles.<role>.pp]` (the planner's stage layout inputs and `expect`; written by package 6) and `[engine].kv_blocks` equal to `expect.kv_blocks`. spotlab-run recomputes the layout from the model TOML, the table's inputs and its `hbm_bytes` (not the hardware preset; `PpLayout::resolve`, the planner's arithmetic in f64), and refuses the run unless the stage split, head layout and block counts match exactly and bytes within 4 B per rank. The table is rejected on P = 1 and legacy roles; P/D with PP stays rejected (package 4). Optional engine knobs, rejected on non-PP roles and in `--mode ff`:
 
@@ -1099,8 +1099,8 @@ All absent at legacy defaults (the 13 goldens are byte-identical). Fixture: `spo
 | `summary.subwindows` | `{subwindow_s, items: [{k, t0_s, t1_s, cost, bill, n_counted, n_slo: {<L>: n}}], residual_cost}`; w_k = [b_k, b_{k+1}) over one boundary sequence b_k = t_warm + kΔ (f64, for every k with b_k < t_end), then t_end, keeping only boundaries strictly greater than the previous one (`record.rs` / `outputs_schema.subwindow_bounds`: no zero-width item, also when Δ is below the spacing of doubles near t_warm; `k` numbers the kept items); bills, units (a time belongs to the last item whose `t0_s` ≤ it), `fleet_mix.subwindows` and the serialized `t0_s` / `t1_s` all use these doubles; `cost` = `bill.total`; `residual_cost` = `summary.bill.total` − Σ cost_k, as computed | `[outputs] subwindow_s` |
 
 **Definitions** (all over [t_warm, t_end) or the sub-window; integrals of piecewise-constant per-instance indicators):
-- **Realized spot share:** ∫ #{alive, active (launched active, or a standby from its `promote_standby`), lifecycle `Serving`, no notice, not policy-draining, market spot} dt ÷ the same without the market condition.
-- **`deficit_s`** = ∫ max(0, D(R)) dt, D(R) = N_target(R) − #{alive, active, no notice, not policy-draining, not rebalance-owned, lifecycle ∈ {Pending, Booting, LoadingWeights, Initializing, Serving} or Standby after `promote_standby`}. N_target(R) = the warm-start fleet's active instances of R. Rebalance ownership runs from the `prespin_started` note naming the instance as `spot` to the `committed`, `committed_od_terminated`, `abandoned` or `adopted_as_recovery` note naming it: notes that open or close ownership must carry the same replacement id in `spot`. A fallback can own one replacement at a time. A closing note requires an open owner, and every other terminal note requires ownership to be closed already. Open ownership at run end is allowed. `validate_availability_blocks` enforces these rules.
+- **Realized spot share:** ∫ #{alive, active (launched active, or a standby once a plan promotes it), lifecycle `Serving`, no notice, not policy-draining, market spot} dt ÷ the same without the market condition.
+- **`deficit_s`** = ∫ max(0, D(R)) dt, D(R) = N_target(R) − #{alive, active, no notice, not policy-draining, not rebalance-owned, lifecycle ∈ {Pending, Booting, LoadingWeights, Initializing, Serving} or Standby after its promotion}. N_target(R) = the warm-start fleet's active instances of R. Rebalance ownership runs from the `prespin_started` note naming the instance as `spot` to the `committed`, `committed_od_terminated`, `abandoned` or `adopted_as_recovery` note naming it: notes that open or close ownership must carry the same replacement id in `spot`. A fallback can own one replacement at a time. A closing note requires an open owner, and every other terminal note requires ownership to be closed already. Open ownership at run end is allowed. `validate_availability_blocks` enforces these rules.
 - **`od_fallback_instance_s`** = ∫ #{alive instances with purpose `fallback`} dt.
 - **N_target(R)** is passed to the policy once at driver construction (`RecoveryPolicy::set_role_targets`), so its budget / deficit logic uses this definition.
 - **Rebalance counts** come from the policy's `rebalance` notes (whether or not `policy_notes` writes them; `fallback_created` and `fallback_interrupted` are not counted); `probe_deferred_*` from `RecoveryPolicy::probe_deferrals(role)` at the run end.
@@ -1108,7 +1108,7 @@ All absent at legacy defaults (the 13 goldens are byte-identical). Fixture: `spo
 
 **Refusal probe** (availability.md §3.4): with `unavailable.params` and `probe_s` numeric (default 180), a refused launch returns `Unavailable { until: now + probe_s }` to the policy (`retry_at_s`), whatever the reason; `probe_s = "oracle"` and legacy forms return the true end. A probe time that is not finite or not > now is a policy error.
 
-**Drain completion** (availability.md §3.5.4): only for a policy with `wants_drained()`. `Action::Drain` of a live instance sets `draining_since` (in `InstanceView`, never serialized). Drain-complete = live, draining, and the last engine replica retired gracefully (`Removed { killed: false }`), or a drain applied to an instance with no replica. It pushes `Ext::Drained` at now (class `C_DRAINED = 4`, at most once per instance). Step 6a of `process_external(t)`, before the timers: an engine barrier (step every engine event at t) while a tracked drain is outstanding, then every `Drained` wake due by t is removed and `on_drained` dispatched in instance-id order for those still queued, live and draining (stale wakes are consumed silently). Drains applied in a timer or `on_failed` are dispatched at the same t after the timers. On this tracked path the timers due by t are selected by class, so a same-t stage queued by an `on_drained` (a zero-delay launch) never defers a due timer past step 7; the legacy loop is unchanged. A tracked drain also **fences startup**: every pending stage of a non-`Serving` instance is void (a pending launch never gets replicas; a booting, loading, initializing or standby one never joins; its weight load is cancelled), so a reported completion is final; the instance stays alive until the policy terminates it. Once a tracked drain has started the instance is terminal except for `terminate`: `promote_standby` of it (at the call, or when applied after a drain buffered in the same callback) is a policy error (`policy error: promote_standby(<id>): instance is draining …`) and schedules nothing. `kill_workers` on the same tracked instance is also a policy error, including when buffered after the drain in the same callback.
+**Drain completion** (availability.md §3.5.4, as built on the replica-keyed API): `Ctx::drain_replica(key)` stops routing to the execution and lets its work finish (`ReplicaView.draining_since`). When its worker retires gracefully, the driver ends the execution (a `drained` row in `replica_events`) and calls `on_replica_drained` with the successor key in the next external step (after its loss dispatch and notices, before its timers). A promoted standby that replaces a noticed serving replica (`overprovision_fallback`) does so make-before-break: the old execution drains and retires and is not repaired.
 
 ### 6.4 Optional JSONL artifacts
 
@@ -1144,7 +1144,7 @@ Written as `.jsonl.zst`; controlled by `[runs].artifacts` and always on for vali
 - `validation.jsonl` joins both sides on file line index. Per side: `ttft_s`, `e2e_s`, `mean_tpot_s`, `cached_tokens`, and status.
 - `validation_summary.json` reports relative errors (mean, p50, p90, p99) for TTFT, TPOT and E2E, plus throughput, prefix hit rate and the count of unmatched requests.
 
-### 6.7 Run outputs `outputs.v1` and `outputs.v2`
+### 6.7 Run outputs (`outputs.v3`; older `outputs.v1` / `outputs.v2` directories still read)
 
 Design and rationale: `docs/design/outputs.md` (rev. 2).
 
@@ -1748,8 +1748,8 @@ in the v3 shape (`load_pp_replica_events` is an alias of `load_replica_events`;
 `outputs_schema.role_replica_summaries` and `failure_record` read either form). Merge
 and backfill compare the replica history across output levels.
 
-The `vllm_restart` controller accepts `[policy].pp_detect_s` (0 s by default)
-and `pp_restart_s` (60 s by default). It runs one coordinated init after all
+The `vllm_restart` controller (an alias of `drain`) accepts `[policy].pp_restart_s`
+(60 s by default) on a PP role; `pp_detect_s` is an alias of `detect_s`. It runs one coordinated init after all
 members finish loading. `pp_reload = "local_survivors"` uses a confirmed
 same-stage checkpoint at `pp_local_reload_gbps`, subject to the deserialize
 cap, with remote fallback. Setting the local rate models warm members with
@@ -1768,8 +1768,8 @@ standby. If a prevalidated P′ = survivors layout exists and no replacement boo
 grace, it re-forms the replica on the survivors at P′ (reload + coordinated init; KV lost,
 replay). When the standbys have booted, it restores P by the same path (drain or immediate
 restart, then reload + init). Without a feasible P′ it behaves exactly as `vllm_restart`.
-`pp_replica_events.p` and `layout_id` are the actual layout of each execution, and
-`summary.pp.serving_replica_s_by_p` gains the P′ entries (time degraded). Stage checkpoints are
+`replica_events.p` and `layout_id` are the actual layout of each execution, and
+`summary.replicas.<role>.serving_replica_s_by_p` gains the P′ entries (time degraded). Stage checkpoints are
 per (layout, slot), so `local_survivors` never reuses a survivor's checkpoint for a re-split stage.
 
 `pp_spotserve` (pp.md §6.5, option (b), a labeled SpotServe-style research policy, not stock
@@ -1780,7 +1780,7 @@ a PP role of width ≥ 2 (a run without one is rejected), no replicated KV heads
 market), peer weight copies (`wl`) and KV layer slices (`rec`) over the network, checkpoint reads
 for the rest, one `spotserve_init_s`, and one publication (serialized cutover; unmigrated requests
 replay). Replacements are owned standbys as in `pp_shrink_restart`; once they boot the role
-re-plans and restores its planned shape. Its runs add `summary.pp.<role>.spotserve`:
+re-plans and restores its planned shape. Its runs add `summary.replicas.<role>.spotserve`:
 
 | key | meaning |
 |---|---|
@@ -1853,7 +1853,7 @@ workload, `standard` level. About 546k passes per hour (91k per replica-hour) wi
 | Peak RSS | 442 MB, vs about 368 MB without the flag |
 | Write time at close | 0.5 s |
 
-A pipelined PP pool adds P rows of `pp_stages` per pass. Integer-nanosecond times would save about
+`pass_stages` adds P rows per pass (one at P = 1), not included in the measurement above. Integer-nanosecond times would save about
 2.4 B/pass (12%), so the tables keep f64 seconds like every other table.
 
 The pass replay (`analysis/pp_trace.py`, docs/design/pp-big-models.md §3) reads these tables.
@@ -2194,47 +2194,62 @@ pub enum LaunchOutcome { Launched(InstanceId), Scheduled { id: InstanceId, at: T
 pub enum FailKind { WorkerKilled, NoWorker, Rejected, Dropped, SessionDeadline }
 pub struct FailedInfo { pub id: RequestId, pub instance: Option<InstanceId>, pub reason: FailKind, pub t: Time }
 
-/// Reads reflect state at callback entry. Actions are queued and applied in issue order after the callback
-/// returns, at the same t, before the next §8.2 ordering step. Launch ids are allocated immediately, but
-/// `instance(id)` for an id launched in the same callback returns None until the actions are applied.
-/// Dispatch order at arch §8.2 step 5: for each kill at t (sorted by instance id): on_kill, then on_failed with
-/// that kill's failures; then on_notice for live noticed instances. After any callback whose applied actions
-/// include kill_workers or terminate, the driver steps the engine through the push_first kill reports at t and
-/// calls on_failed with them (recursively; terminates because a worker can be killed once).
-/// resubmit/drop_requests accept only ids currently held failed in the buffer (otherwise Error). Failed requests
-/// neither resubmitted nor dropped stay buffered and are subject to T_abandon / T_gap. set_timer(t < now) and
-/// set_timer(non-finite t) are Errors (t == now is accepted).
-/// launch: slot = lowest free slot in (pool, key_ns) at call time; Unavailable does not reserve it; attempt =
-/// number of earlier can_launch calls for (pool, key_ns, slot) in this run. CORE is single-zone (zone from the experiment).
+// ---- replica-keyed control API (convergence.md §2f, §3; spotlab-core traits.rs / types.rs) ----
+// A replica is logical (ReplicaId); each run of it is an execution, ExecutionKey { replica, generation }.
+// A single-instance replica is the width-1 case; a packed instance hosts k = GPUs / TP width-1 replicas.
+pub enum ReplicaState { Serving, Reconfiguring, Orphaned }
+pub struct ReplicaView { pub key: ExecutionKey, pub role: Role, pub layout: LayoutId, pub market: Market,
+                         pub instance_type: String, pub state: ReplicaState, pub members: Vec<ReplicaMember>,
+                         pub slots: Vec<SlotOccupancy> /* Vacant | PendingLaunch(id) | Attached(member); len == W */,
+                         pub workers: Vec<WorkerRef>, pub draining_since: Option<Time> }
+pub struct Plan { pub role: Role, pub scope: PlanScope /* Single | RoleWide { expected, retire } */,
+                  pub cutover: Cutover /* WhenStopped | AtBatchBoundary */, pub replicas: Vec<ReplicaPlan> }
+// ReplicaPlan { target, layout, slots: Vec<SlotTarget> }; SlotTarget = Vacant | Launch(LaunchRequest)
+//   | KeepReservation(id) | Use(id) | PromoteStandby(id).
+pub struct PlanTicket { pub id: ActionId, pub launches: Vec<(usize, usize, LaunchOutcome)> }  // availability at the call
+pub enum ActionOutcome { Applied { keys: Vec<ExecutionKey>, transaction: Option<RoleTxnId> }, Rejected(ActionError) }
+pub struct ReplicaLost { pub role: Role, pub failed_execution: Option<ExecutionKey> /* None: standby-only loss */,
+                         pub expected_repair: Option<ExecutionKey>, pub cause: LossCause /* PhysicalLoss | Retirement */,
+                         pub failures: Vec<LostRequest> /* replay order */, pub lead_zero: bool,
+                         pub occurred_at: Time, pub detect_at: Time }
+
+/// Every read goes through the driver's ControllerView (driver/view.rs): until a hidden (deferred) loss is
+/// detected, its instances, replicas, role epoch and dead workers read as before the loss, and any action
+/// outcome or migration report it caused is held until right after its on_replica_lost. Actions are queued
+/// and applied in issue order after the callback returns, at the same t. resubmit / drop_requests accept
+/// ids held failed in the buffer; ids still held for an undetected loss are silently skipped; any other id
+/// is an Error. set_timer(t < now) is an Error. Dispatch order at t: arch §8.2.
 pub trait Ctx {
     fn now(&self) -> Time;
     fn instances(&self) -> Vec<InstanceView>;                   // owned, sorted by id
     fn instance(&self, id: InstanceId) -> Option<InstanceView>;
-    fn request_progress(&self, r: &RequestId) -> Option<RequestProgress>;
-    fn flow_estimate_s(&self, bytes: u64, src: &Endpoint, dst: &Endpoint) -> Option<f64>;  // generic rec flow; infers no intent
-    fn migration_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64>;  // decode migration (submit_migration path, src deadline); default flow_estimate_s
-    fn drain(&mut self, inst: InstanceId);
-    fn kill_workers(&mut self, inst: InstanceId);               // IL workers only; instance stays (provider-terminated later)
+    fn replica(&self, id: ReplicaId) -> Option<ReplicaView>;
+    fn role_replicas(&self, role: Role) -> Vec<ReplicaView>;    // ReplicaId order
+    fn instance_replicas(&self, inst: InstanceId) -> Vec<ExecutionKey>;
+    // also: role_epoch, layouts, layout_stages, resident_stage, replica_kv_bytes, transaction,
+    //       planned_placement, request_progress, and the estimates and worker reads below
+    fn reconfigure(&mut self, plan: Plan) -> Result<PlanTicket, ActionError>; // the one membership action
+    fn launch_standby(&mut self, r: LaunchRequest) -> LaunchOutcome;          // unassigned standby
+    fn drain_replica(&mut self, key: ExecutionKey);             // on_replica_drained follows
+    fn kill_workers(&mut self, key: ExecutionKey);              // engine workers only; instances stay
     fn terminate(&mut self, inst: InstanceId);                  // user-initiated (billed; forfeits refund)
-    fn launch(&mut self, r: LaunchRequest) -> LaunchOutcome;    // slot freed at kill/terminate; lowest free slot reused
-    fn promote_standby(&mut self, inst: InstanceId);
     fn resubmit(&mut self, reqs: &[RequestId], at: Time);
     fn drop_requests(&mut self, reqs: &[RequestId]);            // status "dropped"
     fn set_timer(&mut self, t: Time, tag: u64);
-    fn note(&mut self, n: PolicyNote);                          // buffered as Action::Note; opf_note row (policy_notes)
+    fn note(&mut self, n: PolicyNote);                          // opf_note row (policy_notes)
     fn fail(&mut self, msg: String) { panic!("policy error: {msg}") }  // driver: the run fails with "policy error: msg"
 }
 pub trait RecoveryPolicy: Send {
     fn name(&self) -> &'static str;
-    fn on_notice(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, deadline: Time);
-    fn on_kill(&mut self, ctx: &mut dyn Ctx, inst: InstanceId, failed: &[RequestId], lead_zero: bool); // informational list
-    fn on_failed(&mut self, ctx: &mut dyn Ctx, failed: &[FailedInfo]) {                               // default: resubmit now
-        let ids: Vec<_> = failed.iter().map(|f| f.id.clone()).collect(); let t = ctx.now(); ctx.resubmit(&ids, t);
-    }
-    fn on_ready(&mut self, ctx: &mut dyn Ctx, inst: InstanceId);
+    // once per execution with a member slot on inst, in ReplicaId order (None: unassigned standby)
+    fn on_member_notice(&mut self, ctx: &mut dyn Ctx, execution: Option<ExecutionKey>, inst: InstanceId, deadline: Time);
+    fn on_replica_lost(&mut self, ctx: &mut dyn Ctx, lost: &ReplicaLost) { /* default: resubmit lost.failures now */ }
+    fn on_request_failed(&mut self, ctx: &mut dyn Ctx, failed: &[FailedInfo]) { /* NoWorker / Evicted; resubmit now */ }
+    fn on_replica_ready(&mut self, _ctx: &mut dyn Ctx, _execution: Option<ExecutionKey>, _standby: Option<InstanceId>) {}
+    fn on_replica_drained(&mut self, _ctx: &mut dyn Ctx, _execution: ExecutionKey) {}
     fn on_timer(&mut self, _ctx: &mut dyn Ctx, _tag: u64) {}
-    fn on_drained(&mut self, _ctx: &mut dyn Ctx, _inst: InstanceId) {}   // availability.md §3.5.4 (tracked drains)
-    fn wants_drained(&self) -> bool { false }
+    fn on_migration(&mut self, _ctx: &mut dyn Ctx, _ev: &MigrationReport) {}
+    fn on_action(&mut self, _ctx: &mut dyn Ctx, _id: ActionId, _outcome: &ActionOutcome) {}
     fn probe_deferrals(&self, _role: Role) -> ProbeDeferrals { ProbeDeferrals::default() }   // summary.fleet_mix
     fn set_role_targets(&mut self, _targets: &BTreeMap<Role, u32>) {}   // N_target(R), once, at driver construction
 }
@@ -2288,8 +2303,8 @@ pub struct RunningView { pub id: RequestId, pub context_tokens: u32, pub committ
                          pub last_commit_t: Option<Time>, pub phase: Phase, pub max_output_tokens: u32,
                          pub migrating: bool }
 // FailKind gains Evicted; RequestProgress gains last_commit_t: Option<Time>.
-// Ctx gains:
-fn workers(&self, inst: InstanceId) -> Vec<WorkerRef>;
+// Ctx gains (worker reads are keyed by replica since the convergence):
+fn workers(&self, id: ReplicaId) -> Vec<WorkerRef>;            // live leader(s) of a serving replica
 fn worker_requests(&self, w: WorkerRef) -> Vec<RunningView>;      // sorted by id
 fn worker_free_blocks(&self, w: WorkerRef) -> Option<u64>;         // less this callback's migrate reservations
 fn worker_free_seq_slots(&self, w: WorkerRef) -> Option<u32>;      // max_num_seqs - (running + shells), less this callback's migrates
@@ -2300,7 +2315,7 @@ fn decode_step_estimate_s(&self, w: WorkerRef) -> Option<f64>;     // one pass (
 fn expected_commits_per_pass(&self, w: WorkerRef) -> Option<f64>;  // 1, or 1 + a1 + a1·a2 + … under spec
 fn migrate(&mut self, req: &RequestId, dst: WorkerRef) -> MigrationId;   // deferred
 fn cancel_migration(&mut self, id: MigrationId);                  // after the freeze: Error
-fn evict(&mut self, req: &RequestId);                             // deferred; fails Evicted
+fn evict(&mut self, req: &RequestId);                             // deferred; fails Evicted (on_request_failed)
 fn oracle_target_output_tokens(&self, req: &RequestId) -> Option<u32> { None }  // oracle_* policies ONLY (driver: None for others)
 fn migration_after_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64>; // copy after src node's in-flight migrations (default migration_estimate_s)
 fn worker_gpus(&self, w: WorkerRef) -> Option<u32> { None }        // replica world size (tp)
@@ -2310,7 +2325,7 @@ fn kv_bytes_for_tokens(&self, w: WorkerRef, tokens: u32) -> Option<u64> { None }
 fn on_migration(&mut self, _ctx: &mut dyn Ctx, _ev: &MigrationReport) {}
 ```
 
-Engine reports are dispatched to `on_migration` after the engine step (after that step's `on_failed`); refusals (`Precondition`, `NoCapacity` at `begin_migration`, or a noticed destination) right after the issuing callback's actions, at the same t. `MigrationKind::Frozen.bytes` is the migration's total (phase 1 + delta under `two_phase`). `spotlab::policy::by_name(name, &PolicyParams, &PolicyInputs)`; `PolicyInputs.output_survival` is the empirical output-length distribution of one request-form draw at `[policy] survival_seed_base` (default `seed_base`); `PolicyInputs.max_gap_g_s` is the tightest finite `max_gap_g_s` over the run's SLO classes (+∞ without one), the `g` of `admission_hybrid`.
+Engine reports are dispatched to `on_migration` after the engine step (one caused by a hidden loss waits until right after that loss's `on_replica_lost`); refusals (`Precondition`, `NoCapacity` at `begin_migration`, or a noticed destination) right after the issuing callback's actions, at the same t. `MigrationKind::Frozen.bytes` is the migration's total (phase 1 + delta under `two_phase`). Policies are built by `spotlab::policy::build(name, &PolicyParams, &PolicyInputs)` (replica-keyed; `vllm_restart` is an alias of `drain`); `PolicyInputs.output_survival` is the empirical output-length distribution of one request-form draw at `[policy] survival_seed_base` (default `seed_base`); `PolicyInputs.max_gap_g_s` is the tightest finite `max_gap_g_s` over the run's SLO classes (+∞ without one), the `g` of `admission_hybrid`.
 
 **Shared read-only data** (traces, catalog, timing engines) is passed as `Arc<T: Sync>`, so runs can be built on the planner thread and executed under rayon.
 
