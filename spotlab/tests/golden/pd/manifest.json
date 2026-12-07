@@ -65,7 +65,12 @@
       "sharing": "max_min"
     },
     "handoff": {
+      "connector": "nixl",
       "flow_cap_bytes_per_s": 200000000000.0,
+      "kv_layers": [
+        null,
+        null
+      ],
       "requested": "auto",
       "resolved": "rdma",
       "roles": [

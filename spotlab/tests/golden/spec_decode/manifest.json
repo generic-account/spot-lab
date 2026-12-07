@@ -62,7 +62,11 @@
       "sharing": "max_min"
     },
     "handoff": {
+      "connector": "nixl",
       "flow_cap_bytes_per_s": null,
+      "kv_layers": [
+        null
+      ],
       "requested": "auto",
       "resolved": null,
       "roles": [],
