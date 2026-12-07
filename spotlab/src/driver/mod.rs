@@ -79,7 +79,7 @@ use spotlab_core::provider::LaunchLocation;
 use spotlab_core::{
     AbortReason, Availability, EnvironmentProcess, EventId, FailKind, FailedInfo, InstanceId,
     LifecycleState, Market, MigrationId, MigrationKind, MigrationReport, OpenLoopSource, Outcome,
-    Peek, PoolEvent, PoolKey, PpPhysicalLossKind, ProviderModel,
+    Peek, PoolEvent, PoolKey, PhysicalLossKind, ProviderModel,
     ReplicaId, ReplicaMember, ReplicaState, RequestId, Role, SessionSource, Time, Timeline, VictimModel, WindowOutcome, WorkerRef,
 };
 use spotlab_core::RecoveryPolicy;
@@ -1552,8 +1552,8 @@ impl Driver {
     /// detection (arch §8.9).
     fn end_instance_as(&mut self, id: InstanceId, kind: EndKind, defer: bool) -> Result<(), String> {
         let loss_kind = match kind {
-            EndKind::ProviderKill => PpPhysicalLossKind::ProviderKill,
-            EndKind::UserTerminate => PpPhysicalLossKind::UserTerminate,
+            EndKind::ProviderKill => PhysicalLossKind::ProviderKill,
+            EndKind::UserTerminate => PhysicalLossKind::UserTerminate,
         };
         self.rt_note_victim(id, loss_kind, defer);
         self.rt_end_instance(id, kind, defer)?;
@@ -2250,7 +2250,7 @@ impl Driver {
             self.rt_settle_losses();
             self.rt_detect_due(self.now)?;
             self.dispatch_detected()?;
-            self.pp_dispatch_actions()?;
+            self.dispatch_actions()?;
         }
         // IL patch 8: refusals (and kill reports' migration aborts) at the same t.
         self.flush_mig_reports()
@@ -2425,7 +2425,7 @@ impl Driver {
                 Action::Reconfigure(id, plan, launches) => {
                     // `None`: the outcome is held for a hidden cause (spec §3.3, B5).
                     let old = self.rt.superseded.remove(&id);
-                    if let Some(result) = self.apply_pp_plan(id, plan, Some(launches), subject)? {
+                    if let Some(result) = self.apply_replica_plan(id, plan, launches, subject)? {
                         if let Some(old) = old {
                             self.rt.action_results.push_back((old, result.clone()));
                         }

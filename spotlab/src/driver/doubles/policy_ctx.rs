@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::policy::v3::api::{
+use crate::policy::api::{
     ActionError, ActionId, ActionOutcome, Ctx, Endpoint, ExecutionKey, FailKind, InstanceId,
     InstanceSlot, InstanceView, KeyNs, LaunchOutcome, LaunchPurpose, LaunchRequest, LayoutId,
     LifecycleState, LossCause, LostRequest, Market, MigrationId, PhysicalLoss, PhysicalLossKind,

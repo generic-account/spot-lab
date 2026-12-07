@@ -916,7 +916,7 @@ fn configured_pp1_uses_membership_and_v3_output_at_every_level() {
 /// PP recovery option (c), `pp_shrink_restart` (pp.md §6.5 "Restart smaller on survivors").
 mod shrink {
     use super::*;
-    use crate::policy::v3::shrink::ShrinkRestart;
+    use crate::policy::shrink::ShrinkRestart;
     use crate::policy::{PpRestore, ShrinkParams};
 
     struct Logged<P: RecoveryPolicy> { inner: P, log: Arc<Mutex<PpLog>> }

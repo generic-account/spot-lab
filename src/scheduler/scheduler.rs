@@ -1839,10 +1839,6 @@ impl Scheduler {
         request.num_prompt_tokens + request.num_output_tokens
     }
 
-    fn tokens_to_schedule(&self, request: &Request, token_budget: u32) -> u32 {
-        self.tokens_to_schedule_from(request, request.num_computed_tokens, token_budget)
-    }
-
     /// Whether admitting `request` keeps every running request able to grow
     /// to its bound (prompt + max output, capped at `max_model_len − 1` by
     /// the length stop) without preemption. Conservative: assumes all

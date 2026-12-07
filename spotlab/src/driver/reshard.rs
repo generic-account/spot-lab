@@ -54,7 +54,7 @@
 //! resolved per-flow cap.
 
 use inference_lab::request::Request;
-use spotlab_core::{PpActionId, PpRoleTxnId, PpStageInfo};
+use spotlab_core::{ActionId, RoleTxnId, StageInfo};
 
 use super::loss::{CauseId, HeldReport};
 use super::view::{ControllerView, FenceBreak};
@@ -136,7 +136,7 @@ impl TxnFence {
 }
 
 pub(in crate::driver) struct ReshardTxn {
-    id: PpRoleTxnId,
+    id: RoleTxnId,
     role: Role,
     started: Time,
     phase: TxnPhase,
@@ -217,15 +217,15 @@ impl Driver {
     /// (spec §3.3, B5).
     pub(in crate::driver) fn apply_rolewide(
         &mut self,
-        id: PpActionId,
-        plan: PpPlan,
-    ) -> Result<Option<PpActionOutcome>, String> {
+        id: ActionId,
+        plan: Plan,
+    ) -> Result<Option<ActionOutcome>, String> {
         let txn = match self.validate_rolewide(&plan) {
             Ok(txn) => txn,
             Err(e) => {
                 let causes = self.rolewide_hidden_causes(&plan);
-                let held = HeldReport::Action(id, PpActionOutcome::Rejected(e.clone()));
-                return Ok(self.loss.hold_report(causes, held).map(|_| PpActionOutcome::Rejected(e)));
+                let held = HeldReport::Action(id, ActionOutcome::Rejected(e.clone()));
+                return Ok(self.loss.hold_report(causes, held).map(|_| ActionOutcome::Rejected(e)));
             }
         };
         let keys: Vec<ExecutionKey> = plan
@@ -252,13 +252,13 @@ impl Driver {
         if ready {
             self.txn_cutover()?;
         }
-        Ok(Some(PpActionOutcome::Applied { keys, transaction: Some(id) }))
+        Ok(Some(ActionOutcome::Applied { keys, transaction: Some(id) }))
     }
 
     /// The hidden causes a role-wide plan touches: masked advances of the role epoch since the
     /// plan's `expected`, and hidden losses of the plan's devices and of the members of the
     /// executions it names.
-    fn rolewide_hidden_causes(&self, plan: &PpPlan) -> BTreeSet<CauseId> {
+    fn rolewide_hidden_causes(&self, plan: &Plan) -> BTreeSet<CauseId> {
         let PlanScope::RoleWide { expected, retire } = &plan.scope else { return BTreeSet::new() };
         let mut ids: BTreeSet<InstanceId> = plan
             .replicas
@@ -299,8 +299,8 @@ impl Driver {
         causes
     }
 
-    fn validate_rolewide(&mut self, plan: &PpPlan) -> Result<ReshardTxn, PpActionError> {
-        use PpActionError::*;
+    fn validate_rolewide(&mut self, plan: &Plan) -> Result<ReshardTxn, ActionError> {
+        use ActionError::*;
         let PlanScope::RoleWide { expected, retire } = &plan.scope else { return Err(InvalidPlan) };
         let role = plan.role;
         // B5: `expected` is judged against the visible (masked) epoch; a plan stale only
@@ -420,8 +420,8 @@ impl Driver {
                 return Err(Conflict);
             }
             // Freezing needs stage-event timing (every configured PP role of width >= 2 has it).
-            if !self.engine.pp_pipelined(worker) {
-                return Err(PpActionError::Unsupported);
+            if !self.engine.has_stage_timing(worker) {
+                return Err(ActionError::Unsupported);
             }
             sources.push((self.rt.replicas[r.0].key(), worker));
         }
@@ -433,7 +433,7 @@ impl Driver {
             .into_iter()
             .filter(|r| !retained.contains(r) && !targeted.contains(r))
             .collect();
-        let id = PpRoleTxnId(self.rt.next_txn);
+        let id = RoleTxnId(self.rt.next_txn);
         self.rt.next_txn += 1;
         // Fence: the frozen sources' members and the targets' devices.
         let mut fence = TxnFence::default();
@@ -571,7 +571,7 @@ impl Driver {
         self.tr(|| format!("reshard:{}:abort", txn.id.0));
         for k in txn.fenced_keys() {
             if self.rt_current(k) {
-                self.rt_invalidate(k, Some(PpRetirement::Reconfigure))?;
+                self.rt_invalidate(k, Some(RetirementKind::Reconfigure))?;
             }
         }
         for c in txn.contexts {
@@ -668,7 +668,7 @@ impl Driver {
             }
         }
         for &(k, _) in &txn.sources {
-            self.rt_invalidate(k, Some(PpRetirement::Reconfigure))?;
+            self.rt_invalidate(k, Some(RetirementKind::Reconfigure))?;
         }
         self.rt_settle_losses();
         // The transaction's own retirements moved the role epoch: expect the new one.
@@ -1035,7 +1035,7 @@ impl Driver {
         let mut workers = Vec::new();
         for &key in &txn.keys {
             let worker = self.rt.pending_activations.remove(&key).unwrap();
-            self.engine.activate_pp_worker(worker)?;
+            self.engine.activate_worker(worker)?;
             let group = self.rt.replicas.get_mut(key.replica.0).unwrap();
             let ids: Vec<_> = group.slots.iter().map(|s| s.occupant.unwrap()).collect();
             let layout = group.layout;
@@ -1096,7 +1096,7 @@ impl Driver {
 
     // ---- Ctx reads (pp_spotserve)
 
-    pub(in crate::driver) fn pp_layout_stage_info(&self, role: Role, layout: LayoutId) -> Vec<PpStageInfo> {
+    pub(in crate::driver) fn pp_layout_stage_info(&self, role: Role, layout: LayoutId) -> Vec<StageInfo> {
         self.rt.layout(role, layout).map(|l| l.stage_info.clone()).unwrap_or_default()
     }
 
@@ -1112,7 +1112,7 @@ impl Driver {
         g.worker.map_or(0, |w| self.engine.worker_context_bytes(w))
     }
 
-    pub(in crate::driver) fn pp_txn_of(&self, role: Role) -> Option<PpRoleTxnId> {
+    pub(in crate::driver) fn pp_txn_of(&self, role: Role) -> Option<RoleTxnId> {
         self.rt.txn.as_ref().filter(|t| t.role == role).map(|t| t.id)
     }
 
@@ -1196,6 +1196,6 @@ impl Driver {
     }
 }
 
-fn layer_counts(stages: &[PpStageInfo]) -> Vec<u32> {
+fn layer_counts(stages: &[StageInfo]) -> Vec<u32> {
     stages.iter().map(|s| s.layers).collect()
 }

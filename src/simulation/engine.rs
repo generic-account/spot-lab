@@ -991,8 +991,6 @@ enum EventKind {
         pool: PoolId,
         worker: usize,
     },
-    /// Deprecated `release_pp_batch`: run one pending start at this time.
-    FlushStart,
     /// The next transfer on the memory graph (a hand-off or a tier
     /// promotion) is due to complete under the rates in force when it was
     /// scheduled. `generation` invalidates events made stale by a later
@@ -1808,8 +1806,7 @@ impl Engine {
             .ok_or_else(|| format!("pool {pool} has no NIC template"))?;
         let mut graph = self.topology.memory.lock().unwrap();
         if p.spec.pp.is_some() {
-            #[allow(deprecated)]
-            return Ok(graph.reserve_pp_node(pool, nic));
+            return Ok(graph.reserve_stage_node(pool, nic));
         }
         let node = graph.reserve_node(pool, nic);
         self.reserved_nodes.insert(node, pool);
@@ -1824,11 +1821,6 @@ impl Engine {
         self.topology.memory.lock().unwrap().end_node(node)?;
         self.reserved_nodes.remove(&node);
         Ok(())
-    }
-
-    /// Deprecated alias of [`Self::end_node`].
-    pub fn end_pp_node(&mut self, node: usize) -> Result<(), String> {
-        self.end_node(node)
     }
 
     /// SPOTLAB: patch 3. [`Self::add_worker`] with explicit placement and an
@@ -1950,16 +1942,6 @@ impl Engine {
             },
         );
         Ok(())
-    }
-
-    /// Deprecated alias of [`Self::activate_worker`] for a PP worker.
-    pub fn activate_pp_worker(&mut self, worker: WorkerId) -> Result<(), String> {
-        let &(pool, _) = self.topology.slot_of.get(&worker)
-            .ok_or_else(|| format!("no worker {worker} in the topology"))?;
-        if self.topology.pools[pool].spec.pp.is_none() {
-            return Err(format!("worker {worker} is not a PP worker"));
-        }
-        self.activate_worker(worker)
     }
 
     /// Publish a starting worker now, at the driver's start fence, after the physical events
@@ -3499,10 +3481,6 @@ impl Engine {
                 self.worker_wake(pool, worker)?;
                 StepOutcome::new(now, StepKind::Iteration)
             }
-            EventKind::FlushStart => {
-                self.run_next_start()?;
-                StepOutcome::new(now, StepKind::Iteration)
-            }
             EventKind::FlowDrain { generation } => {
                 if generation == self.flow_generation {
                     self.flow_due = None;
@@ -4712,17 +4690,16 @@ mod tests {
         assert_eq!(graph.node_of(1), 2);
         assert_eq!(graph.next_node(), 5);
         assert!((0..5).all(|node| graph.nic(node).is_some()));
-        assert!((0..4).all(|node| graph.pp_node_live(node) == Some(true)));
-        assert_eq!(graph.pp_node_live(4), None);
+        assert!((0..4).all(|node| graph.node_live(node) == Some(true)));
     }
 
     #[test]
     fn pp_retired_worker_releases_live_members_for_reattachment() {
         let (cluster, model, scheduler) = pp_fixture();
         let mut engine = Engine::new(Topology::aggregated_pp(cluster, model, scheduler, 2).unwrap());
-        assert!(engine.end_pp_node(1).is_err());
+        assert!(engine.end_node(1).is_err());
         engine.kill_worker(0, WorkerId(0)).unwrap();
-        assert_eq!(engine.memory().lock().unwrap().pp_node_live(1), Some(true));
+        assert_eq!(engine.memory().lock().unwrap().node_live(1), Some(true));
         let replacement = engine.reserve_node(0).unwrap();
         assert_eq!(replacement, 2);
         let worker = engine
@@ -4827,14 +4804,14 @@ mod tests {
             let mut graph = engine.memory().lock().unwrap();
             assert!(graph.submit_external("retired", cached_src.clone(), 1, None, 0.0).is_err());
         }
-        engine.end_pp_node(1).unwrap();
+        engine.end_node(1).unwrap();
         let error = engine
             .add_worker_at(0, Placement::MemberNodes(&[0, 1]), None)
             .unwrap_err();
         assert!(error.contains("dead"), "{error}");
         assert!(engine.set_edge_capacity(tx, 1e9).is_err());
         let mut graph = engine.memory().lock().unwrap();
-        assert_eq!(graph.pp_node_live(1), Some(false));
+        assert_eq!(graph.node_live(1), Some(false));
         assert_eq!(graph.next_node(), 3);
         assert_eq!(graph.nic(1).unwrap().tx.total, tx);
         assert!(graph.estimate_flow(&Endpoint::Network, &Endpoint::Node(1), 1, None).unwrap().is_finite());
@@ -4842,10 +4819,20 @@ mod tests {
         assert!(graph.submit_external("stale-src", cached_src, 1, None, 0.0).is_err());
         assert!(graph.submit_external("stale-dst", cached_dst, 1, None, 0.0).is_err());
         graph.submit_external("survivor", survivor_path, 1, None, 0.0).unwrap();
-        assert!(graph.submit_handoff("handoff", 0, 1, 1, 0.0).is_err());
-        assert!(graph.submit_migration("migration", 0, 1, 1, 0.0, None, 0.0).is_err());
-        assert!(graph.estimate_handoff(0, 1, 1).unwrap().is_finite());
-        assert!(graph.estimate_migration(0, 1, 1, None, None).unwrap().is_finite());
+        let spec = |kind| crate::kv_cache::KvTransferSpec {
+            from: 0,
+            from_layers: &[1],
+            to: 1,
+            to_layers: &[1],
+            bytes: 1,
+            kind,
+        };
+        let handoff = spec(crate::kv_cache::KvTransferKind::Handoff);
+        let migration = spec(crate::kv_cache::KvTransferKind::Migration { setup_s: 0.0, cap_bytes_per_s: None });
+        assert!(graph.submit_kv_transfer("handoff", &handoff, 0.0).is_err());
+        assert!(graph.submit_kv_transfer("migration", &migration, 0.0).is_err());
+        assert!(graph.estimate_kv_transfer(&handoff).unwrap().is_finite());
+        assert!(graph.estimate_kv_transfer(&migration).unwrap().is_finite());
     }
 
     #[test]

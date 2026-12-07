@@ -528,10 +528,10 @@ mod tests {
 
     #[test]
     fn b5_report_for_hidden_target_held_until_detection() {
-        use spotlab_core::{PpActionError, PpActionId, PpActionOutcome};
+        use spotlab_core::{ActionError, ActionId, ActionOutcome};
         let mut p = LossPipeline::new();
         hidden_kill(&mut p, 1, 0, 10, 0.0, 5.0);
-        let rej = HeldReport::Action(PpActionId(1), PpActionOutcome::Rejected(PpActionError::Conflict));
+        let rej = HeldReport::Action(ActionId(1), ActionOutcome::Rejected(ActionError::Conflict));
         let causes = ControllerView::new(&p).hidden_causes_for_instances([InstanceId(1)]);
         assert!(p.hold_report(causes, rej.clone()).is_none());
         let d = p.pop_due(5.0).unwrap();

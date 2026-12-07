@@ -734,50 +734,13 @@ impl Engine {
         self.pp_trace.as_mut().map(std::mem::take)
     }
 
-    // ---- Deprecated forwarding aliases (the `spotlab` crate's PP-named calls) ----
-
-    /// Deprecated alias of [`Self::freeze_worker`] for a pipelined worker.
-    pub fn freeze_pp_worker(&mut self, worker: WorkerId) -> Result<(), String> {
-        if !self.pp_pipelined(worker) {
-            return Err(format!("worker {worker} is not a live pipelined PP worker"));
-        }
-        self.freeze_worker(worker)
-    }
-
-    /// Deprecated: a live worker with stage-event timing (`Timeline::Stages`).
-    pub fn pp_pipelined(&self, worker: WorkerId) -> bool {
+    /// Whether `worker` is live with stage-event timing (`Timeline::Stages`): the timing a
+    /// freeze and a context export need.
+    pub fn has_stage_timing(&self, worker: WorkerId) -> bool {
         self.topology.slot_of.get(&worker).is_some_and(|&(pool, slot)| {
             let leader = self.topology.pools[pool].leader_of(slot);
             self.pipe(pool, leader).is_some_and(BatchPipe::is_stages)
         })
-    }
-
-    /// Deprecated alias of [`Self::worker_quiesced`] for a pipelined worker.
-    pub fn pp_quiesced(&self, worker: WorkerId) -> bool {
-        self.pp_pipelined(worker) && self.worker_quiesced(worker)
-    }
-
-    /// Deprecated: whether any pipelined (`P >= 2`) worker has a batch in flight (the legacy
-    /// run-end check; see [`Self::has_batches_in_flight`] for every P).
-    pub fn pp_batches_in_flight(&self) -> bool {
-        // Only pools whose spec (or a variant) has stage timing run `Stages` pipes.
-        self.topology.pools.iter().any(|p| {
-            (p.spec.pp_timing.is_some() || p.spec.pp_variants.iter().any(|v| v.timing.is_some()))
-                && p.live().any(|w| w.pipe.as_ref().is_some_and(|pp| pp.is_stages() && pp.in_flight() > 0))
-        })
-    }
-
-    /// Deprecated alias of [`Self::has_pending_starts`].
-    pub fn pp_batch_pending(&self) -> bool {
-        self.has_pending_starts()
-    }
-
-    /// Deprecated: release one pending start as a heap event at the current time (the next
-    /// `step` runs it and reports what it did). Prefer [`Self::flush_next_start`].
-    pub fn release_pp_batch(&mut self) {
-        if self.has_pending_starts() {
-            self.push(self.current_time, EventKind::FlushStart);
-        }
     }
 
     // -----------------------------------------------------------------------------------------

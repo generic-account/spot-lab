@@ -466,7 +466,7 @@ fn deferred_kill_parks_routed_requests_until_removal() {
     assert_eq!(committed, 2);
     e.kill_worker_deferred(0, WorkerId(0)).unwrap();
     assert!(e.worker_dead(WorkerId(0)));
-    assert!(!e.pp_batches_in_flight());
+    assert!(!e.has_batches_in_flight());
     let o = e.step().unwrap();
     assert_eq!(o.kind, StepKind::Report);
     assert_eq!(o.failed.len(), 1);
@@ -506,7 +506,7 @@ fn async_v2_deferred_kill_frees_private_kv_and_replays_cleanly() {
         (s.active_or_reserved_bytes, s.resident_prefix_bytes)
     };
     let mut committed = 0u32;
-    while !(committed >= 6 && e.pp_batches_in_flight() && outstanding(&e, 0).0 > 0) {
+    while !(committed >= 6 && e.has_batches_in_flight() && outstanding(&e, 0).0 > 0) {
         let o = e.step().unwrap();
         committed += o.committed.iter().map(|c| c.tokens).sum::<u32>();
         assert!(o.failed.is_empty() && o.kind != StepKind::Report);

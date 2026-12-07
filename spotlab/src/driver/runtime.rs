@@ -9,8 +9,8 @@
 //! `callbacks.rs`.
 
 use spotlab_core::{
-    Cutover, ExecutionKey, LaunchOutcome, LayoutId, PlanScope, PpActionError, PpActionId, PpActionOutcome,
-    PpPlan, PpRetirement, ReplicaTarget, RoleEpoch, SlotOccupancy,
+    Cutover, ExecutionKey, LaunchOutcome, LayoutId, PlanScope, ActionError, ActionId, ActionOutcome,
+    Plan, RetirementKind, ReplicaTarget, RoleEpoch, SlotOccupancy,
     SlotTarget,
 };
 
@@ -52,7 +52,7 @@ pub struct PpReshardSpec {
     /// `spotserve_init_s`: reconfiguration setup after the last member's load.
     pub init_s: f64,
     /// Decoder layers and resident weight bytes per stage of every layout of the role.
-    pub stages: BTreeMap<LayoutId, Vec<spotlab_core::PpStageInfo>>,
+    pub stages: BTreeMap<LayoutId, Vec<spotlab_core::StageInfo>>,
     /// Usable HBM per member (`(HBM × utilization − workspace) × TP`) for the staging check;
     /// `None` leaves staging unchecked (fixtures).
     pub member_capacity_bytes: Option<u64>,
@@ -123,10 +123,10 @@ pub(crate) struct ReplicaRuntime {
     loads: BTreeSet<LoadIntent>,
     next_action: u64,
     /// Each target replica's revision at the call (`None` for a new replica), plan order.
-    action_revision: BTreeMap<PpActionId, Vec<Option<u64>>>,
-    pub action_results: VecDeque<(PpActionId, PpActionOutcome)>,
+    action_revision: BTreeMap<ActionId, Vec<Option<u64>>>,
+    pub action_results: VecDeque<(ActionId, ActionOutcome)>,
     /// A plan → the earlier plan of the same callback it superseded (which gets its outcome).
-    pub superseded: BTreeMap<PpActionId, PpActionId>,
+    pub superseded: BTreeMap<ActionId, ActionId>,
     dispatching_actions: bool,
     pub collecting: bool,
     pub events: Vec<ReplicaEventRec>,
@@ -505,8 +505,8 @@ impl Driver {
     // ---------------------------------------------------------------------------------------
     // plans (replica-keyed actions)
 
-    pub(super) fn pp_action_id(&mut self, keys: &[Option<ExecutionKey>]) -> PpActionId {
-        let id = PpActionId(self.rt.next_action);
+    pub(super) fn plan_action_id(&mut self, keys: &[Option<ExecutionKey>]) -> ActionId {
+        let id = ActionId(self.rt.next_action);
         self.rt.next_action += 1;
         let revisions =
             keys.iter().map(|k| k.and_then(|k| self.rt.replicas.get(k.replica.0)).map(|r| r.revision)).collect();
@@ -514,9 +514,9 @@ impl Driver {
         id
     }
 
-    fn rt_action_current(&self, key: ExecutionKey, revision: Option<u64>) -> Result<(), PpActionError> {
+    fn rt_action_current(&self, key: ExecutionKey, revision: Option<u64>) -> Result<(), ActionError> {
         if !self.rt_current(key) || revision != Some(self.replica(key).revision) {
-            return Err(PpActionError::StaleGeneration);
+            return Err(ActionError::StaleGeneration);
         }
         Ok(())
     }
@@ -531,10 +531,10 @@ impl Driver {
         (k as usize).saturating_sub(others.len())
     }
 
-    /// `v3`: a replica-keyed plan of any width (launches reserved at the call; packed width-1
-    /// seats; `PromoteStandby`). Without it, the legacy PP-only rules.
-    fn validate_pp_plan(&self, plan: &PpPlan, revision: Option<u64>, v3: bool) -> Result<Market, PpActionError> {
-        use PpActionError::*;
+    /// A replica-keyed plan of any width (launches reserved at the call; packed width-1 seats;
+    /// `PromoteStandby`).
+    fn validate_plan(&self, plan: &Plan, revision: Option<u64>) -> Result<Market, ActionError> {
+        use ActionError::*;
         if let PlanScope::RoleWide { expected, .. } = &plan.scope {
             // Role-wide plans go through `apply_rolewide` (pp_spotserve only).
             return Err(if *expected != self.rt.role_epochs[&plan.role] { StaleRoleEpoch } else { Unsupported });
@@ -561,34 +561,32 @@ impl Driver {
                 if r.role != plan.role {
                     return Err(InvalidPlan);
                 }
-                // v3 `WhenStopped` plans on a serving replica are staged (its seats reserved,
-                // authorized when it stops), as for a draining one; legacy PP plans conflict.
-                // A v3 plan may fill the vacant slots of a replica being built (a standby
-                // assignment): its reservations are kept as they are.
-                let fills = v3
-                    && r.layout == target.layout
+                // `WhenStopped` plans on a serving replica are staged (its seats reserved,
+                // authorized when it stops), as for a draining one. A plan may fill the vacant
+                // slots of a replica being built (a standby assignment): its reservations are
+                // kept as they are.
+                let fills = r.layout == target.layout
                     && r.slots.iter().zip(&target.slots).all(|(s, t)| match (s.occupant, t) {
                         (Some(o), SlotTarget::KeepReservation(id) | SlotTarget::Use(id)) => o == *id,
                         (Some(_), _) => false,
                         (None, _) => s.launch_req.is_none(),
                     });
-                if (r.authorized && !fills) || (r.state == ReplicaState::Serving && !r.draining && !v3) {
+                if r.authorized && !fills {
                     return Err(Conflict);
                 }
                 if r.layout != target.layout {
-                    return self.validate_pp_relayout(plan, key, spec.instance_type.as_str());
+                    return self.validate_relayout(plan, key, spec.instance_type.as_str());
                 }
                 Some((key, r))
             }
         };
-        // v3: the plan's slots set the replica's market (one per replica): an on-demand
-        // fallback launch or an on-demand standby re-markets a spot replica. Legacy PP plans
-        // keep the replica's market.
-        let mut market = if v3 { None } else { existing.map(|(_, r)| r.market) };
+        // The plan's slots set the replica's market (one per replica): an on-demand fallback
+        // launch or an on-demand standby re-markets a spot replica.
+        let mut market = None;
         let mut used = BTreeSet::new();
-        // A v3 plan for a stopped replica decides every slot: a survivor's reservation carried
+        // A plan for a stopped replica decides every slot: a survivor's reservation carried
         // over from the stop (`rt_settle_loss`) yields to a launch, a promotion or a vacancy.
-        let overridable = v3 && existing.is_some_and(|(_, r)| r.state == ReplicaState::Orphaned);
+        let overridable = existing.is_some_and(|(_, r)| r.state == ReplicaState::Orphaned);
         for (slot, target) in target.slots.iter().enumerate() {
             let prior = existing.and_then(|(_, r)| r.slots[slot].occupant);
             let blocking = prior.filter(|_| !overridable);
@@ -615,7 +613,6 @@ impl Driver {
                     }
                     launch.market
                 }
-                SlotTarget::PromoteStandby(_) if !v3 => return Err(InvalidPlan),
                 SlotTarget::PromoteStandby(id) => {
                     let inst = self
                         .insts
@@ -633,7 +630,7 @@ impl Driver {
                     }
                     inst.phys.market
                 }
-                SlotTarget::KeepReservation(id) | SlotTarget::Use(id) if v3 && width == 1 => {
+                SlotTarget::KeepReservation(id) | SlotTarget::Use(id) if width == 1 => {
                     // Packed width-1 seats: a live instance of the role with a free seat.
                     let inst = self
                         .insts
@@ -705,8 +702,8 @@ impl Driver {
     /// `Use` names a survivor this execution reserved (any old slot) or a booted, unassigned
     /// standby; `Launch` fills a slot; `KeepReservation` is not meaningful and is rejected.
     /// Old reservations the plan drops must be booted (they are released, still billed).
-    fn validate_pp_relayout(&self, plan: &PpPlan, key: ExecutionKey, instance_type: &str) -> Result<Market, PpActionError> {
-        use PpActionError::*;
+    fn validate_relayout(&self, plan: &Plan, key: ExecutionKey, instance_type: &str) -> Result<Market, ActionError> {
+        use ActionError::*;
         let r = self.replica(key);
         if r.state != ReplicaState::Orphaned {
             return Err(Conflict);
@@ -773,13 +770,13 @@ impl Driver {
         Ok(r.market)
     }
 
-    pub(super) fn apply_pp_plan(
+    pub(super) fn apply_replica_plan(
         &mut self,
-        id: PpActionId,
-        plan: PpPlan,
-        pre: Option<Vec<PlanLaunch>>,
+        id: ActionId,
+        plan: Plan,
+        pre: Vec<PlanLaunch>,
         subject: Option<InstanceId>,
-    ) -> Result<Option<PpActionOutcome>, String> {
+    ) -> Result<Option<ActionOutcome>, String> {
         if matches!(plan.scope, PlanScope::RoleWide { .. })
             && self.role_spec(plan.role).and_then(|s| s.pp.as_ref()).is_some_and(|p| p.reshard.is_some())
         {
@@ -788,19 +785,18 @@ impl Driver {
             return self.apply_rolewide(id, plan);
         }
         let revisions = self.rt.action_revision.remove(&id).unwrap_or_default();
-        let v3 = pre.is_some();
         if plan.replicas.len() <= 1 {
             let revision = revisions.first().copied().flatten();
-            return Ok(Some(match self.apply_one_plan(plan, revision, pre, v3, subject)? {
-                Ok(key) => PpActionOutcome::Applied { keys: vec![key], transaction: None },
-                Err(err) => PpActionOutcome::Rejected(err),
+            return Ok(Some(match self.apply_one_plan(plan, revision, pre, subject)? {
+                Ok(key) => ActionOutcome::Applied { keys: vec![key], transaction: None },
+                Err(err) => ActionOutcome::Rejected(err),
             }));
         }
         // Several replicas in one plan (packed width-1 seats sharing one launch or promotion):
         // each in plan order, so a later replica's `KeepReservation` sees the instance an
         // earlier one launched or promoted. A rejection stops the plan: if nothing applied it
         // is the outcome, else the applied prefix is (the rest's reserved launches are freed).
-        let mut pre = pre.unwrap_or_default();
+        let mut pre = pre;
         let (role, scope, cutover) = (plan.role, plan.scope.clone(), plan.cutover);
         let mut keys = Vec::new();
         for (i, rp) in plan.replicas.into_iter().enumerate() {
@@ -810,41 +806,39 @@ impl Driver {
                 .map(|l| PlanLaunch { replica: 0, ..l.clone() })
                 .collect();
             pre.retain(|l| l.replica != i);
-            let one = PpPlan { role, scope: scope.clone(), cutover, replicas: vec![rp] };
+            let one = Plan { role, scope: scope.clone(), cutover, replicas: vec![rp] };
             let revision = revisions.get(i).copied().flatten();
-            match self.apply_one_plan(one, revision, v3.then_some(mine), v3, subject)? {
+            match self.apply_one_plan(one, revision, mine, subject)? {
                 Ok(key) => keys.push(key),
                 Err(err) => {
-                    self.rt_drop_plan_launches(v3.then_some(std::mem::take(&mut pre)));
+                    self.rt_drop_plan_launches(std::mem::take(&mut pre));
                     if keys.is_empty() {
-                        return Ok(Some(PpActionOutcome::Rejected(err)));
+                        return Ok(Some(ActionOutcome::Rejected(err)));
                     }
                     break;
                 }
             }
         }
-        Ok(Some(PpActionOutcome::Applied { keys, transaction: None }))
+        Ok(Some(ActionOutcome::Applied { keys, transaction: None }))
     }
 
-    /// One replica's plan of [`Self::apply_pp_plan`]: validated, then applied.
+    /// One replica's plan of [`Self::apply_replica_plan`]: validated, then applied.
     fn apply_one_plan(
         &mut self,
-        plan: PpPlan,
+        plan: Plan,
         revision: Option<u64>,
-        pre: Option<Vec<PlanLaunch>>,
-        v3: bool,
+        pre: Vec<PlanLaunch>,
         subject: Option<InstanceId>,
-    ) -> Result<Result<ExecutionKey, PpActionError>, String> {
-        let market = match self.validate_pp_plan(&plan, revision, v3) {
+    ) -> Result<Result<ExecutionKey, ActionError>, String> {
+        let market = match self.validate_plan(&plan, revision) {
             Ok(market) => market,
             Err(err) => {
                 self.rt_drop_plan_launches(pre);
                 return Ok(Err(err));
             }
         };
-        let pre_list = pre.unwrap_or_default();
         let mut pre: BTreeMap<usize, Option<LaunchAction>> =
-            pre_list.into_iter().filter(|l| l.replica == 0).map(|l| (l.slot, l.launch)).collect();
+            pre.into_iter().filter(|l| l.replica == 0).map(|l| (l.slot, l.launch)).collect();
         let target = plan.replicas.into_iter().next().unwrap();
         let key = match target.target {
             ReplicaTarget::Existing(key) => key,
@@ -852,9 +846,7 @@ impl Driver {
         };
         let stopped = self.replica(key).state == ReplicaState::Orphaned;
         self.replica_mut(key).revision += 1;
-        if v3 {
-            self.replica_mut(key).market = market;
-        }
+        self.replica_mut(key).market = market;
         if self.replica(key).layout != target.layout {
             // Re-slot (validated): release the old reservations, then reserve per the plan.
             let r = self.replica_mut(key);
@@ -865,7 +857,7 @@ impl Driver {
                 self.rt_unreserve(id, |m| m.execution == key);
             }
         }
-        if v3 && stopped {
+        if stopped {
             for (slot, t) in target.slots.iter().enumerate() {
                 let occ = self.replica(key).slots[slot].occupant;
                 let kept = matches!(t, SlotTarget::KeepReservation(id) | SlotTarget::Use(id) if Some(*id) == occ);
@@ -890,11 +882,11 @@ impl Driver {
                 SlotTarget::PromoteStandby(instance) => self.rt_promote_into(member, instance, subject),
                 SlotTarget::Use(instance) => {
                     let installed = self.rt.member_to_execs.get(&instance).is_some_and(|s| s.contains(&key));
-                    if stopped || (v3 && !installed) || (!v3 && !self.rt.member_to_execs.contains_key(&instance)) {
+                    if stopped || !installed {
                         self.rt_reserve(member, instance);
                     }
                 }
-                SlotTarget::Launch(_) if v3 => {
+                SlotTarget::Launch(_) => {
                     // Reserved at the call. A refused launch leaves the slot vacant: the policy
                     // saw the refusal (its `until`) on the ticket and owns the retry.
                     if let Some(Some(l)) = pre.remove(&slot) {
@@ -904,20 +896,10 @@ impl Driver {
                         self.rt_install_member(member, instance);
                     }
                 }
-                SlotTarget::Launch(req) => {
-                    let placement = self.replica(key).members.get(slot).map(|m| m.instance);
-                    let entry = &mut self.replica_mut(key).slots[slot];
-                    if entry.launch_req.as_ref() != Some(&req) || entry.retry.is_none() {
-                        entry.launch_req = Some(req);
-                        entry.retry = None;
-                        entry.launch_subject = entry.launch_subject.or(placement).or(subject);
-                        self.rt_launch(member)?;
-                    }
-                }
             }
         }
-        // A stopped replica starts rebuilding once a slot has an occupant (or, legacy PP, a
-        // driver-retried launch); a plan with nothing to build (every slot vacant, e.g. every
+        // A stopped replica starts rebuilding once a slot has an occupant (or a pending
+        // launch); a plan with nothing to build (every slot vacant, e.g. every
         // launch refused) leaves it orphaned, so its policy can plan it again.
         let builds = stopped && self.replica(key).slots.iter().any(|s| s.occupant.is_some() || s.launch_req.is_some());
         if builds {
@@ -934,8 +916,8 @@ impl Driver {
     }
 
     /// A plan rejected after its launches were reserved at the call: their slots are freed.
-    fn rt_drop_plan_launches(&mut self, pre: Option<Vec<PlanLaunch>>) {
-        for l in pre.into_iter().flatten().filter_map(|l| l.launch) {
+    fn rt_drop_plan_launches(&mut self, pre: Vec<PlanLaunch>) {
+        for l in pre.into_iter().filter_map(|l| l.launch) {
             self.slots.free(&l.pool, l.key_ns, l.slot);
         }
     }
@@ -992,23 +974,6 @@ impl Driver {
         })
     }
 
-    /// Replicas whose current execution has a member slot on `inst` (installed or reserved),
-    /// `ReplicaId` order.
-    pub(super) fn rt_replicas_on(&self, inst: InstanceId) -> Vec<ReplicaId> {
-        let ids: BTreeSet<ReplicaId> = self
-            .rt
-            .member_to_execs
-            .get(&inst)
-            .into_iter()
-            .flatten()
-            .copied()
-            .chain(self.rt.reserved(inst).iter().map(|m| m.execution))
-            .filter(|k| self.rt_current(*k))
-            .map(|k| k.replica)
-            .collect();
-        ids.into_iter().collect()
-    }
-
     /// `Ctx::kill_workers(key)`: the execution retires; its instances stay up.
     pub(super) fn rt_kill_execution(&mut self, key: ExecutionKey) -> Result<(), String> {
         if !self.rt_current(key) {
@@ -1038,7 +1003,7 @@ impl Driver {
             self.event("kill_workers", Some(id), ev, json!({ "workers": 1 }));
             self.tr(|| format!("kill_workers:{}", id.0));
         }
-        self.rt_invalidate(key, Some(PpRetirement::PolicyKillWorkers))?;
+        self.rt_invalidate(key, Some(RetirementKind::PolicyKillWorkers))?;
         let now = self.now;
         for id in members {
             // WorkersKilled once no execution still serving or starting is installed on it
@@ -1533,7 +1498,7 @@ impl Driver {
         }
         for &key in &owners {
             if self.rt_current(key) && self.replica(key).state == ReplicaState::Reconfiguring {
-                self.rt_invalidate(key, Some(PpRetirement::StartupNotice))?;
+                self.rt_invalidate(key, Some(RetirementKind::StartupNotice))?;
             }
         }
         let i = self.insts.get_mut(&id).unwrap();
@@ -1573,7 +1538,7 @@ impl Driver {
             return Ok(());
         }
         if self.replica(key).state == ReplicaState::Reconfiguring {
-            return self.rt_invalidate(key, Some(PpRetirement::StartupNotice)).map(drop);
+            return self.rt_invalidate(key, Some(RetirementKind::StartupNotice)).map(drop);
         }
         let r = self.replica(key);
         let (role, draining) = (r.role, r.draining);
@@ -1701,7 +1666,7 @@ impl Driver {
         self.insts[&id].noticed.is_some_and(|(at, deadline)| deadline <= at)
     }
 
-    pub(super) fn rt_invalidate(&mut self, key: ExecutionKey, retirement: Option<PpRetirement>) -> Result<(), String> {
+    pub(super) fn rt_invalidate(&mut self, key: ExecutionKey, retirement: Option<RetirementKind>) -> Result<(), String> {
         self.rt_invalidate_as(key, retirement, false)
     }
 
@@ -1711,7 +1676,7 @@ impl Driver {
     pub(super) fn rt_invalidate_as(
         &mut self,
         key: ExecutionKey,
-        retirement: Option<PpRetirement>,
+        retirement: Option<RetirementKind>,
         defer: bool,
     ) -> Result<(), String> {
         if !self.rt_current(key) || self.settle.open.contains_key(&key) {
@@ -1835,7 +1800,7 @@ impl Driver {
         }
     }
 
-    pub(super) fn pp_dispatch_actions(&mut self) -> Result<(), String> {
+    pub(super) fn dispatch_actions(&mut self) -> Result<(), String> {
         if self.rt.dispatching_actions {
             return Ok(());
         }

@@ -999,13 +999,13 @@ impl Engine {
     }
 
     /// SPOTLAB: PP recovery (b). Take every decoding request off the frozen, quiesced PP worker
-    /// `worker` (see [`Self::freeze_pp_worker`]) with its context, as a migration freeze does:
+    /// `worker` (see [`Self::freeze_worker`]) with its context, as a migration freeze does:
     /// each comes back with the logical bytes of its context, its KV released here (as a
     /// delivered hand-off source releases it) and the router told it left. Prefilling and
     /// waiting requests stay and fail with the worker. The caller carries the contexts to the
     /// new configuration ([`Self::import_pp_context`]) or replays them.
     pub fn export_pp_contexts(&mut self, worker: WorkerId) -> Result<Vec<(Request, u64)>, String> {
-        if !self.pp_quiesced(worker) {
+        if !(self.has_stage_timing(worker) && self.worker_quiesced(worker)) {
             return Err(format!("worker {worker} is not a frozen, quiesced PP worker"));
         }
         let &(pool, slot) = self.topology.slot_of.get(&worker).expect("quiesced worker");

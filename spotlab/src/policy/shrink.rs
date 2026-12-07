@@ -43,7 +43,31 @@ use super::repair::{
     accepted, available, booted, member_request, resubmit_lost, retry_time, victims, Repair,
 };
 use crate::policy::tags::TagAlloc;
-use crate::policy::{PpRestore, ReplaceAt, ShrinkParams};
+use crate::policy::ReplaceAt;
+
+/// How a narrower engine is replaced by the planned width.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PpRestore {
+    /// Close routing and admission, finish in-flight work, then restart at `P`.
+    #[default]
+    Drain,
+    /// Retire the narrower engine at once; its in-flight requests replay.
+    Restart,
+}
+
+/// `pp_shrink_restart` parameters (`[policy]`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShrinkParams {
+    pub grace_s: f64,
+    pub restore: PpRestore,
+}
+
+impl Default for ShrinkParams {
+    fn default() -> Self {
+        Self { grace_s: 0.0, restore: PpRestore::Drain }
+    }
+}
 
 /// First timer tag of the embedded in-place repair; this policy's own tags count up from 1.
 const REPAIR_TAGS: u64 = 1 << 32;

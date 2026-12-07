@@ -417,7 +417,7 @@ fn build_driver_with(
                     let embed = planned.embed_bytes.round() as u64;
                     let info = |l: &PpLayout| {
                         (0..l.stages.len())
-                            .map(|s| spotlab_core::PpStageInfo {
+                            .map(|s| spotlab_core::StageInfo {
                                 layers: l.stages[s].layers(),
                                 weight_bytes: l.stage_weight_bytes(s),
                                 embed_bytes: if l.stages[s].embedding { embed } else { 0 },
@@ -636,7 +636,7 @@ fn build_driver_with(
         },
         max_gap_g_s: stall_g_s,
     };
-    let policy = crate::policy::build_v3(
+    let policy = crate::policy::build(
         &policy_name,
         &crate::policy::PolicyParams {
             standby_weights_resident: cfg.lifecycle.standby_weights_resident,

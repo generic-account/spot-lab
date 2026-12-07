@@ -612,7 +612,7 @@ fn push_sorted<T, K: Ord>(v: &mut Vec<T>, x: T, key: impl Fn(&T) -> K) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use spotlab_core::PpPhysicalLossKind;
+    use spotlab_core::PhysicalLossKind;
 
     pub(crate) fn key(r: usize, g: u64) -> ExecutionKey {
         ExecutionKey { replica: ReplicaId(r), generation: g }
@@ -630,7 +630,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn victim(i: u64) -> PhysicalLoss {
-        PhysicalLoss { instance: InstanceId(i), event: None, kind: PpPhysicalLossKind::ProviderKill }
+        PhysicalLoss { instance: InstanceId(i), event: None, kind: PhysicalLossKind::ProviderKill }
     }
 
     pub(crate) fn affected(r: usize, w: Option<u32>, kills: Vec<LostAttempt>) -> AffectedExecution {
@@ -822,12 +822,12 @@ pub(crate) mod tests {
 
     #[test]
     fn b5_held_reports_released_at_detection_in_issue_order() {
-        use spotlab_core::{PpActionError, PpActionId, PpActionOutcome};
+        use spotlab_core::{ActionError, ActionId, ActionOutcome};
         let mut p = LossPipeline::new();
         let (c0, c1) = (p.new_cause(), p.new_cause());
         p.enqueue(det(c0, 0.0, 5.0, vec![victim(1)], vec![]));
         p.enqueue(det(c1, 0.0, 8.0, vec![victim(2)], vec![]));
-        let rej = |n| HeldReport::Action(PpActionId(n), PpActionOutcome::Rejected(PpActionError::Conflict));
+        let rej = |n| HeldReport::Action(ActionId(n), ActionOutcome::Rejected(ActionError::Conflict));
         // A known cause: delivered now.
         let c2 = p.new_cause();
         assert_eq!(p.hold_report([c2], rej(0)), Some(rej(0)));

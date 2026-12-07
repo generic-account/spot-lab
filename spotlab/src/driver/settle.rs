@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use inference_lab::simulation::WorkerId;
 use serde_json::json;
 use spotlab_core::{
-    ExecutionKey, InstanceId, LifecycleState, LossCause, LostRequest, PhysicalLoss, PpPhysicalLossKind, RetirementKind, ReplicaId, ReplicaLost, ReplicaState,
+    ExecutionKey, InstanceId, LifecycleState, LossCause, LostRequest, PhysicalLoss, PhysicalLossKind, RetirementKind, ReplicaId, ReplicaLost, ReplicaState,
     Role, SlotOccupancy, Time,
 };
 
@@ -89,10 +89,10 @@ impl Driver {
     }
 
     /// Records `id` as a victim of the current settlement, before its end changes its state.
-    pub(super) fn rt_note_victim(&mut self, id: InstanceId, kind: PpPhysicalLossKind, deferred: bool) {
+    pub(super) fn rt_note_victim(&mut self, id: InstanceId, kind: PhysicalLossKind, deferred: bool) {
         let i = &self.insts[&id];
-        let lead_zero = kind == PpPhysicalLossKind::ProviderKill && self.zero_lead(id);
-        let event = (kind == PpPhysicalLossKind::ProviderKill).then_some(i.cause_event_id).flatten();
+        let lead_zero = kind == PhysicalLossKind::ProviderKill && self.zero_lead(id);
+        let event = (kind == PhysicalLossKind::ProviderKill).then_some(i.cause_event_id).flatten();
         let victim = Victim {
             loss: PhysicalLoss { instance: id, event, kind },
             lead_zero,
@@ -120,7 +120,7 @@ impl Driver {
                     .collect()
             },
         };
-        if kind == PpPhysicalLossKind::ProviderKill {
+        if kind == PhysicalLossKind::ProviderKill {
             self.settle.lead_zero.insert(id, lead_zero);
         }
         self.settle.victims.insert(id, victim);
@@ -527,7 +527,7 @@ impl Driver {
 
     /// Phase 5a: pending action outcomes, then every cause due now, reach the policy.
     pub(super) fn loss_dispatch(&mut self) -> Result<(), String> {
-        self.pp_dispatch_actions()?;
+        self.dispatch_actions()?;
         self.rt_detect_due(self.now)?;
         self.dispatch_detected()
     }

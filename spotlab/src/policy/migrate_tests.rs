@@ -1,5 +1,5 @@
 //! `migrate_all` and the `jit_hybrid` / `admission_hybrid` / `oracle_admission` executor against
-//! the scripted context. The pure decision pieces are tested with the legacy policies.
+//! the scripted context. The pure decision pieces are tested in [`super::decide`].
 //!
 //! [`MockCtx`] prices every copy at 1 GB/s (`migration_bytes` = 1000 B per context token), a
 //! prefill at 0.1 ms per token and a decode pass at 20 ms; every request's value density is
@@ -10,7 +10,7 @@ use super::api::{
     RecoveryPolicy, ReplicaId, ReplicaTarget, RequestId, RequestProgress, Role, RunningView,
     SlotTarget, Time, WorkerRef,
 };
-use super::build_v3;
+use super::build;
 use super::hybrid::{Hybrid, HybridKind};
 use super::migrate::MigrateAll;
 use crate::driver::doubles::{Act, MockCtx};
@@ -196,7 +196,7 @@ fn migrate_all_packed_instance_launches_once_and_each_replica_moves_its_own() {
     let mut p = MigrateAll::new(p_, ReplaceAt::Kill, &PolicyInputs::default());
     m2.notice(&mut p, inst, 120.0);
     assert_eq!(migrated_ids(&m2), ["r0", "r1", "r2"]);
-    // (The replacement at the loss is the shared repair's: see `v3::tests`.)
+    // (The replacement at the loss is the shared repair's: see `policy::tests`.)
 }
 
 #[test]
@@ -490,16 +490,16 @@ fn only_the_oracle_reads_target_lengths() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// build_v3
+// build
 
 #[test]
-fn build_v3_builds_the_migration_policies() {
+fn build_builds_the_migration_policies() {
     // No periodic re-plan: by a re-plan at 2 s the request's gap since its last commit would
     // already miss g, and `admission_hybrid` would rightly stop valuing the copy.
     let migrate = MigrateParams { replan_s: f64::INFINITY, ..MigrateParams::default() };
     let params = PolicyParams { replace_at: Some(ReplaceAt::Notice), migrate, ..PolicyParams::default() };
     for name in ["migrate_all", "jit_hybrid", "admission_hybrid", "oracle_admission"] {
-        let mut p = build_v3(name, &params, &inputs(1.0, vec![])).unwrap();
+        let mut p = build(name, &params, &inputs(1.0, vec![])).unwrap();
         assert_eq!(p.name(), name);
         // Replaced at the notice: one launch, one migration (its recompute misses g = 1 s).
         let mut m = MockCtx::new();

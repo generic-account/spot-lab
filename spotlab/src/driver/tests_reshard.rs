@@ -6,8 +6,8 @@
 
 use super::*;
 use crate::driver::PpReshardSpec;
-use crate::policy::v3::spotserve::SpotServe;
-use spotlab_core::{LaunchDecision, LaunchKey, LayoutId, PpStageInfo, ReplicaState, UnavailReason};
+use crate::policy::spotserve::SpotServe;
+use spotlab_core::{LaunchDecision, LaunchKey, LayoutId, StageInfo, ReplicaState, UnavailReason};
 
 type KillScript = BTreeMap<EventId, (Vec<InstanceId>, f64)>;
 
@@ -123,8 +123,8 @@ fn tr_after(d: &Driver, from: usize, pat: &str) -> Option<usize> {
     d.trace.iter().skip(from).position(|s| s.starts_with(pat)).map(|k| k + from)
 }
 
-fn info(width: usize) -> Vec<PpStageInfo> {
-    vec![PpStageInfo { layers: 12 / width as u32, weight_bytes: 12_000 / width as u64, ..Default::default() }; width]
+fn info(width: usize) -> Vec<StageInfo> {
+    vec![StageInfo { layers: 12 / width as u32, weight_bytes: 12_000 / width as u64, ..Default::default() }; width]
 }
 
 /// Two staged PP4 replicas (instances 0-3 and 4-7) with the prevalidated P' = 3 layout

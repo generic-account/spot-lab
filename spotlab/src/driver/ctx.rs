@@ -364,13 +364,23 @@ impl DriverCtx<'_> {
     pub(super) fn base_migration_estimate_s(&self, bytes: u64, src: WorkerRef, dst: WorkerRef) -> Option<f64> {
         self.d.engine.worker_state(WorkerId(src.0))?;
         self.d.engine.worker_state(WorkerId(dst.0))?;
-        // On the path `submit_migration` takes (node NICs, or the hand-off route with its core
-        // edge), with the source's notice deadline (review M1).
+        // On the path a migration takes (node NICs, or the hand-off route with its core edge).
         let g = self.d.engine.memory();
         let g = g.lock().unwrap();
         let (a, b) = (src.0 as usize, dst.0 as usize);
-        g.estimate_migration(a, b, bytes, self.d.p.rec_flow_cap, g.worker_deadline(a))
-            .ok()
+        let (from_layers, to_layers) = g.uniform_kv_layers(a, b);
+        g.estimate_kv_transfer(&inference_lab::kv_cache::KvTransferSpec {
+            from: a,
+            from_layers: &from_layers,
+            to: b,
+            to_layers: &to_layers,
+            bytes,
+            kind: inference_lab::kv_cache::KvTransferKind::Migration {
+                setup_s: 0.0,
+                cap_bytes_per_s: self.d.p.rec_flow_cap,
+            },
+        })
+        .ok()
     }
 
     pub(super) fn base_terminate(&mut self, inst: InstanceId) {

@@ -7,7 +7,7 @@ use super::api::{
 use super::shrink::ShrinkRestart;
 use super::spotserve::SpotServe;
 use super::api::Cutover;
-use super::build_v3;
+use super::build;
 use crate::driver::doubles::{Act, MockCtx};
 use crate::policy::{PolicyInputs, PolicyParams, PpRestore, ReplaceAt, ShrinkParams};
 
@@ -163,7 +163,7 @@ fn shrink_without_a_fitting_layout_repairs_in_place() {
 /// One script under several names (width-1 fleet with a standby): the actions must match.
 fn w1_script(name: &str, at: ReplaceAt) -> Vec<Act> {
     let params = PolicyParams { replace_at: Some(at), ..PolicyParams::default() };
-    let mut p = build_v3(name, &params, &PolicyInputs::default()).unwrap();
+    let mut p = build(name, &params, &PolicyInputs::default()).unwrap();
     assert_eq!(p.name(), name);
     let mut m = MockCtx::new();
     m.layouts.insert(ROLE, vec![(FULL, stages(1))]);

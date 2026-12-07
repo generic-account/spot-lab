@@ -966,13 +966,6 @@ impl MemoryGraph {
         w
     }
 
-    /// Deprecated alias for [`Self::attach_worker`].
-    #[allow(dead_code)]
-    #[deprecated(note = "use MemoryGraph::attach_worker")]
-    pub(crate) fn attach_pp_worker(&mut self, cluster: &ClusterSpec, nodes: &[usize]) -> WorkerId {
-        self.attach_hbm_worker_unchecked(cluster, nodes)
-    }
-
     fn set_cluster_store_nodes(&mut self, nodes: u64) {
         let stores = self.cluster_store_bandwidth.as_mut().unwrap();
         stores.nodes = nodes;
@@ -1121,8 +1114,7 @@ impl MemoryGraph {
         );
     }
 
-    /// Reserve one node per physical instance of `pool` with its shared NIC
-    /// (replaces `reserve_pp_node` + `add_nic_node`).
+    /// Reserve one node per physical instance of `pool` with its shared NIC.
     pub fn reserve_node(&mut self, pool: usize, nic: &NicTemplate) -> usize {
         let node = self.next_node();
         self.insert_node(pool, node, Some(nic), false);
@@ -1164,37 +1156,12 @@ impl MemoryGraph {
         self.nodes.get(&node).map(|entry| entry.live)
     }
 
-    /// Deprecated alias for [`Self::reserve_node`].
-    #[allow(dead_code)]
-    #[deprecated(note = "use MemoryGraph::reserve_node")]
-    pub(crate) fn add_nic_node(&mut self, template: &NicTemplate) -> usize {
-        let node = self.next_node();
-        self.ensure_nic(node, template);
-        self.has_reserved_nodes = true;
-        node
-    }
-
-    /// Deprecated alias for [`Self::reserve_node`].
-    #[deprecated(note = "use MemoryGraph::reserve_node")]
-    pub(crate) fn reserve_pp_node(&mut self, pool: usize, template: &NicTemplate) -> usize {
+    /// Reserve a node for one stage of a multi-node (`P >= 2`) pool: it takes a single
+    /// stage worker through [`Self::attach_worker`]'s member-node path.
+    pub(crate) fn reserve_stage_node(&mut self, pool: usize, template: &NicTemplate) -> usize {
         let node = self.next_node();
         self.insert_node(pool, node, Some(template), true);
         node
-    }
-
-    /// Deprecated alias for [`Self::node_live`] (PP-managed nodes only).
-    #[deprecated(note = "use MemoryGraph::node_live")]
-    pub fn pp_node_live(&self, node: usize) -> Option<bool> {
-        self.nodes.get(&node).filter(|e| e.pp_pool).map(|entry| entry.live)
-    }
-
-    /// Deprecated alias for [`Self::end_node`].
-    #[deprecated(note = "use MemoryGraph::end_node")]
-    pub(crate) fn end_pp_node(&mut self, node: usize) -> Result<(), String> {
-        if !self.nodes.get(&node).is_some_and(|e| e.pp_pool) {
-            return Err(format!("node {node} is not a PP node"));
-        }
-        self.end_node(node)
     }
 
     fn check_node_live(&self, node: usize) -> Result<(), String> {
@@ -2969,105 +2936,11 @@ impl MemoryGraph {
         (cur == vertex).then_some(path.edges.len())
     }
 
-    fn uniform_layers_for(&self, from: WorkerId, to: WorkerId) -> (Vec<u32>, Vec<u32>) {
+    /// Layer split of a whole-context copy from `from` to `to` with every stage holding an
+    /// equal share: each source member sends to every destination member.
+    pub fn uniform_kv_layers(&self, from: WorkerId, to: WorkerId) -> (Vec<u32>, Vec<u32>) {
         let (sn, dn) = (self.kv_member_count(from), self.kv_member_count(to));
         (vec![dn as u32; sn], vec![sn as u32; dn])
-    }
-
-    /// Deprecated forwarding alias for [`Self::submit_kv_transfer`].
-    #[deprecated(note = "use MemoryGraph::submit_kv_transfer")]
-    pub fn submit_handoff(
-        &mut self,
-        request: &str,
-        from: WorkerId,
-        to: WorkerId,
-        bytes: u64,
-        now: f64,
-    ) -> Result<(), String> {
-        let (fl, tl) = self.uniform_layers_for(from, to);
-        self.submit_kv_transfer(
-            request,
-            &KvTransferSpec {
-                from,
-                from_layers: &fl,
-                to,
-                to_layers: &tl,
-                bytes,
-                kind: KvTransferKind::Handoff,
-            },
-            now,
-        )
-        .map(|_| ())
-    }
-
-    /// Deprecated forwarding alias for [`Self::submit_kv_transfer`].
-    #[deprecated(note = "use MemoryGraph::submit_kv_transfer")]
-    #[allow(clippy::too_many_arguments)]
-    pub fn submit_migration(
-        &mut self,
-        id: &str,
-        from: WorkerId,
-        to: WorkerId,
-        bytes: u64,
-        setup_s: f64,
-        cap_bytes_per_s: Option<f64>,
-        now: f64,
-    ) -> Result<(), String> {
-        let (fl, tl) = self.uniform_layers_for(from, to);
-        self.submit_kv_transfer(
-            id,
-            &KvTransferSpec {
-                from,
-                from_layers: &fl,
-                to,
-                to_layers: &tl,
-                bytes,
-                kind: KvTransferKind::Migration {
-                    setup_s,
-                    cap_bytes_per_s,
-                },
-            },
-            now,
-        )
-        .map(|_| ())
-    }
-
-    /// Deprecated forwarding alias for [`Self::estimate_kv_transfer`].
-    #[deprecated(note = "use MemoryGraph::estimate_kv_transfer")]
-    pub fn estimate_migration(
-        &self,
-        from: WorkerId,
-        to: WorkerId,
-        bytes: u64,
-        cap_bytes_per_s: Option<f64>,
-        _deadline: Option<f64>,
-    ) -> Result<f64, String> {
-        let (fl, tl) = self.uniform_layers_for(from, to);
-        self.estimate_kv_transfer(&KvTransferSpec {
-            from,
-            from_layers: &fl,
-            to,
-            to_layers: &tl,
-            bytes,
-            kind: KvTransferKind::Migration {
-                setup_s: 0.0,
-                cap_bytes_per_s,
-            },
-        })
-    }
-
-    /// Deprecated forwarding alias for [`Self::estimate_kv_transfer`].
-    #[deprecated(note = "use MemoryGraph::estimate_kv_transfer")]
-    pub fn estimate_handoff(&self, from: WorkerId, to: WorkerId, bytes: u64) -> Result<f64, String> {
-        let (fl, tl) = self.uniform_layers_for(from, to);
-        self.estimate_kv_transfer(&KvTransferSpec {
-            from,
-            from_layers: &fl,
-            to,
-            to_layers: &tl,
-            bytes,
-            kind: KvTransferKind::Handoff,
-        })
     }
 
     /// SPOTLAB: patch 8 (round 3). Projected absolute completion times of
@@ -3081,35 +2954,6 @@ impl MemoryGraph {
         Ok(self.flows.project_completions(&|o, origin| {
             o == Owner::Migration && origin.is_some_and(|w| self.node_of.get(w) == Some(&node))
         }))
-    }
-
-    /// Deprecated forwarding alias for [`Self::project_kv_queue`].
-    #[deprecated(note = "use MemoryGraph::project_kv_queue")]
-    pub fn project_migration_queue(
-        &self,
-        active: &[String],
-        slots: usize,
-        pending: &[(WorkerId, WorkerId, u64)],
-        setup_s: f64,
-        cap_bytes_per_s: Option<f64>,
-        now: f64,
-    ) -> Result<Vec<Admitted>, String> {
-        let kind = KvTransferKind::Migration {
-            setup_s,
-            cap_bytes_per_s,
-        };
-        let specs: Vec<KvTransferSpec<'_>> = pending
-            .iter()
-            .map(|&(from, to, bytes)| KvTransferSpec {
-                from,
-                from_layers: &[1],
-                to,
-                to_layers: &[1],
-                bytes,
-                kind,
-            })
-            .collect();
-        self.project_kv_queue(active, slots, &specs, now)
     }
 
     /// SPOTLAB: patch 8. Abandon decode migration flow `id`, returning the
@@ -4529,8 +4373,15 @@ bandwidth = 900
         template.gpus_per_node = Some(2);
         let mut g = build10(&[], None).unwrap();
         let nic = template.nic.as_ref().unwrap();
-        let first = g.add_nic_node(nic);
-        let second = g.add_nic_node(nic);
+        // Bare NIC nodes (no pool entry), as an external reservation leaves them.
+        let nic_node = |g: &mut MemoryGraph| {
+            let node = g.next_node();
+            g.ensure_nic(node, nic);
+            g.has_reserved_nodes = true;
+            node
+        };
+        let first = nic_node(&mut g);
+        let second = nic_node(&mut g);
         c.hardware.memory = Some(template);
 
         let fresh = g.next_node();
@@ -4558,18 +4409,18 @@ bandwidth = 900
         pp.num_workers = 1;
         let mut runtime = build(&pp);
         let nic = pp.hardware.memory.as_ref().unwrap().nic.as_ref().unwrap();
-        let a = runtime.reserve_pp_node(1, nic);
-        let b = runtime.reserve_pp_node(1, nic);
+        let a = runtime.reserve_stage_node(1, nic);
+        let b = runtime.reserve_stage_node(1, nic);
         assert_eq!(bandwidth(&runtime), 30.0);
-        let worker = runtime.attach_pp_worker(&pp, &[a, b]);
+        let worker = runtime.attach_hbm_worker_unchecked(&pp, &[a, b]);
         assert_eq!(bandwidth(&warm), 50.0);
         assert_eq!(bandwidth(&runtime), bandwidth(&warm));
 
         runtime.retire_worker(worker);
-        runtime.end_pp_node(b).unwrap();
+        runtime.end_node(b).unwrap();
         assert_eq!(bandwidth(&runtime), 40.0);
-        let c = runtime.reserve_pp_node(1, nic);
-        runtime.attach_pp_worker(&pp, &[a, c]);
+        let c = runtime.reserve_stage_node(1, nic);
+        runtime.attach_hbm_worker_unchecked(&pp, &[a, c]);
         assert_eq!(bandwidth(&runtime), bandwidth(&warm));
     }
 
@@ -5206,18 +5057,29 @@ bandwidth = 900
         let path = g.handoff_path(0, 1).unwrap();
         // gpu0 → network (nic), core, network → gpu1 (nic).
         assert_eq!(path.edges.len(), 3);
-        g.submit_handoff("h", 0, 1, 20, 0.0).unwrap();
+        let handoff = |g: &mut MemoryGraph, bytes| {
+            let spec = KvTransferSpec {
+                from: 0,
+                from_layers: &[1],
+                to: 1,
+                to_layers: &[1],
+                bytes,
+                kind: KvTransferKind::Handoff,
+            };
+            g.submit_kv_transfer("h", &spec, 0.0).unwrap();
+        };
+        handoff(&mut g, 20);
         assert!(close(g.estimate_remaining("h"), 10.0));
         // Without a core the NIC binds at 3.
         let mut g2 = build10(&[&p, &d], None).unwrap();
-        g2.submit_handoff("h", 0, 1, 30, 0.0).unwrap();
+        handoff(&mut g2, 30);
         assert!(close(g2.estimate_remaining("h"), 10.0));
         // Hardware without any network link: the core alone.
         let mut bare = cluster(&[], 1, 1, 4);
         bare.hardware.memory = None;
         let mut g3 = build10(&[&bare, &bare], Some(4.0)).unwrap();
         assert_eq!(g3.handoff_path(0, 1).unwrap().edges.len(), 1);
-        g3.submit_handoff("h", 0, 1, 40, 0.0).unwrap();
+        handoff(&mut g3, 40);
         assert!(close(g3.estimate_remaining("h"), 10.0));
         // And neither: an error.
         let mut g4 = build10(&[&bare, &bare], None).unwrap();

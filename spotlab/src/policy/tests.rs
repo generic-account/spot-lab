@@ -7,7 +7,7 @@ use super::api::{
     FailKind, FailedInfo, InstanceId, LayoutId, Market, RecoveryPolicy, ReplicaState, ReplicaTarget,
     RequestId, Role, SlotTarget,
 };
-use super::{build_v3, Drain, Replay};
+use super::{build, Drain, Replay};
 use crate::driver::doubles::{Act, MockCtx};
 use crate::policy::tags::TagAlloc;
 use crate::policy::{PolicyInputs, PolicyParams, ReplaceAt};
@@ -67,7 +67,7 @@ fn drain_resubmits_and_replaces_a_lost_member() {
 /// One script, run under both names: the actions must be identical.
 fn w1_script(name: &str, at: ReplaceAt) -> Vec<Act> {
     let params = PolicyParams { replace_at: Some(at), ..PolicyParams::default() };
-    let mut p = build_v3(name, &params, &PolicyInputs::default()).unwrap();
+    let mut p = build(name, &params, &PolicyInputs::default()).unwrap();
     assert_eq!(p.name(), name);
     let mut m = MockCtx::new();
     let fleet = m.add_fleet(ROLE, Market::Spot, 3);

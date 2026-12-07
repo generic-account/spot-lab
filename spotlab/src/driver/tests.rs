@@ -24,7 +24,7 @@ use super::doubles::{ScriptedEnvironment, VecSource};
 use spotlab_core::env::{AlwaysAvailable, FractionVictim, Windowed, WindowedSpec};
 use super::instances::EndKind;
 use super::*;
-use crate::policy::v3::{Drain, OverprovisionFallback, Replay};
+use crate::policy::{Drain, OverprovisionFallback, Replay};
 use crate::policy::ReplaceAt;
 
 const TY: &str = "t1.gpu";
@@ -2454,7 +2454,7 @@ fn pending_delay_is_unbilled_and_delays_ready() {
 /// Repairs a lost replica with a fresh launch and terminates that launch one second later
 /// (an abandoned launch).
 fn launch_then_terminate() -> Box<dyn RecoveryPolicy> {
-    use crate::policy::v3::repair::{member_request, single_plan};
+    use crate::policy::repair::{member_request, single_plan};
     let launched: Arc<Mutex<Vec<InstanceId>>> = Arc::default();
     let l2 = launched.clone();
     Script::new("launch_then_terminate")
@@ -2566,7 +2566,7 @@ fn mig_fx(nic: f64, reqs: Vec<(f64, u32, u32)>, lead: f64) -> Fx {
 }
 
 fn migrate_all() -> Box<dyn RecoveryPolicy> {
-    Box::new(crate::policy::v3::migrate::MigrateAll::new(
+    Box::new(crate::policy::migrate::MigrateAll::new(
         crate::policy::MigrateParams::default(),
         ReplaceAt::Kill,
         &crate::policy::PolicyInputs::default(),
@@ -2731,7 +2731,7 @@ fn token_interval_divides_the_pass_by_expected_commits_under_spec() {
         let w = inst_worker(&ctx, InstanceId(0));
         assert_eq!(Ctx::expected_commits_per_pass(&ctx, w), Some(1.0));
         let step = Ctx::decode_step_estimate_s(&ctx, w).unwrap();
-        assert_eq!(crate::policy::v3::migrate::token_interval_s(&ctx, w), step);
+        assert_eq!(crate::policy::migrate::token_interval_s(&ctx, w), step);
         step
     };
     d.engine.enable_speculative_on(0, spec, 1, 2).unwrap();
@@ -2741,7 +2741,7 @@ fn token_interval_divides_the_pass_by_expected_commits_under_spec() {
     assert!((commits - 2.2).abs() < 1e-12);
     let step = Ctx::decode_step_estimate_s(&ctx, w).unwrap();
     assert!(step > plain, "the verify pass of 3 positions costs more");
-    let itl = crate::policy::v3::migrate::token_interval_s(&ctx, w);
+    let itl = crate::policy::migrate::token_interval_s(&ctx, w);
     assert!((itl - step / 2.2).abs() < 1e-15 && itl < plain, "{itl} vs {plain}");
 }
 
@@ -2837,7 +2837,7 @@ impl RecoveryPolicy for CandProbe {
         if !log.is_empty() {
             return;
         }
-        let cands = crate::policy::v3::migrate::candidates(&*ctx, ev.src);
+        let cands = crate::policy::migrate::candidates(&*ctx, ev.src);
         let migrating = ctx
             .worker_requests(ev.src)
             .into_iter()
@@ -2869,12 +2869,12 @@ fn candidates_skip_requests_already_migrating() {
 // §4.3–§4.4: jit_hybrid / admission_hybrid / oracle_admission through the driver
 
 fn hybrid(
-    kind: crate::policy::v3::hybrid::HybridKind,
+    kind: crate::policy::hybrid::HybridKind,
     p: crate::policy::MigrateParams,
     g: f64,
     survival: Vec<u32>,
 ) -> Box<dyn RecoveryPolicy> {
-    Box::new(crate::policy::v3::hybrid::Hybrid::new(
+    Box::new(crate::policy::hybrid::Hybrid::new(
         kind,
         p,
         ReplaceAt::Kill,
@@ -2906,7 +2906,7 @@ fn migrated_at(d: &Driver) -> Vec<f64> {
 /// notice as `migrate_all` does — with zero recompute and every request completed once.
 #[test]
 fn jit_hybrid_migrates_just_in_time() {
-    use crate::policy::v3::hybrid::HybridKind;
+    use crate::policy::hybrid::HybridKind;
     use crate::policy::MigrateParams;
     let reqs: Vec<(f64, u32, u32)> = (0..8).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
     let d = driver(
@@ -2939,7 +2939,7 @@ fn jit_hybrid_migrates_just_in_time() {
 /// survival that says they are about to finish, drained to the kill. Requests are conserved.
 #[test]
 fn jit_hybrid_prunes_to_the_deadline_and_falls_back() {
-    use crate::policy::v3::hybrid::HybridKind;
+    use crate::policy::hybrid::HybridKind;
     use crate::policy::MigrateParams;
     let reqs: Vec<(f64, u32, u32)> = (0..8).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
     let d = driver(
@@ -2974,7 +2974,7 @@ fn jit_hybrid_prunes_to_the_deadline_and_falls_back() {
 /// + a pass) and the recompute (~10 ms prefill) every request; at λ = ∞ (pure work) everything.
 #[test]
 fn admission_hybrid_migrates_where_it_buys_the_slo() {
-    use crate::policy::v3::hybrid::HybridKind;
+    use crate::policy::hybrid::HybridKind;
     use crate::policy::MigrateParams;
     let reqs: Vec<(f64, u32, u32)> = (0..8).map(|k| (0.01 * k as f64, 3000, 4000)).collect();
     let p0 = MigrateParams {
@@ -3026,7 +3026,7 @@ fn admission_hybrid_migrates_where_it_buys_the_slo() {
 /// moving the short ones gains nothing and costs bytes).
 #[test]
 fn oracle_admission_moves_only_requests_that_cannot_finish() {
-    use crate::policy::v3::hybrid::HybridKind;
+    use crate::policy::hybrid::HybridKind;
     use crate::policy::MigrateParams;
     // Even k land on the noticed instance: outputs 2800 and 2600 finish before the kill at 8 s.
     let outs = [2800, 4000, 2600, 4000, 4000, 4000, 4000, 4000];
@@ -3305,7 +3305,7 @@ fn tie_timeout_while_held_for_detection() {
 /// and repairing from it launches exactly one replacement.
 #[test]
 fn noticed_w1_early_drain_then_kill_repairs_once() {
-    use crate::policy::v3::repair::{member_request, single_plan};
+    use crate::policy::repair::{member_request, single_plan};
     // Repairs only from `expected_repair` (keeps the test about the driver's contract).
     let policy = Script::new("repair_from_lost").on_lost(|ctx, lost| {
         resubmit_now(ctx, lost_ids(lost));

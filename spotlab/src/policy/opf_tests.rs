@@ -9,7 +9,7 @@ use super::api::{
     RebalanceTransition, RecoveryOutcome, RecoveryPhase, RecoveryPolicy, ReplicaId, ReplicaState,
     ReplicaTarget, Role, SlotOccupancy, SlotTarget,
 };
-use super::{build_v3, OverprovisionFallback};
+use super::{build, OverprovisionFallback};
 use crate::driver::doubles::{Act, MockCtx};
 use crate::policy::{OpfParams, PolicyInputs, PolicyParams, Rebalance, ReplaceAt};
 
@@ -79,7 +79,7 @@ fn transitions(m: &MockCtx) -> Vec<RebalanceTransition> {
 #[test]
 fn builds_by_name() {
     let params = PolicyParams { standby_weights_resident: true, opf: hedge(), ..PolicyParams::default() };
-    let p = build_v3("overprovision_fallback", &params, &PolicyInputs::default()).unwrap();
+    let p = build("overprovision_fallback", &params, &PolicyInputs::default()).unwrap();
     assert_eq!(p.name(), "overprovision_fallback");
 }
 

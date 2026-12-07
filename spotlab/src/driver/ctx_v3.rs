@@ -412,7 +412,7 @@ impl spotlab_core::Ctx for DriverCtx<'_> {
                 ReplicaTarget::New => None,
             })
             .collect();
-        let id = self.d.pp_action_id(&keys);
+        let id = self.d.plan_action_id(&keys);
         if let Some(old) = superseded {
             self.d.rt.superseded.insert(id, old);
         }

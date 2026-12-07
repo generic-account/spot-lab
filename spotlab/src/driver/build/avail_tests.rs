@@ -243,9 +243,9 @@ fn finite_bound_config_errors() {
 /// parameters and the R4 variants all build.
 #[test]
 fn opf_replace_at_and_params_build() {
-    use crate::policy::{by_name, PolicyInputs, PolicyParams, ReplaceAt};
+    use crate::policy::{build, PolicyInputs, PolicyParams, ReplaceAt};
     let ok = |r: Option<ReplaceAt>, opf: OpfParams| {
-        by_name(
+        build(
             "overprovision_fallback",
             &PolicyParams { replace_at: r, opf, ..Default::default() },
             &PolicyInputs::default(),
