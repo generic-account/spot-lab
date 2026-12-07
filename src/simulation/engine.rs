@@ -3545,6 +3545,7 @@ impl Engine {
     /// Close a step: whatever it did, move the memory graph's transfers to now, hand finished
     /// hand-offs to their decode workers, wake workers with finished promotions, re-arm the
     /// drain event, and collect what the step produced.
+    #[inline]
     pub(super) fn finish_step(&mut self, mut outcome: StepOutcome) -> Result<StepOutcome, String> {
         // Whatever the event was, move the memory graph's transfers to now,
         // hand finished hand-offs to their decode workers, wake workers with

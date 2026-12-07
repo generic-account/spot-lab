@@ -1365,14 +1365,12 @@ impl Scheduler {
     /// retire in running order, so a batch costs one pass over `running`).
     fn find_running(&self, key: ReqKey, hint: &mut usize) -> Option<usize> {
         let n = self.running.len();
-        for k in 0..n {
-            let i = (*hint + k) % n;
-            if self.running[i].inflight.key == key {
-                *hint = i + 1;
-                return Some(i);
-            }
-        }
-        None
+        let start = if *hint < n { *hint } else { 0 };
+        let found = (start..n)
+            .chain(0..start)
+            .find(|&i| self.running[i].inflight.key == key)?;
+        *hint = found + 1;
+        Some(found)
     }
 
     /// Retire a batch at its final-stage completion (commit at retirement):
@@ -1401,6 +1399,9 @@ impl Scheduler {
         out.outcomes.reserve(entries.len());
         let asynch = self.is_async_v2();
         let mut hint = 0usize;
+        // Whether a live entry left its request finished (only a commit finishes a running
+        // request between formations): then reap, as the next legacy pass would.
+        let mut any_finished = false;
         for (j, e) in entries.iter().enumerate() {
             if let Some(i) = self.find_running(e.key, &mut hint) {
                 let r = &mut self.running[i];
@@ -1456,6 +1457,7 @@ impl Scheduler {
                         debug_assert_eq!(got, Some(0), "arrival caching allocates nothing");
                     }
                 }
+                any_finished |= r.is_finished();
                 out.progress
                     .push((Arc::clone(&e.request_id), e.prefill, e.start, e.tokens, produced));
                 out.outcomes.push(EntryOutcome::Live);
@@ -1487,7 +1489,7 @@ impl Scheduler {
             }
         }
         // Reap as the next legacy pass would: landed promotions first.
-        if self.running.iter().any(Request::is_finished) {
+        if any_finished {
             if !self.pending_transfers.is_empty()
                 || !self.pending_storage.is_empty()
                 || !self.prefetches.is_empty()

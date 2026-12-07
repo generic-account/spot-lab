@@ -584,8 +584,17 @@ pub(crate) struct PassScratch {
     completed: Vec<Request>,
     outcomes: Vec<EntryOutcome>,
     items: Vec<(usize, usize, u32, bool)>,
+    /// Pricing's request references, parked empty between passes.
+    refs: Vec<&'static Request>,
     cost_tokens: Vec<u32>,
     was_prefill: Vec<bool>,
+}
+
+/// An emptied reference buffer under another lifetime, keeping its allocation (in-place
+/// collect of an empty `Vec` into a same-layout element type).
+fn relifetime<'a, 'b>(mut v: Vec<&'a Request>) -> Vec<&'b Request> {
+    v.clear();
+    v.into_iter().map(|_| unreachable!("emptied")).collect()
 }
 
 impl Engine {
@@ -728,8 +737,10 @@ impl Engine {
     /// Deprecated: whether any pipelined (`P >= 2`) worker has a batch in flight (the legacy
     /// run-end check; see [`Self::has_batches_in_flight`] for every P).
     pub fn pp_batches_in_flight(&self) -> bool {
+        // Only pools whose spec (or a variant) has stage timing run `Stages` pipes.
         self.topology.pools.iter().any(|p| {
-            p.live().any(|w| w.pipe.as_ref().is_some_and(|pp| pp.is_stages() && pp.in_flight() > 0))
+            (p.spec.pp_timing.is_some() || p.spec.pp_variants.iter().any(|v| v.timing.is_some()))
+                && p.live().any(|w| w.pipe.as_ref().is_some_and(|pp| pp.is_stages() && pp.in_flight() > 0))
         })
     }
 
@@ -908,17 +919,17 @@ impl Engine {
         };
         let replica_plans =
             grouped && !self.topology.pools[pool].worker(leader).scheduler.mixes_prefill_with_decode();
-        let (plans, spins) = if replica_plans {
-            self.replica_step_plans(pool, leader, members)
-        } else {
-            (vec![StepPlan::Auto], false)
+        let replica = replica_plans.then(|| self.replica_step_plans(pool, leader, members));
+        let (plans, spins): (&[StepPlan], bool) = match &replica {
+            Some((p, s)) => (p.as_slice(), *s),
+            None => (&[StepPlan::Auto], false),
         };
         let shell_preemptions = (!self.mig.is_empty() && self.mig.shells_on(pool, members))
             .then(|| self.group_preemptions(pool, members));
         let mut rejected = Vec::new();
         let mut preempted = false;
         let mut step = 0;
-        for plan in plans {
+        for &plan in plans {
             for (k, &m) in members.iter().enumerate() {
                 let mut f = self.scratch.spare_formed.pop().unwrap_or_default();
                 let w = self.topology.pools[pool].worker_mut(m);
@@ -1192,10 +1203,11 @@ impl Engine {
         let active_members = formed.len();
         let mut draft_widths: Vec<u32> = Vec::new();
         let mut spec_commits: Vec<SpecCommit> = Vec::new();
-        let (mut iter_time, calibrated, bw_util, fl_util) = {
+        let refs_buf = std::mem::take(&mut self.scratch.refs);
+        let (mut iter_time, calibrated, bw_util, fl_util, refs_buf) = {
             let ws = &self.topology.pools[pool];
-            let batch_refs: Vec<&Request> =
-                items.iter().map(|&(m, idx, _, _)| &ws.worker(m).scheduler.running()[idx]).collect();
+            let mut batch_refs: Vec<&Request> = relifetime(refs_buf);
+            batch_refs.extend(items.iter().map(|&(m, idx, _, _)| &ws.worker(m).scheduler.running()[idx]));
             if let Some(spec) = &self.spec[pool] {
                 for (k, f) in formed {
                     let _ = k;
@@ -1271,8 +1283,9 @@ impl Engine {
                     }
                 }
             }
-            (t, calibrated, bw, fl)
+            (t, calibrated, bw, fl, relifetime(batch_refs))
         };
+        self.scratch.refs = refs_buf;
         if let Some(spec) = &mut self.spec[pool] {
             let ce = &self.topology.pools[pool].worker(leader).compute_engine;
             // Drafter overhead on roofline-priced speculated steps (table- and fit-priced steps
