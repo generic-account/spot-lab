@@ -561,8 +561,15 @@ def test_v3_pass_tables_at_every_width():
         assert len(stages["pass"]) == sum(widths)
     _, _, stages = _pass_tables([1, 1], hop_on_last=True)
     assert any("hop columns" in e for e in S.validate_table(tab("pass_stages", stages), "pass_stages", []))
-    _, _, stages = _pass_tables([2, 2, 2], drop_stage=True)
-    assert any("does not list stages" in e for e in S.validate_table(tab("pass_stages", stages), "pass_stages", []))
+    # A stage prefix (pass 1 lists stage 0 of 2) is well-formed per table but needs a killed pass.
+    passes, entries, stages = _pass_tables([2, 2, 2], drop_stage=True)
+    assert S.validate_table(tab("pass_stages", stages), "pass_stages", []) == []
+    t = {"passes": passes, "pass_entries": entries, "pass_stages": stages}
+    assert any("not a killed pass" in e for e in S._check_passes(t, ["aggregated"]))
+    # Stages must start at 0: dropping stage 0 instead leaves a pass listing stage 1 alone.
+    _, _, full = _pass_tables([2, 2, 2])
+    gap = {k: [v for j, v in enumerate(col) if j != 2] for k, col in full.items()}
+    assert any("does not list stages" in e for e in S.validate_table(tab("pass_stages", gap), "pass_stages", []))
     passes, entries, stages = _pass_tables([1, 1, 1])
     t = {"passes": passes, "pass_entries": entries, "pass_stages": {k: v[:-1] for k, v in stages.items()}}
     assert any("must have its stage rows" in e for e in S._check_passes(t, ["aggregated"]))
@@ -573,6 +580,41 @@ def test_v3_pass_tables_at_every_width():
     # the pre-v3 names still resolve, and passes.v1 keeps its own columns
     assert S.validate_table(tab("pass_stages", _pass_tables([2])[2]), "pp_stages", [], S.PP_OUTPUTS_SCHEMA) == []
     assert any("columns" in e for e in S.validate_table(tab("passes", passes), "passes", [], S.PP_OUTPUTS_SCHEMA))
+
+
+def test_v3_killed_pass_lists_its_started_stages():
+    """Review finding 7a: a P = 2 pass killed during stage 0 has one stage row declaring width 2
+    and no hop (Rust `cut_pass_at_kill`); killed at stage 1 of 3, stage 0 carries its hop and
+    the last listed stage may carry the hop in flight. Valid only when every entry is killed."""
+    tab = lambda name, d: pa.Table.from_pydict(d, schema=S.arrow_schema(name, []))  # noqa: E731
+    passes, entries, stages = _pass_tables([2, 2])
+    # Pass 1 cut during stage 0: drop its stage-1 row and the hop out of stage 0.
+    stages = {k: v[:3] for k, v in stages.items()}
+    for c in ("hop_start_s", "hop_end_s", "wire_bytes"):
+        stages[c][2] = None
+    entries["outcome"][1] = "killed"
+    entries["num_output"][1] = 0
+    t = {"passes": passes, "pass_entries": entries, "pass_stages": stages}
+    assert S.validate_table(tab("pass_stages", stages), "pass_stages", []) == []
+    assert S._check_passes(t, ["aggregated"]) == []
+    entries["outcome"][1] = "live"
+    assert any("not a killed pass" in e for e in S._check_passes(t, ["aggregated"]))
+    # P = 3 killed during the hop out of stage 1: rows 0, 1 both with hops.
+    passes, entries, stages = _pass_tables([3])
+    stages = {k: v[:2] for k, v in stages.items()}
+    entries["outcome"][0] = "killed"
+    t = {"passes": passes, "pass_entries": entries, "pass_stages": stages}
+    assert S.validate_table(tab("pass_stages", stages), "pass_stages", []) == []
+    assert S._check_passes(t, ["aggregated"]) == []
+    # ... but a missing hop on a stage that is not the last listed one is still an error.
+    for c in ("hop_start_s", "hop_end_s", "wire_bytes"):
+        stages[c][0] = None
+    assert any("hop columns" in e for e in S.validate_table(tab("pass_stages", stages), "pass_stages", []))
+    # More rows than the declared width is malformed.
+    _, _, stages = _pass_tables([2])
+    stages = {k: v * 2 for k, v in stages.items()}
+    stages["stage"] = [0, 1, 2, 3]
+    assert any("does not list stages" in e for e in S.validate_table(tab("pass_stages", stages), "pass_stages", []))
 
 
 def test_readers_present_pre_v3_pass_tables_in_v3_shape(tmp_path):

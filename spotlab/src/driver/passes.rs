@@ -248,3 +248,45 @@ impl PassSink {
         [self.passes.0, self.entries.0, self.stages.0].into_iter().map(Sink::close).collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inference_lab::simulation::WorkerId;
+
+    /// Review finding 7a: a 2-stage pass killed during stage 0 (`cut_pass_at_kill`: the compute
+    /// and hop logs cut at the kill) lists only its started stage, still declaring width 2,
+    /// with no outbound hop. The validator accepts this prefix for a pass whose entries are all
+    /// `killed` (schemas §6.7.9).
+    #[test]
+    fn killed_pass_lists_only_its_started_stages() {
+        let dir = std::env::temp_dir().join(format!("spotlab-passes-killed-{}", std::process::id()));
+        let mut sink = PassSink::new(&dir).unwrap();
+        let it = IterationInfo {
+            pool: 0,
+            worker: 0,
+            worker_id: WorkerId(3),
+            start_time: 1.0,
+            end_time: 1.2,
+            iteration_time: 0.2,
+            batch_size: 0,
+            bandwidth_util: 0.0,
+            flops_util: 0.0,
+            progress: Vec::new(),
+            dropped: Vec::new(),
+            stages: Some(Box::new(PassStageTimes {
+                seq: 0,
+                step: None,
+                taus: vec![0.5, 0.5],
+                compute: vec![(1.0, 1.2)],
+                hops: Vec::new(),
+                wire_bytes: 64,
+            })),
+        };
+        sink.record(&it, 0).unwrap();
+        let s = &sink.stages.1;
+        assert_eq!((s.stage.clone(), s.stages.clone()), (vec![0], vec![2]));
+        assert_eq!((s.h_start[0], s.h_end[0], s.wire_bytes[0]), (None, None, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

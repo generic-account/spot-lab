@@ -1452,7 +1452,7 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `inbound` | u32 | yes | requests | gauge: migration inbound shells; null if ended |
 | `kv_util` | f32 | yes | fraction | gauge: used / total KV blocks over ranks; null if ended |
 | `iters` | u32 | no | passes | passes starting in the interval |
-| `busy_s` | f32 | no | s | pass time [start_time, min(end_time, removal, sim_end)) inside the interval (pro rata; ≤ t_hi − t_lo) |
+| `busy_s` | f32 | no | s | time with a pass in flight, [start_time, min(end_time, removal, sim_end)) inside the interval, overlapping passes counted once (pro rata; ≤ t_hi − t_lo) |
 | `batch_mean` | f32 | yes | requests | mean batch size of passes starting in the interval; null if iters = 0 |
 | `batch_max` | u32 | yes | requests | max batch size; null if iters = 0 |
 | `prefill_tokens` | u32 | no | tokens | Σ num_tokens of prefill entries of passes starting in the interval |
@@ -1527,7 +1527,7 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `num_output` | u16 | no | tokens | output tokens the pass produced for the entry (saturates) |
 | `outcome` | dict | no | - | live (its attempt live at retirement) / stale (the request was preempted while the entry was in flight; num_output is the sampled token still delivered, 0 or 1) / cancelled (cancelled while in flight; num_output 0) / wasted (async V2: the request finished before this decode, formed past its EOS, retired; num_output 0) / killed (its replica was killed while the pass computed: the pass row is cut at the kill, `end` = kill time; num_output 0). Non-live entries were computed and priced at submission |
 
-**`pass_stages.parquet` (`pass_stages.v1`, `--passes` only): one row per stage of a retired pass.** Row order: (pass, stage) ascending.
+**`pass_stages.parquet` (`pass_stages.v1`, `--passes` only): one row per stage of a retired pass (a pass cut by a kill: its started stages only).** Row order: (pass, stage) ascending.
 
 | Column | Type | Null | Unit | Meaning |
 |---|---|---|---|---|
@@ -1556,7 +1556,7 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 - **Gauges** are the state after every event with time < `t_hi`.
 - **Counters** sum events with time in the interval.
 - **Token counters** (`prefill_tokens`, `output_tokens`, `verify_tokens`) and `iters`, `batch_mean`, `batch_max`, `admissions` count IL passes *starting* in the interval (integers, no pro-rata split). They include passes later rolled back by a kill (scheduled work).
-- **`busy_s`** is the pass time [`start_time`, min(`end_time`, removal, `sim_end`)) inside the interval, split pro rata. A pass cut by a kill or by the end of the run counts only up to that point, so Σ `busy_s` = Σ truncated pass time.
+- **`busy_s`** is the pass time [`start_time`, min(`end_time`, removal, `sim_end`)) inside the interval, split pro rata. A pass cut by a kill or by the end of the run counts only up to that point, so Σ `busy_s` = Σ truncated pass time. It is replica busy time, not batch·seconds: a replica's passes may overlap (a P-stage pipeline keeps up to P batches in flight, each pass spanning its submission to its retirement; async V2 overlaps formation with execution), and overlapping time counts once, from the end of the busy time already counted. So `busy_s` ≤ `t_hi` − `t_lo`, and "pass time" in the totals below is this union. `batch_size` occupancy weights each pass by its non-overlapping part.
 - `ts_role` work columns use the same per-pass rules as `ts_replica`, summed over the role's replicas, but are accumulated **on `ts_role`'s own Δ** (1 s at `full`, where `ts_replica` uses 10 s; at `minimal` no replica rows are written). They are not row sums of `ts_replica`; only totals over a common span (e.g. the window, whose edges are boundaries of both grids) agree, exactly for the start-attributed counters and up to float rounding for `busy_s`.
 
 **The observer** samples lazily in `Driver::run`, after `should_stop`, and never enqueues events (design §8).
@@ -1670,14 +1670,14 @@ Keys (`SUMMARY_V1_KEYS`):
 - `summary.session_slo_fail` = the counts from `sessions.parquet`, and its `met` = `slo.<L>.n_slo`;
 - released counted requests: Σ `hist_by` `n_counted` = `slo_fail` totals = counted `requests.parquet` rows; = `turns_counted` (open loop) or = Σ counted `sessions.turns_released` ≤ `turns_counted` (closed loop);
 - `requests.worker` ⊆ `ts_replica.worker`;
-- `ts_replica.busy_s` ≤ the interval length (busy time truncated at removal and `sim_end`);
+- `ts_replica.busy_s` ≤ the interval length (busy time truncated at removal and `sim_end`, overlapping passes counted once, at every P);
 - the summary-addition rules of §6.7.4;
 - `instance_events` is filtered.
 
 **Additionally tested in Rust (WP R):**
 - Σ `ts_role.output_tokens` ≥ Σ `committed_tokens`;
 - Σ `ts_replica.iters` = passes seen;
-- Σ `ts_replica.busy_s` = Σ pass time;
+- Σ `ts_replica.busy_s` = Σ pass time (per replica, the union of its pass intervals);
 - the `requests.parquet` columns equal the legacy JSON after the f32 cast;
 - Σ `ts_fleet.nic_s_<c>` ≈ `summary.flows_by_class.<c>.nic_seconds`;
 - the `final_bill_split.v1` settlement equals `bill(i, W)` minus its gross usage pieces, per instance.
@@ -1817,8 +1817,9 @@ level, the flag is never part of `run.toml`, `run_id`, planner keys or `spec_has
 - **Writing.** The tables are streamed while the run goes, in batches of 65,536 rows (one row group
   each, the §6.7 writer properties), so memory stays bounded. Recording never changes the simulation.
 - **Report order.** A pass is reported when it retires. `pass` numbers passes 0, 1, 2, ... in that
-  order. A batch lost in flight with its worker (a kill) never retires and is absent from all
-  three tables.
+  order. A kill cuts the replica's batches in flight: those that started computing are reported
+  at the kill as one pass (start = the earliest compute start, `end_s` = the kill time), every
+  entry `killed`; batches queued but not yet computing are absent from all three tables.
 
 The columns are in the generated tables of §6.7.2. `passes` has one row per pass (`pass`,
 `pool`, `worker`, `replica_id`, `start_s`, `end_s`, `entries`, `rows`, `seq`). `pass_entries` has
@@ -1834,10 +1835,17 @@ Runs older than `outputs.v3` wrote `passes.v1` (`pp_seq`, `pp_step`) and `pp_sta
   rule's wasted row) retires with its request gone, as a `wasted` entry.
 - **Entry outcome** (`pass_entries.outcome`), from the scheduler's retirement of each entry:
   `live`; `stale` (preempted while in flight, its sampled token still delivered: `num_output` 1,
-  or 0 for a row that samples nothing); `cancelled`; `wasted`. Summed over all entries, `num_output`
+  or 0 for a row that samples nothing); `cancelled`; `wasted`; `killed` (a pass cut by a kill,
+  `num_output` 0). Summed over all entries, `num_output`
   equals the tokens delivered.
 - **Width.** `pass_stages.stages` is the P of the execution that ran the pass. A replica re-formed at
   another width (`pp_shrink_restart`) has a new execution, with its own width.
+- **Killed passes** (`pass_stages`). A pass cut by a kill lists only the stages of its oldest
+  batch that started computing: stages 0..m−1 with 1 ≤ m ≤ P, `stages` still P, compute and hop
+  times cut at the kill. Every listed stage but the last carries its outbound hop; the last listed
+  stage carries one only if its hop was in flight at the kill (never when m = P). So a 2-stage
+  pass killed during stage 0 has one row (`stage` 0, `stages` 2, null hop columns). The validator
+  (`tools.common.outputs_schema`) accepts m < P only for a pass whose entries are all `killed`.
 - **Pass replay** (`analysis/pp_trace.py`). It covers one fixed-width sync V1 execution, and refuses
   P/D (disaggregated) runs, async V2 runs (any `runner`, global or role-scoped, or `step`
   recorded) and width changes with an error rather than misreporting them.

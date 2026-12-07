@@ -154,6 +154,10 @@ pub struct Rep {
     pass: Option<Pass>,
     /// Pass time settled up to here, per series (role, replica).
     settled: [f64; 2],
+    /// End of the busy time already counted: a pass overlapping an earlier one (P > 1
+    /// pipelined batches, async V2) counts only from here, so `busy_s` is the time with at
+    /// least one pass in flight and never exceeds the interval (review finding 7b).
+    busy_until: f64,
     /// Preemption count already attributed (replica series).
     last_preempt: u64,
     /// Logical replica and members in slot order, as last read from the runtime
@@ -324,7 +328,7 @@ pub struct Observer {
     pub migs: BTreeMap<u64, MigInfo>,
     /// Requests that may be `HeldFailed` (failed and not yet seen back in the engine).
     pub maybe_held: BTreeSet<usize>,
-    /// Passes seen and Σ truncated pass time (conservation tests).
+    /// Passes seen and Σ truncated pass time, a replica's overlapping passes counted once (conservation tests).
     pub passes_seen: u64,
     pub pass_time: f64,
     pub sim_end: Option<f64>,
@@ -381,6 +385,7 @@ impl Observer {
                 removed: None,
                 pass: None,
                 settled: [t, t],
+                busy_until: f64::NEG_INFINITY,
                 last_preempt: 0,
                 replica: None,
                 members: Vec::new(),
@@ -449,7 +454,10 @@ impl Observer {
         let batch = it.batch_size as u64;
         let (start, end) = (it.start_time, it.end_time);
         let rep = self.reps.get_mut(&leader).unwrap();
-        rep.pass = Some(Pass { start, end, batch });
+        // Busy time starts where the replica's earlier passes stopped counting (overlap once).
+        let busy_from = start.max(rep.busy_until).min(end);
+        rep.busy_until = rep.busy_until.max(end);
+        rep.pass = Some(Pass { start: busy_from, end, batch });
         let role = rep.role;
         self.passes_seen += 1;
         // Start-attributed counters: the interval holding the start, which may already be
@@ -487,7 +495,7 @@ impl Observer {
                 }
             }
         }
-        self.backfill_busy(leader, role, start, end);
+        self.backfill_busy(leader, role, busy_from, end);
     }
 
     /// The part of a pass `[start, end)` before the series' open interval goes to the closed
@@ -535,12 +543,18 @@ impl Observer {
     /// removed (`on_removed`) only at its detection.
     pub fn on_killed(&mut self, leader: u32, t: f64) {
         self.settle(leader, None, Some(t));
+        if let Some(rep) = self.reps.get_mut(&leader) {
+            rep.busy_until = rep.busy_until.min(t);
+        }
     }
 
     /// `WorkerEvent::Removed` at `t`: the pass in flight is cut at `t`; the final preemption
     /// count (IL patch 17) closes the replica's preemption counter.
     pub fn on_removed(&mut self, leader: u32, t: f64, preemptions: u64) {
         self.settle(leader, None, Some(t));
+        if let Some(rep) = self.reps.get_mut(&leader) {
+            rep.busy_until = rep.busy_until.min(t);
+        }
         let has_rep = self.g_rep.is_some();
         let Some(rep) = self.reps.get_mut(&leader) else {
             self.unknown_replica += 1;
@@ -1028,6 +1042,30 @@ mod tests {
         assert_eq!(o.unknown_replica, 2);
         assert_eq!(o.passes_seen, 0);
         assert!(o.reps.is_empty() && o.rep_open.is_empty());
+    }
+
+    /// Review finding 7b: overlapping passes of one replica (P concurrent pipelined batches,
+    /// reported at retirement) count their shared time once, so busy time is the time with a
+    /// pass in flight and never exceeds wall time; start-attributed counters see every pass.
+    #[test]
+    fn outputs_overlapping_passes_count_busy_once() {
+        let mut o = Observer::new(Level::Standard, 0.0, 100.0);
+        o.register(0, &[1], InstanceId(0), Role::Aggregated, 0.0);
+        let mut a = pass(0);
+        (a.start_time, a.end_time) = (1.0, 2.0);
+        let mut b = pass(0);
+        (b.start_time, b.end_time) = (1.5, 3.0);
+        let mut c = pass(0); // fully inside the busy span already counted
+        (c.start_time, c.end_time) = (2.0, 2.5);
+        for it in [&a, &b, &c] {
+            o.on_pass(it);
+        }
+        o.on_removed(0, 10.0, 0);
+        assert_eq!(o.passes_seen, 3);
+        assert!((o.pass_time - 2.0).abs() < 1e-12, "union [1, 3): {}", o.pass_time);
+        assert!((o.role_open[0].busy - 2.0).abs() < 1e-12, "{}", o.role_open[0].busy);
+        assert!((o.rep_open[&0].busy - 2.0).abs() < 1e-12, "{}", o.rep_open[&0].busy);
+        assert_eq!(o.rep_open[&0].iters, 3);
     }
 
     /// The bit-trick bucketing equals the edge scan it replaced.
