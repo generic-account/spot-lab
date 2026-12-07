@@ -366,7 +366,7 @@ TS_REPLICA = _KEY + [
     Col("inbound", "u32", True, "requests", "gauge: migration inbound shells; null if ended"),
     Col("kv_util", "f32", True, "fraction", "gauge: used / total KV blocks over ranks; null if ended"),
     Col("iters", "u32", False, "passes", "passes starting in the interval"),
-    Col("busy_s", "f32", False, "s", "pass time [start_time, min(end_time, removal, sim_end)) inside the interval (pro rata; ≤ t_hi − t_lo)"),
+    Col("busy_s", "f32", False, "s", "time with a pass in flight, [start_time, min(end_time, removal, sim_end)) inside the interval, overlapping passes counted once (pro rata; ≤ t_hi − t_lo)"),
     Col("batch_mean", "f32", True, "requests", "mean batch size of passes starting in the interval; null if iters = 0"),
     Col("batch_max", "u32", True, "requests", "max batch size; null if iters = 0"),
     Col("prefill_tokens", "u32", False, "tokens", "Σ num_tokens of prefill entries of passes starting in the interval"),
@@ -885,23 +885,36 @@ def _check_replica_events(t: pa.Table, schema: str) -> List[str]:
     return errs
 
 
-def _check_pass_stages(d: dict) -> List[str]:
-    """Each pass has stages 0..P-1 with P = `stages`; a hop leaves every stage but the last."""
-    errs: List[str] = []
+def _stage_groups(d: dict):
+    """(first row, rows listed, declared width) of each pass's consecutive pass_stages rows."""
     k, n = 0, len(d["pass"])
-    while k < n and not errs:
-        width = d["stages"][k]
-        rows = range(k, min(k + width, n))
-        if width < 1 or len(rows) != width or any(d["pass"][j] != d["pass"][k] or d["stages"][j] != width
-                                                  or d["stage"][j] != j - k for j in rows):
-            errs.append(f"pass_stages row {k}: pass {d['pass'][k]} does not list stages 0..{width - 1}")
+    while k < n:
+        j = k
+        while j < n and d["pass"][j] == d["pass"][k]:
+            j += 1
+        yield k, j - k, d["stages"][k]
+        k = j
+
+
+def _check_pass_stages(d: dict) -> List[str]:
+    """Each pass lists stages 0..m-1 of its width P = `stages`, a hop leaving every listed stage
+    but the last. A retired pass lists all P (m = P, no hop out of the last stage); a pass cut by
+    a kill lists the stages that started computing (1 <= m <= P), and its last listed stage may
+    carry the hop in flight at the kill. `_check_passes` ties such a prefix to a killed pass."""
+    errs: List[str] = []
+    for k, m, width in _stage_groups(d):
+        rows = range(k, k + m)
+        if width < 1 or m > width or any(d["stages"][j] != width or d["stage"][j] != j - k for j in rows):
+            errs.append(f"pass_stages row {k}: pass {d['pass'][k]} does not list stages 0..m-1 of its {width}")
             break
         for j in rows:
             hop = [d[c][j] is not None for c in ("hop_start_s", "hop_end_s", "wire_bytes")]
-            if hop != [j - k < width - 1] * 3:
+            last = j == k + m - 1
+            if len(set(hop)) != 1 or (not last and not hop[0]) or (last and m == width and hop[0]):
                 errs.append(f"pass_stages row {j}: hop columns must be set on every stage but the last")
                 break
-        k += width
+        if errs:
+            break
     return errs
 
 
@@ -1261,6 +1274,16 @@ def _check_passes(t: dict, roles: Sequence[str]) -> List[str]:
     errs = []
     if sorted(set(st["pass"])) != list(ps["pass"]):
         errs.append("pass_stages: every pass of passes.parquet must have its stage rows")
+    # A pass listing fewer than its P stages was cut by a kill: every entry of it is `killed`
+    # (schemas §6.7.9).
+    killed: Dict[int, bool] = {}
+    for x, outcome in zip(en["pass"], en["outcome"]):
+        killed[x] = killed.get(x, True) and outcome == "killed"
+    for k, m, width in _stage_groups(st):
+        if m < width and not killed.get(st["pass"][k], False):
+            errs.append(f"pass_stages: pass {st['pass'][k]} lists {m} of its {width} stages "
+                        "but is not a killed pass (every entry outcome killed)")
+            break
     counts: Dict[int, int] = {}
     for x in en["pass"]:
         counts[x] = counts.get(x, 0) + 1
@@ -1748,7 +1771,7 @@ _TITLES = {
     "replica_events": "`replica_events.parquet` (`replica_events.v1`, every level, §6.7.8): one row per replica lifecycle transition",
     "passes": "`passes.parquet` (`passes.v2`, `--passes` only, §6.7.9): one row per retired engine pass",
     "pass_entries": "`pass_entries.parquet` (`pass_entries.v1`, `--passes` only): one row per entry of a pass",
-    "pass_stages": "`pass_stages.parquet` (`pass_stages.v1`, `--passes` only): one row per stage of a retired pass",
+    "pass_stages": "`pass_stages.parquet` (`pass_stages.v1`, `--passes` only): one row per stage of a retired pass (a pass cut by a kill: its started stages only)",
 }
 
 
