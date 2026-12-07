@@ -63,6 +63,127 @@ struct Landing {
     leader: String,
 }
 
+/// A worker's free order entry: `(policy key, release sequence, hash, id)`.
+type FreeEntry = (u64, u64, u64, u64);
+
+/// An ordered set of free entries. Releases stamp a new, highest sequence,
+/// so under a constant key (LRU) every insert lands at the end: then the
+/// set is a sorted queue with lazily dropped removals (`Queue`). The first
+/// insert that is not past the end (outlook re-keying) turns it into a
+/// `BTreeSet` for good. Both give the same ascending order.
+#[derive(Debug)]
+enum FreeOrder {
+    /// Sorted ascending, unique; `false` marks a removed entry. The front
+    /// and back entries are always live.
+    Queue {
+        entries: std::collections::VecDeque<(FreeEntry, bool)>,
+        live: usize,
+    },
+    Tree(BTreeSet<FreeEntry>),
+}
+
+impl Default for FreeOrder {
+    fn default() -> Self {
+        FreeOrder::Queue {
+            entries: Default::default(),
+            live: 0,
+        }
+    }
+}
+
+impl FreeOrder {
+    fn len(&self) -> usize {
+        match self {
+            FreeOrder::Queue { live, .. } => *live,
+            FreeOrder::Tree(t) => t.len(),
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = FreeOrder::default();
+    }
+
+    fn first(&self) -> Option<FreeEntry> {
+        match self {
+            FreeOrder::Queue { entries, .. } => entries.front().map(|&(e, _)| e),
+            FreeOrder::Tree(t) => t.first().copied(),
+        }
+    }
+
+    /// Ascending live entries.
+    fn iter(&self) -> Box<dyn Iterator<Item = FreeEntry> + '_> {
+        match self {
+            FreeOrder::Queue { entries, .. } => {
+                Box::new(entries.iter().filter(|&&(_, live)| live).map(|&(e, _)| e))
+            }
+            FreeOrder::Tree(t) => Box::new(t.iter().copied()),
+        }
+    }
+
+    fn insert(&mut self, e: FreeEntry) -> bool {
+        let FreeOrder::Queue { entries, live } = self else {
+            let FreeOrder::Tree(t) = self else { unreachable!() };
+            return t.insert(e);
+        };
+        if entries.back().is_none_or(|&(b, _)| b < e) {
+            entries.push_back((e, true));
+            *live += 1;
+            return true;
+        }
+        match entries.binary_search_by(|&(x, _)| x.cmp(&e)) {
+            Ok(i) => {
+                let was = std::mem::replace(&mut entries[i].1, true);
+                *live += usize::from(!was);
+                !was
+            }
+            Err(_) => {
+                let mut t: BTreeSet<FreeEntry> =
+                    entries.iter().filter(|&&(_, l)| l).map(|&(x, _)| x).collect();
+                t.insert(e);
+                *self = FreeOrder::Tree(t);
+                true
+            }
+        }
+    }
+
+    fn remove(&mut self, e: &FreeEntry) -> bool {
+        let FreeOrder::Queue { entries, live } = self else {
+            let FreeOrder::Tree(t) = self else { unreachable!() };
+            return t.remove(e);
+        };
+        let Ok(i) = entries.binary_search_by(|&(x, _)| x.cmp(e)) else {
+            return false;
+        };
+        if !std::mem::replace(&mut entries[i].1, false) {
+            return false;
+        }
+        *live -= 1;
+        while entries.front().is_some_and(|&(_, l)| !l) {
+            entries.pop_front();
+        }
+        while entries.back().is_some_and(|&(_, l)| !l) {
+            entries.pop_back();
+        }
+        if entries.len() > 64 && entries.len() > 2 * *live {
+            entries.retain(|&(_, l)| l);
+        }
+        true
+    }
+
+    fn pop_first(&mut self) -> Option<FreeEntry> {
+        let FreeOrder::Queue { entries, live } = self else {
+            let FreeOrder::Tree(t) = self else { unreachable!() };
+            return t.pop_first();
+        };
+        let (e, _) = entries.pop_front()?;
+        *live -= 1;
+        while entries.front().is_some_and(|&(_, l)| !l) {
+            entries.pop_front();
+        }
+        Some(e)
+    }
+}
+
 /// A set of node positions as a bitset: ascending iteration, O(1)
 /// insert/remove and word-at-a-time scans for resident runs.
 #[derive(Debug, Clone, Default)]
@@ -264,7 +385,7 @@ struct WorkerMeta {
     /// Blocks never used.
     unused: u32,
     /// Free published copies ordered by (policy key, release sequence, hash, id).
-    order: BTreeSet<(u64, u64, u64, u64)>,
+    order: FreeOrder,
     seq: u64,
     policy: HbmEviction,
     backed_first: bool,
@@ -567,7 +688,7 @@ impl Radix {
         self.workers[w] = Some(WorkerMeta {
             total,
             unused: total,
-            order: BTreeSet::new(),
+            order: FreeOrder::default(),
             seq: 0,
             policy,
             backed_first,
@@ -715,7 +836,7 @@ impl Radix {
 
     /// Take one reference on `block`'s first copy, leaving the free order.
     fn hold_block(
-        order: &mut BTreeSet<(u64, u64, u64, u64)>,
+        order: &mut FreeOrder,
         block: &mut CachedBlock,
         hash: u64,
     ) -> u64 {
@@ -2245,12 +2366,11 @@ impl Radix {
         let mut need = n - blank;
         while need > 0 {
             let m = self.w(w);
-            let first = m.order.first().copied();
+            let first = m.order.first();
             let content = if m.backed_first {
                 m.order
                     .iter()
                     .take(16)
-                    .copied()
                     .find(|&(_, _, hash, _)| {
                         let block = &m.cached[&hash];
                         m.tiers.iter().any(|tier| match tier {
@@ -3322,6 +3442,50 @@ impl Radix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `FreeOrder` behaves as the `BTreeSet` it replaced, in queue mode
+    /// (appends only) and after an out-of-order insert turns it into a tree.
+    #[test]
+    fn free_order_matches_btree_set() {
+        for rekey_after in [usize::MAX, 5_000] {
+            let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+            let mut next = |m: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % m
+            };
+            let mut order = FreeOrder::default();
+            let mut reference = BTreeSet::new();
+            let mut seq = 0;
+            for step in 0..20_000 {
+                match next(5) {
+                    0 | 1 => {
+                        seq += 1;
+                        let key = if step >= rekey_after { next(3) } else { 0 };
+                        let e = (key, seq, next(1000), seq);
+                        assert_eq!(order.insert(e), reference.insert(e));
+                    }
+                    2 => {
+                        // Remove a live entry, or a stale one.
+                        let pick = reference.iter().nth(next(reference.len() as u64 + 1) as usize);
+                        let e = pick.copied().unwrap_or((0, 0, 0, 0));
+                        assert_eq!(order.remove(&e), reference.remove(&e));
+                        if step % 3 == 0 {
+                            // Re-insert a removed entry (same tuple).
+                            assert_eq!(order.insert(e), reference.insert(e));
+                        }
+                    }
+                    3 => assert_eq!(order.pop_first(), reference.pop_first()),
+                    _ => {}
+                }
+                assert_eq!(order.len(), reference.len());
+                assert_eq!(order.first(), reference.first().copied());
+                assert!(order.iter().take(16).eq(reference.iter().take(16).copied()));
+            }
+            assert!(order.iter().eq(reference.iter().copied()));
+        }
+    }
 
     /// `PosSet` behaves as the `BTreeSet<u32>` it replaced.
     #[test]
