@@ -3290,6 +3290,47 @@ fn tie_timeout_while_held_for_detection() {
     assert!(ids.contains(&"0/00000004"), "the live held request is replayed: {ids:?}");
 }
 
+/// A noticed W = 1 replica with no work drains at its notice (`on_replica_drained`); the
+/// provider kill at the deadline then reports the stopped replica seated on the victim as one
+/// `ReplicaLost { failed_execution: None, expected_repair: Some(..) }` (not a standby loss),
+/// and repairing from it launches exactly one replacement.
+#[test]
+fn noticed_w1_early_drain_then_kill_repairs_once() {
+    use crate::policy::v3::repair::{member_request, single_plan};
+    // Repairs only from `expected_repair` (keeps the test about the driver's contract).
+    let policy = Script::new("repair_from_lost").on_lost(|ctx, lost| {
+        resubmit_now(ctx, lost_ids(lost));
+        if let Some(key) = lost.expected_repair {
+            let v = ctx.replica(key.replica).unwrap();
+            assert_eq!(v.key, key);
+            let plan = single_plan(&v, vec![spotlab_core::SlotTarget::Launch(member_request(&v))]);
+            ctx.reconfigure(plan).unwrap();
+        }
+    });
+    let (pol, log, calls) = recorded(policy, false);
+    let f = Fx {
+        fleet: vec![active(Market::Spot), active(Market::OnDemand)],
+        events: vec![ev(1, 10.0, spot_pool(), 1.0)],
+        notice: Some(Arc::new(FixedLead(120.0))),
+        ..Fx::default()
+    };
+    let d = driver(f, pol).run().unwrap().driver;
+    let log = log.lock().unwrap().clone();
+    assert!(log.iter().any(|s| s == "on_drained:r0@10"), "drained at the notice: {log:?}");
+    let l = losts(&calls);
+    assert_eq!(l.len(), 1, "{l:#?}");
+    let (t, lost) = &l[0];
+    assert_eq!(*t, 130.0);
+    assert_eq!(lost.failed_execution, None);
+    assert_eq!(lost.expected_repair.map(|k| k.replica.0), Some(0), "{lost:?}");
+    assert_eq!(loss_subject(lost), "0");
+    assert!(!d.trace.iter().any(|s| s == "on_replica_lost:standby"), "{:#?}", d.trace);
+    let launched: Vec<_> = d.instances().filter(|i| i.id().0 >= 2).map(|i| i.id()).collect();
+    assert_eq!(launched, vec![InstanceId(2)], "one replacement");
+    assert_eq!(kinds(&d, 2).iter().filter(|(_, k)| *k == "launch").count(), 1);
+    assert!(log.iter().any(|s| s == "on_ready:2@143"), "{log:?}");
+}
+
 // TODO(WP4 test port, B): round-3/4 SpotServe regressions and detection tests.
 #[cfg(any())]
 #[path = "tests_r3.rs"]
