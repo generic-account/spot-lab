@@ -4819,11 +4819,12 @@ mod tests {
         assert!(graph.submit_external("stale-src", cached_src, 1, None, 0.0).is_err());
         assert!(graph.submit_external("stale-dst", cached_dst, 1, None, 0.0).is_err());
         graph.submit_external("survivor", survivor_path, 1, None, 0.0).unwrap();
+        let (from_layers, to_layers) = graph.uniform_kv_layers(0, 1);
         let spec = |kind| crate::kv_cache::KvTransferSpec {
             from: 0,
-            from_layers: &[1],
+            from_layers: &from_layers,
             to: 1,
-            to_layers: &[1],
+            to_layers: &to_layers,
             bytes: 1,
             kind,
         };
