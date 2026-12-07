@@ -94,7 +94,9 @@ pub fn count_bucket(x: u64) -> usize {
 }
 
 pub fn kv_bucket(x: f64) -> usize {
-    (0..10).rev().find(|&i| x >= KV_EDGES[i]).unwrap_or(0)
+    // The last i < 10 with x ≥ KV_EDGES[i], else 0 (x < 0 or NaN): the edges are increasing,
+    // so that is the number of KV_EDGES[1..10] that are ≤ x.
+    KV_EDGES[1..10].partition_point(|&e| e <= x)
 }
 
 /// One series' interval grid: boundaries `k·dt` plus the cut points `t_warm`, `t_end`.
@@ -463,7 +465,7 @@ impl Observer {
         // Start-attributed counters: the interval holding the start, which may already be
         // closed (a pass is reported at its retirement).
         let closed_role = (start < self.g_role.lo)
-            .then(|| bin(self.role_rows.iter().map(|r| (r.t_lo, r.t_hi)), start))
+            .then(|| bin(&self.role_rows, |r| (r.t_lo, r.t_hi), start))
             .flatten();
         let r = match closed_role {
             Some(k) => &mut self.role_rows[k].acc[role],
@@ -481,7 +483,7 @@ impl Observer {
                 a.verify += verify;
             };
             let closed = (start < g.lo)
-                .then(|| bin(self.rep_rows.iter().map(|iv| (iv.t_lo, iv.t_hi)), start))
+                .then(|| bin(&self.rep_rows, |iv| (iv.t_lo, iv.t_hi), start))
                 .flatten();
             let rows: Vec<&mut RepRow> = match closed {
                 Some(k) => self.rep_rows[k].rows.iter_mut().filter(|row| row.worker == leader).collect(),
@@ -578,7 +580,7 @@ impl Observer {
     pub fn on_commit(&mut self, t: f64, tokens: u32) {
         if t >= self.g_fleet.lo {
             self.fleet_committed += u64::from(tokens);
-        } else if let Some(k) = bin(self.fleet_rows.iter().map(|r| (r.t_lo, r.t_hi)), t) {
+        } else if let Some(k) = bin(&self.fleet_rows, |r| (r.t_lo, r.t_hi), t) {
             self.fleet_rows[k].committed += u64::from(tokens);
         }
     }
@@ -672,17 +674,17 @@ impl Observer {
             return;
         }
         let dt = b - a;
-        for g in engine.worker_gauges() {
-            let leader = g.leader.0;
-            let Some(rep) = self.reps.get(&leader) else { continue };
-            if !is_serving(engine, insts, leader, rep) {
-                continue;
+        let (reps, occ) = (&self.reps, &mut self.occ);
+        engine.for_each_worker_gauge(|g, state, dead| {
+            let Some(rep) = reps.get(&g.leader.0) else { return };
+            if !is_serving(insts, rep, state, dead) {
+                return;
             }
-            let o = &mut self.occ[rep.role];
+            let o = &mut occ[rep.role];
             o.running_s[count_bucket(u64::from(g.running))] += dt;
             o.waiting_s[count_bucket(u64::from(g.waiting))] += dt;
-            o.kv_s[kv_bucket(kv_util(&g))] += dt;
-        }
+            o.kv_s[kv_bucket(kv_util(g))] += dt;
+        });
     }
 
     fn close_fleet(&mut self, d: &Driver, b: f64) {
@@ -900,15 +902,17 @@ pub fn serving(state: &str) -> bool {
     matches!(state, "serving" | "noticed" | "draining")
 }
 
-/// `serving(rep_state(..))` without the `Driver` borrow and the standby check.
-fn is_serving(engine: &Engine, insts: &BTreeMap<InstanceId, Inst>, leader: u32, rep: &Rep) -> bool {
-    if rep.removed.is_some() || engine.worker_dead(WorkerId(leader)) {
+/// `serving(rep_state(..))` of a live replica with leader `state` and `dead` flag (as
+/// [`Engine::for_each_worker_gauge`] reports them), without the `Driver` borrow, the engine
+/// lookups and the standby check.
+fn is_serving(insts: &BTreeMap<InstanceId, Inst>, rep: &Rep, state: WorkerState, dead: bool) -> bool {
+    if rep.removed.is_some() || dead {
         return false;
     }
     if insts.get(&rep.inst).is_some_and(|i| i.noticed.is_some()) {
         return true;
     }
-    matches!(engine.worker_state(WorkerId(leader)), Some(WorkerState::Draining | WorkerState::Active))
+    matches!(state, WorkerState::Draining | WorkerState::Active)
 }
 
 /// ts_replica `state`, first match of: ended / noticed / draining / serving / standby /
@@ -944,21 +948,20 @@ pub fn member_state(d: &Driver, leader: u32, rep: &Rep, member: InstanceId) -> &
 
 /// Index of the interval `[lo, hi)` holding `t` (the last one is closed); `None` before the
 /// first or after the last.
-pub fn bin(intervals: impl Iterator<Item = (f64, f64)>, t: f64) -> Option<usize> {
-    let v: Vec<(f64, f64)> = intervals.collect();
-    bin_slice(&v, t)
-}
-
-pub fn bin_slice(v: &[(f64, f64)], t: f64) -> Option<usize> {
+pub fn bin<T>(v: &[T], key: impl Fn(&T) -> (f64, f64), t: f64) -> Option<usize> {
     let last = v.len().checked_sub(1)?;
-    if t < v[0].0 || t > v[last].1 {
+    if t < key(&v[0]).0 || t > key(&v[last]).1 {
         return None;
     }
-    if t >= v[last].0 {
+    if t >= key(&v[last]).0 {
         return Some(last);
     }
     // First interval with hi > t.
-    Some(v.partition_point(|&(_, hi)| hi <= t))
+    Some(v.partition_point(|x| key(x).1 <= t))
+}
+
+pub fn bin_slice(v: &[(f64, f64)], t: f64) -> Option<usize> {
+    bin(v, |&iv| iv, t)
 }
 
 impl Driver {
@@ -1081,5 +1084,27 @@ mod tests {
             let want = COUNT_EDGES.iter().rposition(|&e| x >= e).unwrap_or(0);
             assert_eq!(count_bucket(x), want, "{x}");
         }
+    }
+
+    /// The binary-search `kv_bucket` and the slice-keyed `bin` equal the scans they replaced.
+    #[test]
+    fn outputs_kv_bucket_and_bin_match_reference() {
+        let reference = |x: f64| (0..10).rev().find(|&i| x >= KV_EDGES[i]).unwrap_or(0);
+        let mut xs = vec![f64::NAN, f64::NEG_INFINITY, f64::INFINITY, -1.0, -0.0, 0.0, 1.0, 1.5];
+        for &e in &KV_EDGES {
+            xs.extend([e, e.next_down(), e.next_up()]);
+        }
+        xs.extend((0..=1000).map(|i| i as f64 / 1000.0));
+        xs.extend((0..=37).map(|i| i as f64 / 37.0));
+        for x in xs {
+            assert_eq!(kv_bucket(x), reference(x), "x = {x:?}");
+        }
+        let iv = [(0.0, 10.0), (10.0, 20.0), (20.0, 25.0)];
+        let want = [None, Some(0), Some(0), Some(1), Some(1), Some(2), Some(2), None];
+        for (t, w) in [-1.0, 0.0, 5.0, 10.0, 19.999, 20.0, 25.0, 25.1].into_iter().zip(want) {
+            assert_eq!(bin(&iv, |&r| r, t), w, "t = {t}");
+            assert_eq!(bin_slice(&iv, t), w, "t = {t}");
+        }
+        assert_eq!(bin_slice(&[], 1.0), None);
     }
 }
