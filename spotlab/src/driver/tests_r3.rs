@@ -664,10 +664,9 @@ fn note_rows_follow_their_action_rows() {
     let notes: Vec<usize> = (0..ev.len()).filter(|&k| ev[k]["kind"] == "opf_note").collect();
     assert_eq!(notes.len(), 5);
     let before: Vec<&str> = notes.iter().map(|&k| ev[k - 1]["kind"].as_str().unwrap()).collect();
-    // v3: `drain_replica` is a replica action and writes no `instance_events` row (its
-    // `policy_action` row is below; the retirement is a `replica_events` row), so the
-    // `committed` note follows the previous note.
-    assert_eq!(before, vec!["launch_scheduled", "launch", "promote", "opf_note", "terminate"]);
+    // The `committed` note follows the policy drain's `drain` row (schemas §6.7
+    // `instance_events`; its `policy_action` row is `drain_replica`, below).
+    assert_eq!(before, vec!["launch_scheduled", "launch", "promote", "drain", "terminate"]);
     assert_eq!(ev[notes[0]]["details"]["transition"], "prespin_started");
     assert_eq!(ev[notes[1]]["details"]["outcome"], "launched");
     assert_eq!(ev[notes[1]]["details"]["market"], "on_demand");
@@ -1140,8 +1139,7 @@ fn avail_outputs_fixture_is_current() {
     let (a, _) = fixture_run();
     let s = &a.summary;
     let kinds: Vec<&str> = a.instance_events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
-    // No `drain` row: a policy `drain_replica` is a replica action (`replica_events`).
-    for k in ["pool_event", "launch_unavailable", "opf_note", "terminate", "launch"] {
+    for k in ["pool_event", "launch_unavailable", "opf_note", "drain", "terminate", "launch"] {
         assert!(kinds.contains(&k), "{k} missing: {kinds:?}");
     }
     let rb = &s["fleet_mix"]["aggregated"]["rebalance"];

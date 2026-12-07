@@ -80,6 +80,10 @@ pub enum ReplicaState {
     Reconfiguring,
     /// Its execution ended. The last placement remains available for attribution.
     Orphaned,
+    /// Its policy retired it (`Ctx::retire_replica`) and its last execution ended: it holds no
+    /// placement and is never repaired or planned again (a replica superseded by a
+    /// make-before-break swap). Terminal; not orphaned or degraded.
+    Retired,
 }
 
 /// A logical replica as a recovery policy sees it (convergence.md §2f): width `W >= 1`, keyed by
@@ -267,9 +271,11 @@ pub struct LostRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReplicaLost {
     pub role: Role,
-    /// `None` only for an unassigned standby loss (no execution affected).
+    /// `None` for an unassigned standby loss or a lost seat of a stopped (orphaned) replica (no
+    /// execution affected).
     pub failed_execution: Option<ExecutionKey>,
-    /// Next execution generation eligible for `reconfigure`, if `failed_execution.is_some()`.
+    /// Next execution generation eligible for `reconfigure`: the failed execution's successor,
+    /// or the stopped replica's current key for a lost seat; `None` for a standby loss.
     pub expected_repair: Option<ExecutionKey>,
     pub cause: LossCause,
     /// Replay list: kill-time attempts first, then window arrivals, in removal order.

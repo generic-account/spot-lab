@@ -29,6 +29,8 @@ pub(crate) struct MemberSlot {
     pub loading: bool,
     pub loaded: bool,
     pub ready: bool,
+    /// Its load started for a staged plan, before the cutover (`Driver::rt_preloadable`).
+    pub preloaded: bool,
 }
 
 /// Logical replica: width `W >= 1` (`slots.len()` = its layout's width). Owns the execution
@@ -55,6 +57,8 @@ pub(crate) struct Replica {
     pub init_s_override: Option<f64>,
     /// Part of the role's in-flight re-shard transaction.
     pub in_txn: bool,
+    /// Retired by its policy (`Ctx::retire_replica`): becomes `Retired` when its execution ends.
+    pub retire_on_stop: bool,
 }
 
 impl Replica {
@@ -75,6 +79,7 @@ impl Replica {
             revision: 0,
             init_s_override: None,
             in_txn: false,
+            retire_on_stop: false,
         }
     }
 

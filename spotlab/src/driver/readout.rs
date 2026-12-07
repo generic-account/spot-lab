@@ -26,7 +26,7 @@ pub struct ReplicaEventRec {
     pub time: Time,
     pub key: ExecutionKey,
     pub role: Role,
-    /// `"planned"`, `"attached"`, `"joined"`, `"drained"` or `"invalidated"`.
+    /// `"planned"`, `"attached"`, `"joined"`, `"drained"`, `"invalidated"` or `"retired"`.
     pub transition: &'static str,
     pub state: ReplicaState,
     /// Member slots of the execution's layout (`W`).

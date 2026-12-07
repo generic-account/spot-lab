@@ -731,7 +731,7 @@ impl Driver {
         let keys = txn.keys.clone();
         self.rt.txn = Some(txn);
         for key in keys {
-            self.rt_authorize(key);
+            self.rt_authorize(key)?;
         }
         Ok(())
     }

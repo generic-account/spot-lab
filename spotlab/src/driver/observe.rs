@@ -745,6 +745,9 @@ impl Observer {
             self.settle_series(l, 0, b);
         }
         let mut gauge: [RoleGauge; 3] = Default::default();
+        // Standby instances in planned-layout seats, [ready, booting] per role: a packed
+        // width-1 role's k per instance, a width-W role's one member each.
+        let mut standby_seats = [[0u64; 2]; 3];
         for i in d.insts.values().filter(|i| i.alive()) {
             let g = &mut gauge[role_idx(i.role)];
             match i.state {
@@ -759,6 +762,44 @@ impl Observer {
             }
             if i.noticed.is_some() {
                 g.inst_noticed += 1;
+            }
+            if i.standby {
+                let ready = match i.state {
+                    LifecycleState::Standby => 0,
+                    LifecycleState::Pending
+                    | LifecycleState::Booting
+                    | LifecycleState::LoadingWeights
+                    | LifecycleState::Initializing => 1,
+                    _ => continue,
+                };
+                let seats = if d.rt.planned(i.role).width == 1 {
+                    d.role_spec(i.role).map_or(1, |s| s.replicas_per_instance.max(1))
+                } else {
+                    1
+                };
+                standby_seats[role_idx(i.role)][ready] += u64::from(seats);
+            }
+        }
+        for role in [Role::Aggregated, Role::Prefill, Role::Decode] {
+            let [ready, booting] = standby_seats[role_idx(role)];
+            if ready + booting == 0 {
+                continue;
+            }
+            let width = d.rt.planned(role).width as u64;
+            let g = &mut gauge[role_idx(role)];
+            // Unassigned standbys: the replicas they could host (complete width-W sets).
+            g.replicas_standby += ready / width;
+            // Standbys still booting count as starting, as do the replicas below.
+            g.replicas_starting += booting / width;
+        }
+        // Replicas being (re)built (`reconfiguring` in replica_events), and staged replacements
+        // of serving replicas: a plan for the successor with an instance of its own.
+        for r in &d.rt.replicas {
+            let staged = r.state == spotlab_core::ReplicaState::Serving
+                && !r.authorized
+                && r.slots.iter().any(|s| s.occupant.is_some_and(|id| r.members.iter().all(|m| m.instance != id)));
+            if r.state == spotlab_core::ReplicaState::Reconfiguring || staged {
+                gauge[role_idx(r.role)].replicas_starting += 1;
             }
         }
         let mut kv: [Vec<f64>; 3] = Default::default();
@@ -777,8 +818,8 @@ impl Observer {
                         kv[rep.role].push(kv_util(w));
                     }
                 }
-                "starting" => g.replicas_starting += 1,
-                "standby" => g.replicas_standby += 1,
+                // Starting and standby replicas are counted from the runtime above (a
+                // starting replica has no worker until it attaches).
                 _ => {}
             }
         }

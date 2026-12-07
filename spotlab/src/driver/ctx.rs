@@ -61,6 +61,8 @@ pub enum Action {
     DrainReplica(spotlab_core::ExecutionKey),
     /// `spotlab_core::Ctx::kill_workers`.
     KillReplica(spotlab_core::ExecutionKey),
+    /// `spotlab_core::Ctx::retire_replica`.
+    RetireReplica(spotlab_core::ReplicaId),
     /// A typed OPF note (availability.md §3.5.3): an `opf_note` row when applied (with
     /// `[outputs] policy_notes`); never a `policy_action` row.
     Note(PolicyNote),

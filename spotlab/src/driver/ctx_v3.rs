@@ -433,6 +433,10 @@ impl spotlab_core::Ctx for DriverCtx<'_> {
         self.actions.push(Action::KillReplica(key));
     }
 
+    fn retire_replica(&mut self, id: ReplicaId) {
+        self.actions.push(Action::RetireReplica(id));
+    }
+
     fn terminate(&mut self, inst: InstanceId) {
         self.base_terminate(inst)
     }

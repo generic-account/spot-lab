@@ -268,6 +268,11 @@ pub trait Ctx {
     fn launch_standby(&mut self, r: LaunchRequest) -> LaunchOutcome;
     /// Stop routing to the execution and let it finish its work (`on_replica_drained` follows).
     fn drain_replica(&mut self, key: ExecutionKey);
+    /// Retire replica `id`: it is not to be repaired. Once its current execution ends (now, if
+    /// it has already stopped) it becomes [`ReplicaState::Retired`], releases its reservations
+    /// and leaves the role's replica accounting. Retirement does not stop a serving execution
+    /// (pair it with `drain_replica` or a notice's drain).
+    fn retire_replica(&mut self, id: ReplicaId);
     /// Kill the execution's engine workers; its instances stay.
     fn kill_workers(&mut self, key: ExecutionKey);
     /// User-initiated (billed; forfeits refund).
@@ -440,6 +445,7 @@ mod tests {
             LaunchOutcome::Unavailable { until: 0.0 }
         }
         fn drain_replica(&mut self, _: ExecutionKey) {}
+        fn retire_replica(&mut self, _: ReplicaId) {}
         fn kill_workers(&mut self, _: ExecutionKey) {}
         fn terminate(&mut self, _: InstanceId) {}
         fn resubmit(&mut self, reqs: &[RequestId], at: Time) {

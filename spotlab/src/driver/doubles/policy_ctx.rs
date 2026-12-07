@@ -18,6 +18,7 @@ pub enum Act {
     Reconfigure(Plan, Result<PlanTicket, ActionError>),
     LaunchStandby(LaunchRequest, LaunchOutcome),
     Drain(ExecutionKey),
+    Retire(ReplicaId),
     KillWorkers(ExecutionKey),
     Terminate(InstanceId),
     Resubmit(Vec<RequestId>, Time),
@@ -754,6 +755,9 @@ impl Ctx for MockCtx {
             v.draining_since = Some(now);
         }
         self.log.push(Act::Drain(key));
+    }
+    fn retire_replica(&mut self, id: ReplicaId) {
+        self.log.push(Act::Retire(id));
     }
     fn kill_workers(&mut self, key: ExecutionKey) {
         self.log.push(Act::KillWorkers(key));

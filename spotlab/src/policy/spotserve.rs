@@ -267,7 +267,7 @@ impl SpotServe {
             let intact = match v.state {
                 // A reported loss awaiting repair; any other orphaned execution was retired.
                 ReplicaState::Orphaned if known.contains(&v.key) => false,
-                ReplicaState::Orphaned => continue,
+                ReplicaState::Orphaned | ReplicaState::Retired => continue,
                 // A replica being rebuilt is left to finish first.
                 ReplicaState::Reconfiguring => return,
                 ReplicaState::Serving => {

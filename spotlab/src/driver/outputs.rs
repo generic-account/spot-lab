@@ -868,6 +868,7 @@ pub(crate) fn state_str(s: ReplicaState) -> &'static str {
         ReplicaState::Serving => "serving",
         ReplicaState::Orphaned => "orphaned",
         ReplicaState::Reconfiguring => "reconfiguring",
+        ReplicaState::Retired => "retired",
     }
 }
 
@@ -921,6 +922,8 @@ pub(crate) fn integrate_replica_events(events: &[ReplicaEventRec], role: Role, l
             ReplicaState::Orphaned => s.orphaned_replica_s += dt,
             ReplicaState::Reconfiguring => s.reconfiguring_replica_s += dt,
             ReplicaState::Serving => *s.serving_replica_s_by_p.entry(e.width).or_default() += dt,
+            // Retired by its policy (a make-before-break swap): gone, not degraded.
+            ReplicaState::Retired => {}
         }
     };
     let mut last = std::collections::BTreeMap::new();

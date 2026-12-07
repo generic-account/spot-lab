@@ -12,9 +12,9 @@
       "wall_s": 0.19
     },
     "drain": {
-      "bytes": 61371,
-      "source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
-      "wall_s": 0.16
+      "bytes": 61410,
+      "source_commit": "cce9c28722864954ff328f4a8dff7f0051a0ab6d",
+      "wall_s": 0.17
     },
     "drain_notice": {
       "bytes": 60766,
@@ -47,9 +47,9 @@
       "wall_s": 0.16
     },
     "overprovision_fallback": {
-      "bytes": 61672,
-      "source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
-      "wall_s": 0.16
+      "bytes": 61626,
+      "source_commit": "3f7eb6049f85401cddb9f965bc0cf5e3cc130594",
+      "wall_s": 0.23
     },
     "pd": {
       "bytes": 73064,
@@ -120,6 +120,22 @@
       "previous_source_commit": "20d4768ed7621793a723acc93853ab0e6755f3aa",
       "reason": "Legacy vLLM 0.32 fixes (docs/design/reviews/legacy-vllm-fixes.md): L1 full-block-only prefix publication, L2 hashed output blocks, L3 lone-request threshold, L4 num_tokens-1 hit cap, separate duplicate KV copies (Codex fb3b089 #1), B1 flow re-arm settle. Moves request timings/KV stats where prefix sharing, chunking, preemption or cancelled weight loads occur. Only kv_preemption moved (requests, trace, SLO counts); the other fixtures only gain summary.json fields added since 20d4768 (hist_by, occupancy, router, slo_fail), with no simulated value changed.",
       "source_commit": "f099c7132670cad2c8b73f9e1d3f2b73f2a8879b"
+    },
+    {
+      "moved": [
+        "overprovision_fallback"
+      ],
+      "previous_source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
+      "reason": "Retired-by-swap replicas (fin-recov finding 3): OPF retires the replica its make-before-break promotion supersedes (Ctx::retire_replica, state retired), so summary.replicas stops counting it as orphaned (orphaned 136.38 -> 0, degraded 142.38 -> 6.0), and the noticed instance kill at 50 is an unassigned loss (trace: on_replica_lost:standby, not seat:0). Single-fixture capture; no other simulated value moved.",
+      "source_commit": "3f7eb6049f85401cddb9f965bc0cf5e3cc130594"
+    },
+    {
+      "moved": [
+        "drain"
+      ],
+      "previous_source_commit": "e2ae24a43625aae36bf5bddac738bed629fca40a",
+      "reason": "Stopped seated replicas reported with the executions their cause ends (fin-recov): the packed replica that drained at 20 before its instance's kill at 22 is now repaired with its neighbour, so the replacement hosts both workers again (instance 2 il_workers [4,5], as at b6f6362; orphaned 70 -> 2, router gains the sixth worker). Single-fixture capture; no other simulated value moved.",
+      "source_commit": "cce9c28722864954ff328f4a8dff7f0051a0ab6d"
     }
   ],
   "schema": "golden.v1",

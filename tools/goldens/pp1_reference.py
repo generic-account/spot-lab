@@ -23,7 +23,7 @@ import tomllib
 
 
 ROOT = Path.cwd()
-BASE_COMMIT = "b6f6362ac556aa58a143d6e9d44b766bca5e2bc2"
+BASE_COMMIT = "b501d607725841da63886e883b8afb06a184db37"
 SCHEMA = "pp1-reference.v2"
 GOLDEN = Path("spotlab/tests/golden")
 GOLDEN_NAMES = {
@@ -46,45 +46,11 @@ COVERAGE = {
 
 # Artifacts moved on purpose since the reference was captured, each with its reason. `check`
 # lists them as explained instead of failing on them; a recapture drops the entry. Every other
-# artifact must still match byte for byte. (The convergence moves are not listed: they are
-# attributed in convergence.md "As built", PP1 reference recheck, and await a recapture on main
-# once its two open findings are decided.)
-EXPECTED_MOVES = [
-    {
-        "change": "drained-run series (branch fin-obs; arch.md 6.2, schemas 6.7.3)",
-        "reason": "These fixtures drain before t_end (or, for sessions, kept the clock running only "
-                  "for no-op T_abandon checks of resolved requests, to 647.9 s). The k*dt grid now "
-                  "stops at the last event, so the frozen rest is one row cut at t_warm / t_end / "
-                  "sim_end: ts_* rows merge (sums and time integrals unchanged) and outputs.json row "
-                  "counts and sizes follow. summary, requests, instances and events are unchanged.",
-        "artifacts": {
-            "avail_windows/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "avail_windows/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "drain/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "drain/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "drain_notice/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "drain_notice/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "event_conditioned/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "event_conditioned/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "jit_hybrid/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "jit_hybrid/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "migrate_all_stop_and_copy/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "migrate_all_stop_and_copy/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "migrate_all_two_phase/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "migrate_all_two_phase/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "overprovision_fallback/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "overprovision_fallback/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "pd/full": ("outputs.json", "ts_fleet.parquet", "ts_role.parquet"),
-            "replay/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "replay/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "sessions/minimal": ("outputs.json", "ts_fleet.parquet", "ts_role.parquet"),
-            "sessions/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "sessions/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "spec_decode/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-            "spec_decode/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
-        },
-    },
-]
+# artifact must still match byte for byte. Each entry: {"change": ..., "reason": ...,
+# "artifacts": {"case/level": (artifact, ...)}}. The recapture at BASE_COMMIT (after the
+# convergence and the PP1 recheck fixes) attributes every difference against the previous
+# reference (b6f6362) in docs/design/convergence.md "As built", PP1 reference recheck.
+EXPECTED_MOVES = []
 
 
 def explained(difference):

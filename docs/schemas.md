@@ -1127,7 +1127,9 @@ All absent at legacy defaults (the 13 goldens are byte-identical). Fixture: `spo
 
 **Refusal probe** (availability.md §3.4): with `unavailable.params` and `probe_s` numeric (default 180), a refused launch returns `Unavailable { until: now + probe_s }` to the policy (`retry_at_s`), whatever the reason; `probe_s = "oracle"` and legacy forms return the true end. A probe time that is not finite or not > now is a policy error.
 
-**Drain completion** (availability.md §3.5.4, as built on the replica-keyed API): `Ctx::drain_replica(key)` stops routing to the execution and lets its work finish (`ReplicaView.draining_since`). When its worker retires gracefully, the driver ends the execution (a `drained` row in `replica_events`) and calls `on_replica_drained` with the successor key in the next external step (after its loss dispatch and notices, before its timers). A promoted standby that replaces a noticed serving replica (`overprovision_fallback`) does so make-before-break: the old execution drains and retires and is not repaired.
+**Drain completion** (availability.md §3.5.4, as built on the replica-keyed API): `Ctx::drain_replica(key)` stops routing to the execution and lets its work finish (`ReplicaView.draining_since`). When its worker retires gracefully, the driver ends the execution (a `drained` row in `replica_events`) and calls `on_replica_drained` with the successor key in the next external step (after its loss dispatch and notices, before its timers). A policy drain writes a `drain` row to `instance_events` per member instance; the drain the driver starts at a notice writes none. A promoted standby that replaces a noticed serving replica (`overprovision_fallback`) does so make-before-break: the old execution drains and the policy retires its replica (`Ctx::retire_replica`, state `retired`), which is never repaired and is not counted as orphaned or degraded.
+
+**Staged replacements load before the cutover.** A `Cutover::WhenStopped` plan for a serving replica (e.g. `drain`/`replay` with `replace_at = "notice"`) is staged: its launches boot at once, and when the staged execution shares no instance with the serving one (always at width 1) its members load weights (network flows) and initialize as soon as they have booted. Only the join waits for the old execution to stop. A staged plan that keeps a serving member (a PP survivor) restarts with that member, so its loads start at authorization (pp.md §6.4).
 
 ### 6.4 Optional JSONL artifacts
 
@@ -1146,7 +1148,7 @@ Written as `.jsonl.zst`; controlled by `[runs].artifacts` and always on for vali
 
 - **`instances.jsonl`:** id, pool, zone, role, key_ns, slot, market, standby, weights_resident, launched_s, running_s, ready_s, promoted_s, noticed_s, deadline_s, ended_s, end_kind (`provider_kill`/`user_terminate`/`censored`), initiator, age_at_kill_s, cause_event_id, cause_instance, bill (costed window), il_workers [ ]; `purpose` only with `[outputs] fleet_mix` (§6.3a). `promoted_s` is when the promoted standby joins serving (the promote action time + `promotion_latency_s`, equal to its `ready_join` time); the `promote` event row in `instance_events.jsonl` carries the action time. `ready_s` is null for a replacement that is noticed (or drained) before it is ready, because it never joins (arch.md §8.4).
   Run.v3 ended-instance rows add `kill_cause` (`capacity` or `user`). Censored rows omit the field.
-- **`instance_events.jsonl`:** t_s, kind, instance, event_id, details. Outputs-v1 binaries drop `pool_event` rows of pools the run never used or tried (§6.7.5). `kind` is one of: `pool_event`, `notice`, `kill`, `drain`, `kill_workers`, `launch`, `launch_scheduled`, `launch_unavailable`, `ready_join`, `promote`, `terminate`, `detect` (only with `[policy] detect_s` > 0), and `opf_note` (only with `[outputs] policy_notes`). `detect` (arch.md §8.9): one row per deferred zero-lead kill, at its detection time; details `kill_s`, `detect_s`, `failed_at_kill` (failures held at the kill), `routed_to_dead` (requests and P/D hand-offs delivered to the dead replica during the window), `failed_at_detect` (those still parked at detection); the instance's `kill` row stays at the kill time, where its bill ends. `pool_event` details: `pool`, `severity`, `unavailable_s`, and `window` with `unavailable.params`; `launch_unavailable` details: `pool`, `slot`, `attempt`, `until_s`, `cause_instance`, `reason`, `window_event_id`, `retry_at_s`, `key_ns` (§6.3a).
+- **`instance_events.jsonl`:** t_s, kind, instance, event_id, details. Outputs-v1 binaries drop `pool_event` rows of pools the run never used or tried (§6.7.5). `kind` is one of: `pool_event`, `notice`, `kill`, `drain`, `kill_workers`, `launch`, `launch_scheduled`, `launch_unavailable`, `ready_join`, `promote`, `terminate`, `detect` (only with `[policy] detect_s` > 0), and `opf_note` (only with `[outputs] policy_notes`). `detect` (arch.md §8.9): one row per deferred zero-lead kill, at its detection time; details `kill_s`, `detect_s`, `failed_at_kill` (failures held at the kill), `routed_to_dead` (requests and P/D hand-offs delivered to the dead replica during the window), `failed_at_detect` (those still parked at detection); the instance's `kill` row stays at the kill time, where its bill ends. `pool_event` details: `pool`, `severity`, `unavailable_s`, and `window` with `unavailable.params`; `launch_unavailable` details: `pool`, `slot`, `attempt`, `until_s`, `cause_instance`, `reason`, `window_event_id`, `retry_at_s`, `key_ns` (§6.3a). `drain`: a policy drain (`Ctx::drain_replica`), one row per member instance of the execution when the drain starts, details `replica`, `generation`; or a notice that cancelled a startup, details `cancelled_startup: true`.
 
 ### 6.6 Validation `validation.v1` (FROZEN)
 
@@ -1268,7 +1270,7 @@ Legacy `[runs].artifacts` (§6.4) is unchanged and orthogonal to the level.
 | flows `class` | `wl rec handoff` |
 | flows `outcome` | `delivered cancelled source_killed destination_killed` |
 | actions `kind` | `mig_begin mig_frozen mig_delivered mig_aborted mig_refused evict_request reroute resubmit policy_action` |
-| actions `action` | `terminate launch resubmit drop timer migrate cancel_migration evict reconfigure drain_replica kill_workers` (the `ctx::Action` variants, snake_case; `launch` includes `launch_standby`). Pre-convergence directories may also hold `drain promote reconfigure_pp assign_pp_standby` |
+| actions `action` | `terminate launch resubmit drop timer migrate cancel_migration evict reconfigure drain_replica kill_workers retire_replica` (the `ctx::Action` variants, snake_case; `launch` includes `launch_standby`). Pre-convergence directories may also hold `drain promote reconfigure_pp assign_pp_standby` |
 | actions `reason` | `no_capacity precondition source_killed dest_killed finished preempted cancelled policy` (`AbortReason::as_str`), or `notice` for re-routes |
 
 **`slo_fail_{L}` bitmask** (u8; computed in f64 by the simulator; authoritative at boundaries):
@@ -1436,8 +1438,8 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `inst_workers_killed` | u16 | no | instances | gauge: WorkersKilled |
 | `inst_noticed` | u16 | no | instances | gauge: not ended and noticed (orthogonal to the states above) |
 | `replicas_serving` | u16 | no | replicas | gauge: replicas in state serving, noticed or draining |
-| `replicas_starting` | u16 | no | replicas | gauge: replicas in state starting |
-| `replicas_standby` | u16 | no | replicas | gauge: replicas in state standby |
+| `replicas_starting` | u16 | no | replicas | gauge: replicas being built: `reconfiguring` replicas (placed, loading or initializing, not yet joined), staged replacements of serving replicas, and the replicas booting standbys will host |
+| `replicas_standby` | u16 | no | replicas | gauge: replicas the role's unassigned warm standbys could host in its planned layout (`k` per standby instance for a packed width-1 role; complete width-W sets for a wider one) |
 | `running` | u32 | no | requests | gauge: Σ running over the role's serving replicas (migration shells excluded) |
 | `waiting` | u32 | no | requests | gauge: Σ waiting over serving replicas |
 | `inbound` | u32 | no | requests | gauge: Σ migration inbound shells |
@@ -1497,7 +1499,7 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `n` | u32 | yes | requests | policy_action resubmit/drop: number of requests |
 | `reason` | dict | yes | - | abort/refusal reason: no_capacity / precondition / source_killed / dest_killed / finished / preempted / cancelled / policy; reroute: notice |
 | `policy` | dict | yes | - | policy name (policy_action rows) |
-| `action` | dict | yes | - | policy_action: drain / kill_workers / terminate / launch / promote / resubmit / drop / timer / migrate / cancel_migration / evict / reconfigure / drain_replica / launch_standby / reconfigure_pp / assign_pp_standby |
+| `action` | dict | yes | - | policy_action: drain / kill_workers / terminate / launch / promote / resubmit / drop / timer / migrate / cancel_migration / evict / reconfigure / drain_replica / launch_standby / retire_replica / reconfigure_pp / assign_pp_standby |
 
 **`replica_events.parquet` (`replica_events.v1`, every level, §6.7.8): one row per replica lifecycle transition.** Row order: (t_s, seq) ascending.
 
@@ -1509,7 +1511,7 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `replica_id` | u64 | no | - | logical replica ID |
 | `generation` | u64 | no | - | execution generation, retiring key on invalidation and drain |
 | `layout_id` | u64 | no | - | role layout |
-| `transition` | dict | no | - | planned, attached, joined, drained or invalidated |
+| `transition` | dict | no | - | planned, attached, joined, drained, invalidated or retired |
 | `state` | dict | no | - | resulting state |
 | `p` | u32 | no | members | number of slots in the layout (pipeline width W; 1 for a single-instance replica) |
 | `worker` | u32 | yes | - | historical IL leader, where attached |
@@ -1726,7 +1728,10 @@ tables listed in §6.7.1.
 Each row describes one logical replica transition. A planned row can list
 fewer member IDs than the target width if some slots are vacant. Attached and
 joined rows list every member in stage order. An invalidated or drained row
-names the retiring generation and shows the resulting `orphaned` state.
+names the retiring generation and shows the resulting `orphaned` state, or
+`retired` for a replica its policy retired (`Ctx::retire_replica`: a replica
+superseded by a make-before-break swap is never repaired). A `retired` row (no
+members) retires a replica that had already stopped. `retired` is terminal.
 An invalidated row carries the structured `ReplicaLost` in `failure_json`:
 the old execution, the expected successor at invalidation, the lost attempts
 in replay order (`failures`: kill-time attempts, then arrivals during a
@@ -1749,7 +1754,7 @@ Individual launch, kill, refund and transfer records retain their physical attri
 `orphaned_replica_s`, `reconfiguring_replica_s`, `serving_replica_s_by_p` (by the
 width actually served) and `degraded_replica_s` (orphaned + reconfiguring + serving
 below the planned width), in replica-seconds clipped to the costed window and equal
-to the integral of `replica_events`; and the role's `detect_s`, `init_s` and `reload`.
+to the integral of `replica_events` (a retired replica counts nothing after it retires); and the role's `detect_s`, `init_s` and `reload`.
 Serving includes ordinary drain until removal. A `pp_spotserve` role adds `spotserve`.
 
 `summary.detection` is present exactly when some role has `detect_s` > 0 (arch.md §8.9):
@@ -2225,7 +2230,7 @@ pub struct FailedInfo { pub id: RequestId, pub instance: Option<InstanceId>, pub
 // ---- replica-keyed control API (convergence.md §2f, §3; spotlab-core traits.rs / types.rs) ----
 // A replica is logical (ReplicaId); each run of it is an execution, ExecutionKey { replica, generation }.
 // A single-instance replica is the width-1 case; a packed instance hosts k = GPUs / TP width-1 replicas.
-pub enum ReplicaState { Serving, Reconfiguring, Orphaned }
+pub enum ReplicaState { Serving, Reconfiguring, Orphaned, Retired }  // Retired: terminal (retire_replica)
 pub struct ReplicaView { pub key: ExecutionKey, pub role: Role, pub layout: LayoutId, pub market: Market,
                          pub instance_type: String, pub state: ReplicaState, pub members: Vec<ReplicaMember>,
                          pub slots: Vec<SlotOccupancy> /* Vacant | PendingLaunch(id) | Attached(member); len == W */,
@@ -2259,6 +2264,7 @@ pub trait Ctx {
     fn reconfigure(&mut self, plan: Plan) -> Result<PlanTicket, ActionError>; // the one membership action
     fn launch_standby(&mut self, r: LaunchRequest) -> LaunchOutcome;          // unassigned standby
     fn drain_replica(&mut self, key: ExecutionKey);             // on_replica_drained follows
+    fn retire_replica(&mut self, id: ReplicaId);                // never repaired; Retired once stopped
     fn kill_workers(&mut self, key: ExecutionKey);              // engine workers only; instances stay
     fn terminate(&mut self, inst: InstanceId);                  // user-initiated (billed; forfeits refund)
     fn resubmit(&mut self, reqs: &[RequestId], at: Time);

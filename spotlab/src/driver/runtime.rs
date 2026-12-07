@@ -556,7 +556,7 @@ impl Driver {
             ReplicaTarget::Existing(key) => {
                 self.rt_action_current(key, revision)?;
                 let r = self.replica(key);
-                if r.role != plan.role {
+                if r.role != plan.role || r.state == ReplicaState::Retired {
                     return Err(InvalidPlan);
                 }
                 // `WhenStopped` plans on a serving replica are staged (its seats reserved,
@@ -907,7 +907,14 @@ impl Driver {
         let members = self.replica(key).slots.iter().filter_map(|s| s.occupant).collect();
         self.rt_event(key, "planned", None, members);
         if builds {
-            self.rt_authorize(key);
+            self.rt_authorize(key)?;
+        } else if self.rt_preloadable(key) {
+            // A staged plan may name an instance that has already booted (a packed
+            // neighbour's replacement): its load starts now.
+            let ids: Vec<InstanceId> = self.replica(key).slots.iter().filter_map(|s| s.occupant).collect();
+            for id in ids {
+                self.rt_wake_load(id);
+            }
         }
         Ok(Ok(key))
     }
@@ -989,7 +996,9 @@ impl Driver {
         members.extend(r.slots.iter().filter_map(|s| {
             let id = s.occupant?;
             let installed = self.rt.member_to_execs.get(&id).is_some_and(|e| e.contains(&key));
-            (installed || s.attached || s.loading || s.loaded).then_some(id)
+            // A staged member preloading for the successor runs no worker of this execution.
+            let staged = s.preloaded && !r.authorized;
+            (!staged && (installed || s.attached || s.loading || s.loaded)).then_some(id)
         }));
         members.sort();
         members.dedup();
@@ -1034,12 +1043,22 @@ impl Driver {
         }
     }
 
-    pub(super) fn rt_authorize(&mut self, key: ExecutionKey) {
+    pub(super) fn rt_authorize(&mut self, key: ExecutionKey) -> Result<(), String> {
+        let preloaded = self.replica(key).slots.iter().any(|s| s.preloaded);
         for slot in 0..self.replica(key).slots.len() {
             if let Some(id) = self.replica(key).slots[slot].occupant {
+                // A member preloaded before the cutover is on its instance now.
+                let s = &mut self.replica_mut(key).slots[slot];
+                if s.preloaded {
+                    s.attached = true;
+                }
                 self.rt_install_member(MemberKey { execution: key, slot }, id);
             }
         }
+        if preloaded {
+            self.rt_attach_if_ready(key)?;
+        }
+        Ok(())
     }
 
     fn rt_install_member(&mut self, key: MemberKey, instance: InstanceId) {
@@ -1073,6 +1092,46 @@ impl Driver {
             && self.rt_available(instance)
     }
 
+    /// Whether the staged plan of serving execution `key` may start its members' loads before
+    /// the cutover: it shares no instance with the serving execution, so its engine is a
+    /// separate one on separate instances (a width-1 replacement always is). Only the join
+    /// waits for the stop (`Cutover::WhenStopped`); boot, weight load and init are physical
+    /// and proceed as soon as the replacement has booted. A plan that keeps a serving member
+    /// (a PP survivor) restarts with it, so it loads at authorization (pp.md §6.4).
+    fn rt_preloadable(&self, key: ExecutionKey) -> bool {
+        let r = self.replica(key);
+        self.rt_current(key)
+            && r.state == ReplicaState::Serving
+            && !r.authorized
+            && r.slots.iter().all(|s| s.occupant.is_none_or(|id| r.members.iter().all(|m| m.instance != id)))
+    }
+
+    /// Whether member `key` on `instance` may start its load now: an authorized current
+    /// member, or a member of a preloadable staged plan.
+    fn rt_member_loadable(&self, key: MemberKey, instance: InstanceId) -> bool {
+        self.rt_member_current(key, instance)
+            || (self.rt_preloadable(key.execution)
+                && self.replica(key.execution).slots.get(key.slot).is_some_and(|s| s.occupant == Some(instance))
+                && self.rt_available(instance))
+    }
+
+    /// The member a load or init stage of `key` on `instance` reports to: `key` itself while
+    /// it is current and authorized; for a load started before the cutover (`preloaded`), the
+    /// same slot of the replica's current execution, whatever its generation, while that
+    /// instance (same physical generation) still fills it.
+    fn rt_stage_member(&self, key: MemberKey, instance: InstanceId) -> Option<MemberKey> {
+        if self.rt_member_current(key, instance) {
+            return Some(key);
+        }
+        let r = self.rt.replicas.get(key.execution.replica.0)?;
+        let s = r.slots.get(key.slot)?;
+        (s.preloaded
+            && s.occupant == Some(instance)
+            && s.physical_gen == Some(self.insts[&instance].gen)
+            && self.rt_available(instance))
+        .then_some(MemberKey { execution: r.key(), slot: key.slot })
+    }
+
     // ---------------------------------------------------------------------------------------
     // physical lifecycle stages
 
@@ -1095,7 +1154,7 @@ impl Driver {
                 self.insts.get_mut(&id).unwrap().booted = true;
                 let bound: Vec<MemberKey> = self.rt.reserved(id).to_vec();
                 if !bound.is_empty() {
-                    if bound.iter().any(|&k| self.rt_member_current(k, id)) {
+                    if bound.iter().any(|&k| self.rt_member_loadable(k, id)) {
                         self.rt_wake_load(id);
                     }
                 } else if self.insts[&id].standby {
@@ -1119,9 +1178,7 @@ impl Driver {
             }
             Stage::LoadDone | Stage::InitDone => {
                 for &key in members {
-                    if !self.rt_member_current(key, id) {
-                        continue;
-                    }
+                    let Some(key) = self.rt_stage_member(key, id) else { continue };
                     if stage == Stage::LoadDone {
                         self.rt_deserialized(key, id);
                     } else {
@@ -1175,14 +1232,23 @@ impl Driver {
         }
         slot.ready = true;
         self.insts.get_mut(&id).unwrap().load = None;
-        let r = self.replica(key.execution);
+        self.rt_attach_if_ready(key.execution)
+    }
+
+    /// Attaches an authorized build whose members are all ready (a staged plan whose members
+    /// got ready before the cutover attaches when it is authorized).
+    fn rt_attach_if_ready(&mut self, key: ExecutionKey) -> Result<(), String> {
+        let r = self.replica(key);
+        if !r.authorized {
+            return Ok(());
+        }
         if r.slots.iter().all(|s| s.ready) {
             let role = r.role;
             let ids: Vec<_> = r.slots.iter().map(|s| s.occupant.unwrap()).collect();
             let nodes: Vec<_> = ids.iter().map(|id| self.insts[id].node.unwrap()).collect();
             let worker = self.place_worker(role, &nodes)?;
-            self.rt_attach_record(key.execution, worker, ids);
-            self.rt.pending_activations.insert(key.execution, worker);
+            self.rt_attach_record(key, worker, ids);
+            self.rt.pending_activations.insert(key, worker);
         }
         Ok(())
     }
@@ -1207,15 +1273,19 @@ impl Driver {
             .reserved(instance)
             .iter()
             .copied()
-            .filter(|&k| self.rt_member_current(k, instance) && !self.replica(k.execution).slots[k.slot].loading)
+            .filter(|&k| self.rt_member_loadable(k, instance) && !self.replica(k.execution).slots[k.slot].loading)
             .collect();
         if members.is_empty() {
             return Ok(());
         }
         for k in &members {
+            // A staged member (its replica still serves) loads ahead of the cutover; it attaches
+            // to the build at authorization.
+            let staged = !self.replica(k.execution).authorized;
             let slot = &mut self.replica_mut(k.execution).slots[k.slot];
             slot.loading = true;
-            slot.attached = true;
+            slot.attached = !staged;
+            slot.preloaded = staged;
             slot.physical_gen = Some(gen);
         }
         if let [key] = members.as_slice() {
@@ -1477,6 +1547,47 @@ impl Driver {
         Ok(())
     }
 
+    /// `Ctx::retire_replica`: a stopped replica retires now (a `retired` row); a serving or
+    /// starting one when its execution ends (`rt_settle_loss`).
+    pub(super) fn rt_retire(&mut self, id: ReplicaId) {
+        let Some(r) = self.rt.replicas.get_mut(id.0) else { return };
+        match r.state {
+            ReplicaState::Retired => {}
+            ReplicaState::Serving | ReplicaState::Reconfiguring => r.retire_on_stop = true,
+            ReplicaState::Orphaned => {
+                let key = r.key();
+                self.rt_release_seats(key);
+                self.replica_mut(key).state = ReplicaState::Retired;
+                self.rt_event(key, "retired", None, Vec::new());
+            }
+        }
+    }
+
+    /// Drops every reservation of execution `key` and empties its slots.
+    fn rt_release_seats(&mut self, key: ExecutionKey) {
+        let reserved: Vec<InstanceId> =
+            self.rt.reservations.iter().filter(|(_, v)| v.iter().any(|m| m.execution == key)).map(|(&i, _)| i).collect();
+        for id in reserved {
+            self.rt_unreserve(id, |m| m.execution == key);
+        }
+        self.replica_mut(key).slots.fill(MemberSlot::default());
+    }
+
+    /// `Ctx::drain_replica`: a policy drain of a serving execution writes one `drain` row per
+    /// member instance (schemas §6.7 `instance_events`) when it starts the drain; a drain the
+    /// driver starts at a notice writes none (the `notice` row records it).
+    pub(super) fn rt_policy_drain(&mut self, key: ExecutionKey) -> Result<(), String> {
+        let r = self.replica(key);
+        if self.rt_current(key) && r.state == ReplicaState::Serving && !r.draining && r.worker.is_some() {
+            let members: Vec<InstanceId> = r.members.iter().map(|m| m.instance).collect();
+            for id in members {
+                let ev = self.insts[&id].cause_event_id;
+                self.event("drain", Some(id), ev, json!({ "replica": key.replica.0, "generation": key.generation }));
+            }
+        }
+        self.rt_drain_replica(key)
+    }
+
     pub(crate) fn rt_drain_replica(&mut self, key: ExecutionKey) -> Result<(), String> {
         if !self.rt_current(key) {
             return Ok(());
@@ -1694,6 +1805,15 @@ impl Driver {
             keys.retain(|m| m.execution != failed);
             !keys.is_empty()
         });
+        if self.replica(failed).retire_on_stop {
+            // Retired by its policy: nothing is kept for a successor; its drained or
+            // invalidated row shows the resulting `retired` state.
+            self.rt_release_seats(failed);
+            let r = self.replica_mut(failed);
+            r.retire_on_stop = false;
+            r.state = ReplicaState::Retired;
+            return;
+        }
         let r = self.replica(failed);
         let occupants: Vec<_> = r
             .slots
@@ -1714,7 +1834,23 @@ impl Driver {
         for id in reserved {
             self.rt_unreserve(id, |m| m.execution == failed);
         }
+        // A member preloaded for a staged plan of the serving execution keeps its load and
+        // init progress: its instance is a separate one and kept loading through the stop.
+        let preloaded: Vec<Option<MemberSlot>> = self
+            .replica(failed)
+            .slots
+            .iter()
+            .zip(&occupants)
+            .map(|(s, id)| {
+                (was_serving && s.preloaded && s.occupant.is_some() && s.occupant == *id).then(|| s.clone())
+            })
+            .collect();
         self.replica_mut(failed).slots.fill(MemberSlot::default());
+        for (slot, kept) in preloaded.into_iter().enumerate() {
+            if let Some(kept) = kept {
+                self.replica_mut(failed).slots[slot] = kept;
+            }
+        }
         for (slot, id) in occupants.into_iter().enumerate() {
             if let Some(id) = id {
                 self.rt_reserve(MemberKey { execution: successor, slot }, id);
