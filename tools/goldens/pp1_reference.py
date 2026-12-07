@@ -44,6 +44,57 @@ COVERAGE = {
 }
 
 
+# Artifacts moved on purpose since the reference was captured, each with its reason. `check`
+# lists them as explained instead of failing on them; a recapture drops the entry. Every other
+# artifact must still match byte for byte. (The convergence moves are not listed: they await
+# the recapture on the converged engine, convergence.md §5.)
+EXPECTED_MOVES = [
+    {
+        "change": "drained-run series (branch fin-obs; arch.md 6.2, schemas 6.7.3)",
+        "reason": "These fixtures drain before t_end (or, for sessions, kept the clock running only "
+                  "for no-op T_abandon checks of resolved requests, to 647.9 s). The k*dt grid now "
+                  "stops at the last event, so the frozen rest is one row cut at t_warm / t_end / "
+                  "sim_end: ts_* rows merge (sums and time integrals unchanged) and outputs.json row "
+                  "counts and sizes follow. summary, requests, instances and events are unchanged.",
+        "artifacts": {
+            "avail_windows/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "avail_windows/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "drain/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "drain/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "drain_notice/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "drain_notice/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "event_conditioned/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "event_conditioned/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "jit_hybrid/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "jit_hybrid/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "migrate_all_stop_and_copy/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "migrate_all_stop_and_copy/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "migrate_all_two_phase/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "migrate_all_two_phase/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "overprovision_fallback/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "overprovision_fallback/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "pd/full": ("outputs.json", "ts_fleet.parquet", "ts_role.parquet"),
+            "replay/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "replay/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "sessions/minimal": ("outputs.json", "ts_fleet.parquet", "ts_role.parquet"),
+            "sessions/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "sessions/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "spec_decode/standard": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+            "spec_decode/full": ("outputs.json", "ts_fleet.parquet", "ts_replica.parquet", "ts_role.parquet"),
+        },
+    },
+]
+
+
+def explained(difference):
+    """The reason for an expected move of `difference` ("case/level/artifact"), or None."""
+    case_level, _, artifact = difference.rpartition("/")
+    for move in EXPECTED_MOVES:
+        if artifact in move["artifacts"].get(case_level, ()):
+            return move["change"]
+    return None
+
+
 def read_json(path):
     return json.loads(path.read_bytes())
 
@@ -302,6 +353,11 @@ def main():
     validate_inventory(expected)
     actual = collect(args.bin.resolve())
     differences = compare(actual, expected)
+    moves = [(d, explained(d)) for d in differences]
+    for d, why in moves:
+        if why:
+            print(f"moved as expected ({why}): {d}")
+    differences = [d for d, why in moves if not why]
     if differences:
         raise SystemExit("Reference differs:\n  " + "\n  ".join(differences))
     count = sum(len(plan["runs"]) for plan in actual["planner"].values())
