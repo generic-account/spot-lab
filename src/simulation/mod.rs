@@ -798,9 +798,11 @@ bandwidth = 1e12
         };
         let mut kv = build(RouterConfig::KvAware { load_weight: 1.0 });
         cold(&mut kv);
-        // Moved at the conv-sched merge ([28, 4, 0, 0] before): commit at retirement and
-        // retirement-time hand-off emission change when the 1-token recompute is visible to the
-        // load signal; kv_aware still piles onto the first decoders.
+        // Moved ([28, 4, 0, 0] before) by WP3's NIXL default at P = 1 (was first-token-with-KV):
+        // a delivered request now waits on its decoder with 1 recompute token left
+        // (`queued_prefill_tokens` = 1) until the in-flight decode pass retires; hand-offs land
+        // every 1 ms, so decoder 0 shows load 1 at every other routing and kv_aware alternates
+        // 0/1. It still piles onto the first decoders.
         assert_eq!(
             kv.decode_router_stats().unwrap().per_worker,
             vec![16, 15, 1, 0]
