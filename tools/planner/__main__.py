@@ -41,6 +41,13 @@ def _shard(v: str):
         raise argparse.ArgumentTypeError(str(e))
 
 
+def _reps(v: str):
+    try:
+        return R.parse_reps(v)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e))
+
+
 def _plan_opts(a) -> P.Options:
     return P.Options(
         root=Path(a.root).resolve(), data_root=Path(a.data_root).resolve(), out=Path(a.out).resolve(), zone=a.zone,
@@ -172,6 +179,8 @@ def main(argv=None) -> int:
                                                   "else $SPOTLAB_DATA_ROOT, else --root)")
     p.add_argument("--shard", type=_shard, metavar="I/N", help="run only the deterministic partition I of N (0 <= I < N)")
     p.add_argument("--only", choices=("failure_free", "failure"), help="run one phase only (no budget reduction)")
+    p.add_argument("--reps", type=_reps, metavar="R[,R...]",
+                   help="run only these replicate indices (meta.rep), selected before --shard (no budget reduction)")
     p.add_argument("--workers", type=int, default=3)
     p.add_argument("--mem-cap-mb", type=float, default=1500.0)
     p.add_argument("--default-rss-mb", type=float, default=600.0)
@@ -253,8 +262,8 @@ def main(argv=None) -> int:
                              mem_cap_mb=a.mem_cap_mb, default_rss_mb=a.default_rss_mb,
                              default_sec_per_sim_hour=a.default_sec_per_sim_hour, retry_errors=a.retry_errors,
                              ignore_budget=a.ignore_budget, timeout_s=a.timeout_s,
-                             root=a.root, data_root=a.data_root, shard=a.shard, only=a.only, outputs=a.outputs,
-                             passes=a.passes)
+                             root=a.root, data_root=a.data_root, shard=a.shard, only=a.only, reps=a.reps,
+                             outputs=a.outputs, passes=a.passes)
         try:
             print(json.dumps(R.Runner(ro).run(), indent=1))
         except R.BudgetExceeded as e:

@@ -83,6 +83,9 @@ class RunnerOptions:
     data_root: Optional[Path] = None
     shard: Optional[tuple[int, int]] = None
     only: Optional[str] = None  # "failure_free" | "failure": run one phase only (sharded budget gate)
+    # Run only these replicate indices (meta.rep), selected before sharding: a later top-up of
+    # extra seeds from the same plan. Like a shard, a subset never applies budget reduction.
+    reps: Optional[frozenset] = None
     # spotlab-run --outputs level (outputs v1, design §6). None: the flag is not passed, so pinned old
     # binaries keep working; never part of run ids or spec_hash. Raising a finished run's level is
     # `backfill-outputs`, not a rerun (is_done ignores the level).
@@ -118,6 +121,22 @@ def parse_shard(value: str) -> tuple[int, int]:
     except ValueError:
         pass
     raise ValueError(f"shard must be I/N with 0 <= I < N, not {value!r}")
+
+
+def parse_reps(value: str) -> frozenset:
+    """``--reps 1,2``: non-negative replicate indices."""
+    try:
+        reps = frozenset(int(x) for x in value.split(","))
+        if reps and min(reps) >= 0:
+            return reps
+    except ValueError:
+        pass
+    raise ValueError(f"reps must be comma-separated replicate indices >= 0, not {value!r}")
+
+
+def select_reps(lines: List[dict], reps: frozenset) -> List[dict]:
+    """The plan lines whose replicate index (``meta.rep``) is in ``reps``."""
+    return [l for l in lines if (l.get("meta") or {}).get("rep", 0) in reps]
 
 
 def _line_cost(line: dict) -> Optional[float]:
@@ -842,6 +861,9 @@ class Runner:
         sharded = self.o.shard is not None and self.o.shard[1] > 1
         if self.o.only not in (None, "failure_free", "failure"):
             raise ValueError(f"only must be 'failure_free' or 'failure', not {self.o.only!r}")
+        if self.o.reps is not None:
+            lines = select_reps(lines, self.o.reps)
+            self.o.log(f"running replicates {sorted(self.o.reps)} only: {len(lines)} lines, no budget reduction")
         if sharded:
             lines = shard_lines(lines, self.o.shard)
             self.o.log("running a fixed shard: no budget reduction here (gate with --only and `budget`, docs/burst.md)")
@@ -861,7 +883,7 @@ class Runner:
             self._execute(ff, index)
         rest = todo(False) if self.o.only != "failure_free" else []
         if rest:
-            if not sharded and self.o.only is None:
+            if not sharded and self.o.only is None and self.o.reps is None:
                 lines = self.reduce_if_needed(lines, index)
                 self._verify_inputs(lines, content_cache)
             self._execute(todo(False), index)

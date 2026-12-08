@@ -87,6 +87,27 @@ def test_shards_without_costs_round_robin_over_sorted_keys():
             R.parse_shard(bad)
 
 
+def test_reps_select_replicates_before_sharding(tmp_path, fake_bin):
+    """`run --reps` (a later top-up of extra seeds from one plan) keeps only the listed meta.rep,
+    and --shard then partitions that subset."""
+    lines = [dict(l, meta={"rep": i % 3}) for i, l in enumerate(_lines(30))]
+    sub = R.select_reps(lines, R.parse_reps("1,2"))
+    assert len(sub) == 20 and {l["meta"]["rep"] for l in sub} == {1, 2}
+    parts = [{l["planner_key"] for l in R.shard_lines(sub, (i, 4))} for i in range(4)]
+    assert set().union(*parts) == {l["planner_key"] for l in sub} and sum(map(len, parts)) == 20
+    assert R.select_reps([{"planner_key": "a", "status": "planned"}], frozenset({0})) != []  # no meta: rep 0
+    for bad in ("", "a", "-1", "1,,2"):
+        with pytest.raises(ValueError):
+            R.parse_reps(bad)
+    spec = _spec(tmp_path, 1000.0)
+    P.plan(spec, P.Options(root=ROOT, data_root=tmp_path / "nodata", out=tmp_path / "plan", coverage=[],
+                           shape_paths=SHAPES))
+    plan = R.load_plan(tmp_path / "plan")
+    rep = max(l["meta"]["rep"] for l in plan)
+    _runner(tmp_path / "plan", tmp_path / "runs", fake_bin, reps=frozenset({rep})).run()
+    assert set(R.read_index(tmp_path / "runs")) == {l["planner_key"] for l in plan if l["meta"]["rep"] == rep}
+
+
 def test_sharded_runs_merge_to_the_single_runner_result(tmp_path, fake_bin):
     """FAIL_SPEC has a candidate whose failure-free runs are infeasible (its failure runs are
     skipped) and runs that panic. Three shards + merge-runs must give the single runner's index."""
