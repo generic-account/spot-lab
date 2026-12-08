@@ -897,6 +897,29 @@ One directory per run: `runs/<experiment>/<run_id>/`.
 
 The expanded single-run config (`schema = "run.v2"`). Its keys, defaults and validation are documented in the module doc of `spotlab/src/driver/config.rs` (serde, `deny_unknown_fields`): sections `[engine]` (+ per-role `[engine.prefill]` / `[engine.decode]`), `[workload]`, `[windows]`, `[[slo]]`, `[timeouts]`, `[candidate]` (+ role tables, optional `variant`, `scheduler_profile`); `[engine].handoff_connector` (P/D hand-off connector: `"nixl"`, the default at every pipeline width, or the opt-in `"first_token_with_kv"`, SGLang / Dynamo style), optional `[policy]` (migration parameters; `detect_s`, the detection delay of zero-lead kills for every role (`pp_detect_s` is an alias; both set and different is an error), s, finite ≥ 0, default 0, arch.md §8.9, entering the run identity only when non-zero (an explicit 0 leaves run.v2 and run.v3 ids unchanged); `overprovision_fallback`: `rebalance`, `rebalance_probe_s`, `rebalance_cooldown_s`, `rebalance_budget_frac`, `rebalance_drain_timeout_s`, `od_fallback`, availability.md §4.4), `[lifecycle]`, `[network]` (`weight_source`, `deser_gbps`, `parallel_streams`, `loader`, `burst_s`, `transport_efficiency`, `sharing`, `class_weights`, `class_priority`, `handoff_flow_cap`, `handoff_protocol`, PP: `pp_hop_latency_us`, `pp_hop_streams`), `[environment]` (episode windows: `unavailable = { params, params_sha256, scale, … }` and `launch.on_demand.in_spot_window`, availability.md §4.1), `[runs]`, optional `[outputs]` (`fleet_mix`, `policy_notes`, `event_digest`, `subwindow_s`, availability.md §4.4), optional `[pair]` and `[roles.<role>.spec]`.
 
+Default routers: `[engine.router]` defaults to `kv_aware` (load weight 1: novel prompt tokens plus queued prefill tokens). `[engine.decode_router]` defaults to `kv_aware_decode` with load weight 1, a Dynamo-inspired cost (after Dynamo's KV router, not its exact score). It adds two terms:
+- the tokens the hand-off must move: the prompt minus the prefix resident in the decoder's HBM, capped as the connector caps it (under NIXL the boundary block always travels);
+- the decoder's KV load: blocks its sequences hold, plus blocks already claimed by hand-offs in flight to it and by requests delivered there and waiting for admission (each less its pinned prefix).
+
+The load is in tokens of block capacity (blocks × block size) for both held and incoming KV; the transfer term is in logical tokens. A decoder whose free KV, less its incoming claims, cannot hold the transfer suffix is passed over while another can. vLLM's reference P/D proxy picks decoders round-robin instead; `round_robin` and `least_loaded` model that. Before this fix, the decode load counted running sequences at one token each, so on prefix-heavy traces hand-offs concentrated on whichever decoders held the prefixes.
+
+Set `policy = "spotweave"` in `[engine.router]` to opt into SpotWeave routing. This also selects SpotWeave for the P/D decode pool by default. An explicit `[engine.decode_router]` can override it. The same two tables can be set in an experiment spec, where the planner applies the Decode override to P/D candidates.
+
+SpotWeave prices Prefill backlog and remaining prompt work using the engine's compute model and the available prefix. For P/D with SpotWeave on both pools, it also forecasts the downstream KV hand-off. At the actual hand-off it scores Decode candidates using KV bytes, native link contention, decode load, and estimated room for the request. The selected engine still runs the batches and the configured recovery policy handles interruptions.
+
+`[engine.memory]` accepts the IL memory tier selection. The selected hardware must define each tier and links that connect it to a GPU. `[engine.prefill.memory]` and `[engine.decode.memory]` replace the common table for their role. An empty role table selects the defaults. When both P/D roles use tiers, they must agree on `backup`, `hit_refresh` and `promote_fill` because the memory graph shares those policies. Configured PP roles require HBM-only KV. The run.v3 identity and engine manifest include the effective nondefault memory selection per role.
+
+An additional full Prefill replica can reuse published KV through a hardware store with `per = "cluster"` and links to the Prefill GPUs. These settings select a store named `shared_kv`.
+
+```toml
+[engine.prefill.memory]
+tiers = ["shared_kv"]
+write = { policy = "write_through" }
+source = { policy = "min_time" }
+```
+
+Writes and reads use the hardware memory graph. Another Prefill replica can fetch the prefix or recompute it, based on the native time estimate. The fleet counts and bills the extra replica as Prefill capacity.
+
 **PP stage timing and memory (pp.md §3.2–3.3, §4; package 3).** A configured aggregated PP role with width P > 1 (`multi_instance = "pp"`, `vllm_restart`) must carry `[roles.<role>.pp]` (the planner's stage layout inputs and `expect`; written by package 6) and `[engine].kv_blocks` equal to `expect.kv_blocks`. spotlab-run recomputes the layout from the model TOML, the table's inputs and its `hbm_bytes` (not the hardware preset; `PpLayout::resolve`, the planner's arithmetic in f64), and refuses the run unless the stage split, head layout and block counts match exactly and bytes within 4 B per rank. The table is rejected on P = 1 and legacy roles; P/D with PP stays rejected (package 4). Optional engine knobs, rejected on non-PP roles and in `--mode ff`:
 
 ```toml
@@ -1480,14 +1503,14 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `output_tokens` | u32 | no | tokens | Σ num_output of all entries (first tokens incl.) of passes starting in the interval; scheduled work incl. passes later rolled back |
 | `verify_tokens` | u32 | no | tokens | Σ num_tokens of decode entries of passes starting in the interval (with output_tokens: realized speculative acceptance) |
 | `preemptions` | u32 | no | - | Δ KV preemptions (final count of a removed worker from WorkerEvent::Removed) |
-| `admissions` | u32 | no | requests | requests whose first prefill pass of an attempt started here (entry-pool replicas only; 0 on P/D decode replicas) |
+| `admissions` | u32 | no | requests | requests whose first prefill pass of an attempt started here, including local admissions during a Prefill outage |
 
 **`actions.parquet` (`actions.v1`): one row per action.** Row order: emission order (t_s non-decreasing).
 
 | Column | Type | Null | Unit | Meaning |
 |---|---|---|---|---|
 | `t_s` | f64 | no | s (abs) | time |
-| `kind` | dict | no | - | mig_begin / mig_frozen / mig_delivered / mig_aborted / mig_refused / evict_request / reroute / resubmit / policy_action |
+| `kind` | dict | no | - | mig_begin / mig_frozen / mig_delivered / mig_aborted / mig_refused / evict_request / reroute / resubmit / decode_fallback / policy_action |
 | `instance` | u64 | yes | - | subject / source instance |
 | `dst_instance` | u64 | yes | - | migration destination instance |
 | `worker` | u32 | yes | - | subject / destination leader worker |
@@ -1496,7 +1519,7 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `mig_id` | u64 | yes | - | migration id |
 | `event_id` | u64 | yes | - | causing pool event (cause_of(subject)); joins instance_events |
 | `bytes` | u64 | yes | bytes | migration bytes (frozen/delivered/aborted moved) |
-| `n` | u32 | yes | requests | policy_action resubmit/drop: number of requests |
+| `n` | u32 | yes | count | policy_action resubmit/drop: number of requests; decode_fallback: attempt number |
 | `reason` | dict | yes | - | abort/refusal reason: no_capacity / precondition / source_killed / dest_killed / finished / preempted / cancelled / policy; reroute: notice |
 | `policy` | dict | yes | - | policy name (policy_action rows) |
 | `action` | dict | yes | - | policy_action: drain / kill_workers / terminate / launch / promote / resubmit / drop / timer / migrate / cancel_migration / evict / reconfigure / drain_replica / launch_standby / retire_replica / reconfigure_pp / assign_pp_standby |
@@ -1672,6 +1695,7 @@ Keys (`SUMMARY_V1_KEYS`):
 | `evict_request` | `Driver::apply` (the `Evict` action) | `instance`, `worker`, `copy`, `req_id`, `event_id` |
 | `reroute` | the notice re-route | `instance`, `worker` (the noticed replica), `copy`, `req_id`, `event_id`, `reason = "notice"` |
 | `resubmit` | `flush_pending` (each engine resubmission) | `copy`, `req_id` only: the router has not chosen a replica yet, and `LReq` carries no event |
+| `decode_fallback` | the PP start fence queues a direct Decode admission | `instance`, `worker`, `copy`, `req_id`, `n` = attempt number |
 | `policy_action` | `dispatch`, after each policy callback, one row per `ctx::Action` applied (no-ops on dead instances included) | `policy`, `action`, `instance` (subject, if any), `event_id` = `cause_of(subject)`; `n` = request count of `resubmit` / `drop` |
 
 #### 6.7.6 Invariants
@@ -1784,6 +1808,30 @@ members after loading. `"remote_all"` always uses the remote loader.
 for repair authorization. PP standbys are nonresident and use typed slot
 assignment. Production CLI widths greater than one await stage timing and
 memory sizing. Driver fixtures inject a resolved layout, timing and KV capacity.
+
+`[policy] pp_prefill_notice_guard_s` is an optional finite, positive number of seconds
+for `vllm_restart` with `replace_at = "notice"` and P/D Prefill PP width greater than one.
+The replica takes new work until the earliest observed member deadline minus the guard,
+then drains and reroutes unstarted work. If the notice leaves less time than the guard, the
+drain starts immediately. Replacement preboot still starts at notice. KV hand-offs carry
+the actual member deadline. The value enters the candidate identity when present.
+
+`[policy] pp_prefill_notice_guard_only_if_all_at_risk = true` requires a positive
+`pp_prefill_notice_guard_s`. After registering all notices at the same time, the
+controller starts the drain immediately if another serving, non-draining Prefill replica has every
+member attached and no known notice. A serving PP1 replica can provide that capacity.
+If no such replica is visible, the existing guard applies. This option defaults to false
+and enters the candidate identity when enabled.
+
+`[policy] pp_decode_fallback = true` lets a PP1 Decode replica serve complete
+requests while no PP Prefill replica accepts arrivals. It requires
+`vllm_restart` and NIXL. Only idle Decode replicas are borrowed. Each burst
+has up to eight requests and must fit at the model context limit for every
+request. When multiple Decode replicas are routable, one remains unborrowed.
+Handoffs prefer unborrowed Decode replicas while one can take arrivals. New
+requests return to the original path when Prefill accepts work.
+The option defaults to false. The setting enters candidate identity when
+enabled, and `decode_fallback` action rows record the request, worker and attempt.
 
 `pp_shrink_restart` (pp.md §6.5, option (c), stock-vLLM restart smaller on survivors; not
 SpotServe) accepts the same keys plus `pp_shrink_grace_s` (≥ 0, default 0) and `pp_restore`

@@ -118,6 +118,17 @@ class Options:
 
 
 # ------------------------------------------------------------------------------ spec
+def router_overrides(spec: dict) -> dict:
+    engine = spec.get("engine", {})
+    if not isinstance(engine, dict):
+        raise PlanError("[engine] must be a table")
+    routers = {key: engine[key] for key in ("router", "decode_router") if key in engine}
+    for key, router in routers.items():
+        if not isinstance(router, dict) or not isinstance(router.get("policy"), str):
+            raise PlanError(f"[engine.{key}] must be a table with a string policy")
+    return routers
+
+
 def load_spec(path: Path, root: Optional[Path] = None) -> dict:
     """Parses an experiment.v2 spec. A top-level ``defaults = "<toml>"`` (resolved against
     ``root``, the repo root, then the spec's directory) fills and resolves [lifecycle] and
@@ -141,6 +152,7 @@ def load_spec(path: Path, root: Optional[Path] = None) -> dict:
     for k in ("name", "model", "provider", "timing", "workload", "windows", "search", "runs"):
         if k not in spec:
             raise PlanError(f"{path}: missing [{k}]")
+    router_overrides(spec)
     modes = spec["runs"].get("modes", [])
     for m in modes:
         if m not in MODES:

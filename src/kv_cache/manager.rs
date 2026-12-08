@@ -1037,6 +1037,29 @@ impl KVCacheManager {
         true
     }
 
+    /// Read-only capacity hint for an arriving hand-off. An unreferenced
+    /// cached block is already counted as free and consumes that slot when
+    /// pinned. A referenced resident block can be shared without a new slot.
+    pub(crate) fn handoff_context_fits(
+        &self,
+        hashes: &[u64],
+        needed: usize,
+        resident: u32,
+        free: usize,
+    ) -> bool {
+        if needed <= free {
+            return true;
+        }
+        let blocks = (resident / self.block_size.max(1)).min(hashes.len() as u32);
+        if blocks == 0 {
+            return false;
+        }
+        let radix = self.radix.lock().unwrap();
+        let path = radix.resolve(&hashes[..blocks as usize]);
+        let (_, free_hits, _) = radix.acquire_cost_owned(self.worker, &path, 0, path.blocks, u32::MAX);
+        needed.saturating_sub(path.blocks.saturating_sub(free_hits) as usize) <= free
+    }
+
     /// Release everything `request` holds (preemption, completion or a
     /// disaggregated hand-off): auxiliary blocks and the anonymous decode
     /// tail carry no hash and are simply free again; the content path is

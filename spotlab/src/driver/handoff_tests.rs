@@ -908,6 +908,253 @@ fn pp2_prefill_with_p1_shrink() -> (String, u64) {
     (table, p2.blocks)
 }
 
+fn pp_prefill_notice_guard_config(dir: &Path, env: &str) -> String {
+    let s = Setup {
+        nic_gbps: 100.0,
+        protocol: "rdma",
+        n: 60,
+        input: 2000,
+        dt: 0.5,
+        prefill: (1, 1.0),
+        env,
+    };
+    let (table, blocks) = pp2_prefill_with_p1_shrink();
+    let (table, _) = table.split_once("[[roles.prefill.pp.shrink]]").unwrap();
+    config_text(dir, &s)
+        .replace("policy = \"drain\"", "policy = \"vllm_restart\"\nreplace_at = \"notice\"")
+        .replace(
+            "[candidate.prefill]\ninstance_type = \"t.pd\"\ntp = 4\n",
+            "[candidate.prefill]\ninstance_type = \"t.pd\"\ntp = 8\npp = 2\nmulti_instance = \"pp\"\n",
+        )
+        .replace("notice = { lead_s = 2 }", "notice = { lead_s = 10 }")
+        .replace("victim = \"fraction\"", "victim = \"count\"")
+        .replace("[engine.scheduler]", &format!("[engine.prefill]\nkv_blocks = {blocks}\n[engine.scheduler]"))
+        + table
+}
+
+#[test]
+fn pp_prefill_notice_guard_serves_until_the_drain_fence() {
+    let dir = tmp("pd-notice-guard");
+    let env = "process = { name = \"scripted\", events = [ { event_id = 1, t_s = 5.0, \
+               pool = \"t.pd|z1|spot\", severity = { kind = \"fraction\", value = 0.5 } } ] }";
+    let text = pp_prefill_notice_guard_config(&dir, env);
+    for guard in [None, Some(3.0)] {
+        let mut text = text.clone();
+        if let Some(guard) = guard {
+            text += &format!("\n[policy]\npp_prefill_notice_guard_s = {guard}\n");
+        }
+        let cfg = RunConfig::from_toml_str(&text).unwrap();
+        let (d, _) = build_driver(&cfg, &dir, &RolePricers::new()).unwrap();
+        let old_worker = d.rt.replicas.iter().find(|r| r.role == Role::Prefill).unwrap().worker.unwrap();
+        let d = d.run().unwrap().driver;
+        all_completed_once(&d);
+        assert!(d.instances().any(|i| i.role == Role::Prefill && i.launched_s == 5.0));
+        assert!(d.instances().any(|i| i.end == Some((15.0, EndKind::ProviderKill))));
+        let drains: Vec<_> = d
+            .instance_events()
+            .iter()
+            .filter_map(|e| (e.kind == "drain").then_some(e.t))
+            .collect();
+        let flows = handoffs(&d);
+        // The 7 s request arrives after notice. The 12 s request arrives exactly at the
+        // guarded drain fence and must wait for the successor in both runs.
+        let from_old = |id: &str| flows.iter().find(|h| h.request == id && h.src_worker == old_worker.0);
+        assert!(from_old("0/00000024").is_none());
+        let served = from_old("0/00000014");
+        if guard.is_some() {
+            assert_eq!(drains, [12.0, 12.0]);
+            let served = served.expect("the noticed PP execution served the 7 s arrival");
+            assert_eq!(served.outcome, Some("delivered"));
+            assert_eq!(served.deadline_t, Some(15.0));
+        } else {
+            assert!(drains.is_empty());
+            assert!(served.is_none());
+        }
+    }
+}
+
+#[test]
+fn pp_prefill_notice_guard_only_if_all_at_risk_uses_visible_capacity() {
+    use spotlab_core::{DeadlineAction, InstanceSlot, Notice, NoticeModel, PoolEvent, VictimModel};
+
+    struct Targets {
+        members: Vec<InstanceId>,
+        hidden_first: bool,
+    }
+
+    impl VictimModel for Targets {
+        fn select(&mut self, event: &PoolEvent, _: &[InstanceSlot], _: u64) -> Vec<InstanceId> {
+            vec![self.members[(event.id.0 - 1) as usize]]
+        }
+
+        fn crn_keys(&self) -> &'static str {
+            "fixture"
+        }
+    }
+
+    impl NoticeModel for Targets {
+        fn notice(&self, event: &PoolEvent, _: &InstanceSlot, _: u64) -> Notice {
+            let lead_s = if self.hidden_first && event.id.0 == 1 { 0.0 } else { 10.0 };
+            Notice { lead_s, action: DeadlineAction::Terminate, early_signal_s: None }
+        }
+    }
+
+    let dir = tmp("pd-notice-guard-capacity");
+    let event = |id| format!(
+        r#"{{ event_id = {id}, t_s = 5.0, pool = "t.pd|z1|spot", severity = {{ kind = "fraction", value = 0.25 }} }}"#
+    );
+    let policy_option = "pp_prefill_notice_guard_only_if_all_at_risk = true\n";
+    for (events, hidden_first, same_replica) in [
+        (1, false, false),
+        (2, false, true),
+        (2, false, false),
+        (2, true, false),
+    ] {
+        let events_text = (1..=events).map(event).collect::<Vec<_>>().join(", ");
+        let env = format!("process = {{ name = \"scripted\", events = [{events_text}] }}");
+        let text = pp_prefill_notice_guard_config(&dir, &env)
+            .replace("multi_instance = \"pp\"\nreplicas = 1", "multi_instance = \"pp\"\nreplicas = 2")
+            + "\n[policy]\n"
+            + policy_option;
+        assert!(RunConfig::from_toml_str(&text).unwrap_err().contains("requires pp_prefill_notice_guard_s"));
+        let cfg = RunConfig::from_toml_str(&(text + "pp_prefill_notice_guard_s = 3.0\ndetect_s = 7.0\n")).unwrap();
+        let (mut driver, _) = build_driver(&cfg, &dir, &RolePricers::new()).unwrap();
+        let old: Vec<_> = driver.rt.replicas.iter().filter(|r| r.role == Role::Prefill)
+            .map(|r| (r.worker.unwrap().0, r.members[0].instance)).collect();
+        assert_eq!(old.len(), 2);
+        let members: Vec<_> = if same_replica {
+            driver.rt.replicas.iter().find(|r| r.role == Role::Prefill).unwrap()
+                .members.iter().map(|member| member.instance).collect()
+        } else {
+            old.iter().map(|&(_, instance)| instance).collect()
+        };
+        driver.victim = Box::new(Targets { members: members.clone(), hidden_first });
+        driver.provider.notice = Arc::new(Targets { members, hidden_first });
+        let driver = driver.run().unwrap().driver;
+        all_completed_once(&driver);
+
+        let flows = handoffs(&driver);
+        let flow = flows.iter()
+            .find(|h| h.request == "0/00000014" && h.outcome == Some("delivered"))
+            .expect("handoff for the 7 s release");
+        let guarded_drains: Vec<_> = driver.instance_events().iter()
+            .filter(|e| e.kind == "drain" && e.details.get("generation").is_some())
+            .map(|e| e.t)
+            .collect();
+        match (events, hidden_first, same_replica) {
+            (1, _, _) | (2, false, true) => {
+                // Notices confined to one execution leave the other available.
+                assert_eq!(flow.src_worker, old[1].0);
+                assert!(flow.start < 10.0);
+                assert!(guarded_drains.is_empty());
+            }
+            (2, false, false) => {
+                // Both notices are known before either decision is made.
+                assert!(old.iter().any(|&(worker, _)| flow.src_worker == worker));
+                assert!(flow.start < 10.0);
+                assert_eq!(flow.deadline_t, Some(15.0));
+                assert_eq!(guarded_drains, [12.0; 4]);
+            }
+            (_, true, _) => {
+                // The hidden loss still appears unaffected at the other replica's notice.
+                // The visible notice drains immediately. The request waits through detection.
+                assert!(guarded_drains.is_empty(), "unexpected guarded drains: {guarded_drains:?}");
+                assert!(flow.start >= 12.0, "handoff before detection: {}", flow.start);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn pp_prefill_notice_guard_reschedules_an_earlier_member_deadline() {
+    use spotlab_core::{DeadlineAction, InstanceSlot, Notice, NoticeModel, PoolEvent};
+
+    struct MemberNotices;
+
+    impl NoticeModel for MemberNotices {
+        fn notice(&self, event: &PoolEvent, _: &InstanceSlot, _: u64) -> Notice {
+            Notice {
+                lead_s: if event.id.0 == 1 { 10.0 } else { 5.0 },
+                action: DeadlineAction::Terminate,
+                early_signal_s: None,
+            }
+        }
+    }
+
+    let dir = tmp("pd-notice-earlier-deadline");
+    let env = r#"process = { name = "scripted", events = [
+        { event_id = 1, t_s = 5.0, pool = "t.pd|z1|spot", severity = { kind = "fraction", value = 0.5 } },
+        { event_id = 2, t_s = 8.0, pool = "t.pd|z1|spot", severity = { kind = "fraction", value = 1.0 } }
+    ] }"#;
+    let text = pp_prefill_notice_guard_config(&dir, env)
+        // The replacement requested at 5 s is still pending when the second member is noticed.
+        .replace("[lifecycle]\n", "[lifecycle]\npending_s = 5.0\n")
+        + "\n[policy]\npp_prefill_notice_guard_s = 3.0\n";
+    let cfg = RunConfig::from_toml_str(&text).unwrap();
+    let (mut d, _) = build_driver(&cfg, &dir, &RolePricers::new()).unwrap();
+    d.provider.notice = Arc::new(MemberNotices);
+    let d = d.run().unwrap().driver;
+    all_completed_once(&d);
+    let drains: Vec<_> = d
+        .instance_events()
+        .iter()
+        .filter_map(|e| (e.kind == "drain" && e.details.get("generation").is_some()).then_some(e.t))
+        .collect();
+    // The second notice moves the cutoff from 12 s to 10 s. Only one gang drains.
+    assert_eq!(drains, [10.0, 10.0]);
+}
+
+#[test]
+fn decode_fallback_uses_the_pp_fence_and_stops_when_prefill_returns() {
+    let dir = tmp("pd-decode-fallback");
+    let s = Setup { nic_gbps: 100.0, protocol: "rdma", n: 48, input: 768, dt: 0.5, prefill: (1, 1.0), env: NONE };
+    let (table, blocks) = pp2_prefill_with_p1_shrink();
+    let (table, _) = table.split_once("[[roles.prefill.pp.shrink]]").unwrap();
+    let env = "process = { name = \"scripted\", events = [ { event_id = 1, t_s = 5.0, pool = \"t.pd|z1|spot\", \
+               severity = { kind = \"fraction\", value = 0.5 } } ] }";
+    let text = config_text(&dir, &s)
+        .replace("policy = \"drain\"", "policy = \"vllm_restart\"")
+        .replace(
+            "[candidate.prefill]\ninstance_type = \"t.pd\"\ntp = 4\n",
+            "[candidate.prefill]\ninstance_type = \"t.pd\"\ntp = 8\npp = 2\nmulti_instance = \"pp\"\n",
+        )
+        .replace("notice = { lead_s = 2 }", "notice = { lead_s = 0 }")
+        .replace("victim = \"fraction\"", "victim = \"count\"")
+        .replace(NONE, env)
+        .replace("[engine.scheduler]", &format!("[engine.prefill]\nkv_blocks = {blocks}\n[engine.scheduler]"))
+        + table
+        + "\n[policy]\npp_restart_s = 1.0\npp_decode_fallback = true\n";
+    let mut cfg = RunConfig::from_toml_str(&text).unwrap();
+    let (driver, _) = build_driver(&cfg, &dir, &RolePricers::new()).unwrap();
+    let enabled = driver.run().unwrap().driver;
+    cfg.policy.pp_decode_fallback = false;
+    let (driver, _) = build_driver(&cfg, &dir, &RolePricers::new()).unwrap();
+    let disabled = driver.run().unwrap().driver;
+    all_completed_once(&enabled);
+    all_completed_once(&disabled);
+    let restored = enabled.rt.events.iter()
+        .find(|event| event.width == 2 && event.transition == "joined" && event.time > 5.0)
+        .expect("Prefill restored")
+        .time;
+    let flows = handoffs(&enabled);
+    let direct: Vec<_> = enabled.obs.actions.iter().filter(|a| a.kind == "decode_fallback").collect();
+    assert!(!direct.is_empty());
+    assert!(disabled.obs.actions.iter().all(|a| a.kind != "decode_fallback"));
+    for action in direct {
+        assert!(action.t >= 5.0 && action.t < restored);
+        let id = action.req.as_deref().unwrap();
+        assert!(flows.iter().all(|h| h.request != id));
+        let i = enabled.buf.idx(id).unwrap();
+        let r = &enabled.requests()[i];
+        assert!(r.first_commit_t.unwrap() < disabled.requests()[i].first_commit_t.unwrap());
+        assert_eq!(r.obs.prefill_worker(), action.worker);
+        assert_eq!(r.attempts, 1);
+    }
+    assert!(flows.iter().any(|h| h.start < 5.0 && h.outcome == Some("delivered")));
+    assert!(flows.iter().any(|h| h.start >= restored && h.outcome == Some("delivered")));
+}
+
 /// Test gap (review): P/D with `pp_shrink_restart`. The one PP2 prefill replica (spot) loses a
 /// member with zero lead at 5 s, restarts at P' = 1 on its survivor and keeps handing off to
 /// the PP1 decoders (on demand) over NIXL until the replacement (boot 150 s) restores P = 2.

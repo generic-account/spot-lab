@@ -150,7 +150,7 @@ RELOAD_MODES = ("remote_all", "local_survivors")
 FLOW_CLASSES = ("wl", "rec", "handoff")
 HANDOFF_OUTCOMES = ("delivered", "cancelled", "source_killed", "destination_killed")
 ACTION_KINDS = ("mig_begin", "mig_frozen", "mig_delivered", "mig_aborted", "mig_refused",
-                "evict_request", "reroute", "resubmit", "policy_action")
+                "evict_request", "reroute", "resubmit", "decode_fallback", "policy_action")
 POLICY_ACTIONS = ("drain", "kill_workers", "terminate", "launch", "promote", "resubmit", "drop",
                   "timer", "migrate", "cancel_migration", "evict",
                   # replica-keyed actions (convergence.md §2f)
@@ -373,7 +373,7 @@ TS_REPLICA = _KEY + [
     Col("output_tokens", "u32", False, "tokens", "Σ num_output of all entries (first tokens incl.) of passes starting in the interval; scheduled work incl. passes later rolled back"),
     Col("verify_tokens", "u32", False, "tokens", "Σ num_tokens of decode entries of passes starting in the interval (with output_tokens: realized speculative acceptance)"),
     Col("preemptions", "u32", False, "-", "Δ KV preemptions (final count of a removed worker from WorkerEvent::Removed)"),
-    Col("admissions", "u32", False, "requests", "requests whose first prefill pass of an attempt started here (entry-pool replicas only; 0 on P/D decode replicas)"),
+    Col("admissions", "u32", False, "requests", "requests whose first prefill pass of an attempt started here, including local admissions during a Prefill outage"),
 ]
 
 ACTIONS = [
@@ -387,7 +387,7 @@ ACTIONS = [
     Col("mig_id", "u64", True, "-", "migration id"),
     Col("event_id", "u64", True, "-", "causing pool event (cause_of(subject)); joins instance_events"),
     Col("bytes", "u64", True, "bytes", "migration bytes (frozen/delivered/aborted moved)"),
-    Col("n", "u32", True, "requests", "policy_action resubmit/drop: number of requests"),
+    Col("n", "u32", True, "count", "policy_action resubmit/drop: number of requests; decode_fallback: attempt number"),
     Col("reason", "dict", True, "-", "abort/refusal reason: " + " | ".join(ABORT_REASONS) + "; reroute: notice"),
     Col("policy", "dict", True, "-", "policy name (policy_action rows)"),
     Col("action", "dict", True, "-", "policy_action: " + " | ".join(POLICY_ACTIONS)),

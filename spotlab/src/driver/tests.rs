@@ -803,6 +803,9 @@ fn driver(fx: Fx, policy: Box<dyn RecoveryPolicy>) -> Driver {
         ec_ages: None,
         rec_flow_cap: None,
         probe_s: fx.probe_s,
+        pp_prefill_notice_guard_s: None,
+        pp_prefill_notice_guard_only_if_all_at_risk: false,
+        pp_decode_fallback: false,
         avail_out: fx.avail_out,
     };
     Driver::new(DriverInit {

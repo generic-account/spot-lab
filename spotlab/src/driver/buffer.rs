@@ -71,6 +71,7 @@ pub struct LReq {
     pub status: Status,
     pub payload: Payload,
     pub attempts: u32,
+    pub decode_fallback: bool,
     pub instance: Option<InstanceId>,
     /// Confirmed first-token time (from a completion or a failure report).
     pub first_token_t: Option<Time>,
@@ -288,6 +289,7 @@ impl Buffer {
             status: Status::Pending,
             payload: Payload::Release(r),
             attempts: 0,
+            decode_fallback: false,
             instance: None,
             first_token_t: None,
             completion_t: None,

@@ -5,8 +5,8 @@
 
 use super::*;
 use crate::config::{
-    FabricConfig, FabricLink, HardwareConfig, LayerClass, MemoryConfig, ParallelConfig, Precision,
-    WeightStream,
+    FabricConfig, FabricLink, HandoffBytes, HardwareConfig, LayerClass, MemoryConfig, ParallelConfig,
+    Precision, WeightStream,
 };
 use crate::scheduler::SchedulingPolicy;
 

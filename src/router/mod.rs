@@ -63,6 +63,16 @@ pub struct WorkerSignal {
     pub kv_util: f64,
     /// Tokens of context the target's free KV blocks could hold right now.
     pub free_kv_tokens: u64,
+    /// KV the target's sequences hold, in tokens of block capacity
+    /// (referenced blocks × block size; reclaimable prefix-cache content
+    /// does not count).
+    pub active_kv_tokens: u64,
+    /// KV already claimed on the target but not yet allocated, in tokens of
+    /// block capacity: filled in only when routing a hand-off to a decode
+    /// pool — hand-offs routed there whose transfer is in flight, and
+    /// delivered requests waiting for admission, each less the prefix it
+    /// already holds. It will come out of `free_kv_tokens`. 0 otherwise.
+    pub incoming_kv_tokens: u64,
     /// Estimated prompt tokens the target holds for this request. Which
     /// tiers count depends on what the router asked for
     /// (`Router::prefix_signal`): any tier, or HBM-resident only. `None`
@@ -90,6 +100,25 @@ impl WorkerSignal {
     }
 }
 
+/// Time and admission estimates for a target at this routing decision.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkerEstimate {
+    /// Routing score in seconds. The decode contribution uses the current
+    /// pass price scaled by the observed queue and in-flight hand-offs.
+    pub seconds: f64,
+    /// The target has room under the capacity estimate for its role.
+    pub fits: bool,
+}
+
+impl WorkerEstimate {
+    pub(crate) fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .fits
+            .cmp(&self.fits)
+            .then_with(|| self.seconds.total_cmp(&other.seconds))
+    }
+}
+
 /// Picks a replica for each request. Every method but [`Router::route`]
 /// has a default that ignores the call, so a stateless policy implements
 /// `route` alone.
@@ -114,6 +143,24 @@ pub trait Router: Send {
     /// draining) — per rank of each under DP-attention — and is never
     /// empty.
     fn route(&mut self, req: &Request, workers: &[WorkerSignal], now_s: f64) -> WorkerId;
+
+    /// Request per-worker time and admission estimates from the engine.
+    /// Off by default to avoid pricing alternatives ordinary routers ignore.
+    fn wants_timing_estimates(&self) -> bool {
+        false
+    }
+
+    /// Choose with estimates aligned to `workers`. The default preserves
+    /// the routing policy of clients that only implement `route`.
+    fn route_with_estimates(
+        &mut self,
+        req: &Request,
+        workers: &[WorkerSignal],
+        _estimates: &[WorkerEstimate],
+        now_s: f64,
+    ) -> WorkerId {
+        self.route(req, workers, now_s)
+    }
 
     /// A replica joined the pool and takes new work from now on: `worker`
     /// names it, and its `ranks` routing targets are `worker.0 ..
@@ -173,6 +220,7 @@ pub fn build_router(cfg: &RouterConfig) -> Box<dyn Router> {
         RouterConfig::KvAwareDecode { load_weight } => Box::new(KvAwareDecode {
             load_weight: *load_weight,
         }),
+        RouterConfig::SpotWeave {} => Box::new(SpotWeave),
     }
 }
 
@@ -337,12 +385,18 @@ impl Router for KvAware {
     }
 }
 
-/// Decode-side routing for hand-offs. Minimise the KV the transfer must
-/// move (context minus the prompt prefix resident in the decoder's HBM, in
-/// tokens) plus `load_weight` × the decoder's running sequences — the
-/// batch the request joins, whose every step it lengthens. Decoders whose
-/// free KV cannot hold the incoming context are passed over while any can;
-/// if none can, the cheapest is chosen and the request waits there.
+/// Decode-side routing for hand-offs, Dynamo-inspired. Minimise the KV the
+/// transfer must move (context minus the usable prompt prefix resident in
+/// the decoder's HBM, in tokens; the engine caps that prefix as the hand-off
+/// connector does) plus `load_weight` × the decoder's KV load: what its
+/// sequences hold plus what is already on its way to it
+/// (`active_kv_tokens + incoming_kv_tokens`) — the batch the request joins,
+/// whose every step reads that KV. Both terms are tokens of KV, in the
+/// spirit of Dynamo's KV router (`overlap_score_weight × prefill blocks +
+/// active decode blocks`); the default `load_weight = 1` weighs them
+/// equally. Decoders whose free KV, less what is already incoming, cannot
+/// hold the transfer are passed over while any can; if none can, the
+/// cheapest is chosen and the request waits there.
 #[derive(Debug)]
 pub struct KvAwareDecode {
     pub load_weight: f64,
@@ -359,11 +413,15 @@ impl Router for KvAwareDecode {
         let context = req.num_prompt_tokens;
         let cost = |w: &WorkerSignal| {
             let resident = w.cached_prefix_tokens.unwrap_or(0).min(context);
-            (context - resident) as f64 + self.load_weight * w.running as f64
+            (context - resident) as f64
+                + self.load_weight * (w.active_kv_tokens + w.incoming_kv_tokens) as f64
         };
+        // Free KV is whole blocks, so comparing it in tokens with the
+        // suffix is the same as comparing blocks.
         let fits = |w: &WorkerSignal| {
             let resident = w.cached_prefix_tokens.unwrap_or(0).min(context) as u64;
-            w.free_kv_tokens >= (context as u64).saturating_sub(resident)
+            w.free_kv_tokens.saturating_sub(w.incoming_kv_tokens)
+                >= (context as u64).saturating_sub(resident)
         };
         let pick = |only_fitting: bool| {
             let mut best: Option<(usize, f64)> = None;
@@ -379,6 +437,41 @@ impl Router for KvAwareDecode {
             best.map(|(i, _)| i)
         };
         workers[pick(true).or_else(|| pick(false)).unwrap_or(0)].worker
+    }
+}
+
+/// SpotWeave selects the fastest estimated path among targets with room.
+#[derive(Debug)]
+pub struct SpotWeave;
+
+impl Router for SpotWeave {
+    fn prefix_signal(&self) -> PrefixSignal {
+        PrefixSignal::Resident
+    }
+
+    fn wants_timing_estimates(&self) -> bool {
+        true
+    }
+
+    fn route(&mut self, req: &Request, workers: &[WorkerSignal], now_s: f64) -> WorkerId {
+        KvAware { load_weight: 1.0 }.route(req, workers, now_s)
+    }
+
+    fn route_with_estimates(
+        &mut self,
+        req: &Request,
+        workers: &[WorkerSignal],
+        estimates: &[WorkerEstimate],
+        now_s: f64,
+    ) -> WorkerId {
+        workers
+            .iter()
+            .zip(estimates)
+            .filter(|(_, estimate)| estimate.seconds.is_finite())
+            .min_by(|(a, ac), (b, bc)| {
+                ac.compare(bc).then_with(|| a.worker.cmp(&b.worker))
+            })
+            .map_or_else(|| self.route(req, workers, now_s), |(w, _)| w.worker)
     }
 }
 
@@ -488,6 +581,8 @@ mod tests {
             queued_prefill_tokens: queued,
             kv_util: 0.0,
             free_kv_tokens: u64::MAX,
+            active_kv_tokens: 0,
+            incoming_kv_tokens: 0,
             cached_prefix_tokens: cached,
         }
     }
@@ -617,37 +712,69 @@ mod tests {
         assert_eq!(idx(&ws, r.route(&req(1000), &ws, 0.0)), 0);
     }
 
+    /// A decode signal: `active` tokens of KV held, `cached` resident prefix.
+    fn dsig(active: u64, cached: u32) -> WorkerSignal {
+        WorkerSignal {
+            active_kv_tokens: active,
+            ..sig(0, 0, 0, Some(cached))
+        }
+    }
+
     #[test]
-    fn kv_aware_decode_prices_transfer_and_batch_and_checks_fit() {
-        let mut r = KvAwareDecode { load_weight: 64.0 };
-        // Cold context everywhere: pick the smallest running batch.
-        let ws = ids(vec![
-            sig(10, 0, 0, Some(0)),
-            sig(3, 0, 0, Some(0)),
-            sig(7, 0, 0, Some(0)),
-        ]);
+    fn kv_aware_decode_prices_transfer_and_held_kv_and_checks_fit() {
+        let mut r = KvAwareDecode { load_weight: 1.0 };
+        // Cold context everywhere: pick the decoder holding the least KV.
+        let ws = ids(vec![dsig(10_000, 0), dsig(3_000, 0), dsig(7_000, 0)]);
         assert_eq!(idx(&ws, r.route(&req(1024), &ws, 0.0)), 1);
-        // A decoder holding 512 of 1024 saves 512 tokens of transfer, worth
-        // 8 running sequences at load_weight 64: 10 running (512 + 640 =
-        // 1152) beats 3 running cold (1024 + 192 = 1216).
-        let ws = ids(vec![sig(10, 0, 0, Some(512)), sig(3, 0, 0, Some(0))]);
+        // A decoder holding 512 of 1024 saves 512 tokens of transfer: it wins
+        // while it holds under 512 tokens more KV than the cold one
+        // (512 + 3400 = 3912 < 1024 + 3000 = 4024) …
+        let ws = ids(vec![dsig(3_400, 512), dsig(3_000, 0)]);
         assert_eq!(idx(&ws, r.route(&req(1024), &ws, 0.0)), 0);
-        // With 12 running the holder loses: 512 + 768 = 1280 > 1216.
-        let ws = ids(vec![sig(12, 0, 0, Some(512)), sig(3, 0, 0, Some(0))]);
+        // … and loses past it (512 + 3600 = 4112 > 4024).
+        let ws = ids(vec![dsig(3_600, 512), dsig(3_000, 0)]);
         assert_eq!(idx(&ws, r.route(&req(1024), &ws, 0.0)), 1);
+        // Regression: the load is KV in tokens, not a count of running
+        // sequences. A holder of a long prompt prefix with a far bigger batch
+        // than an idle decoder no longer takes every hand-off: 30 running
+        // sequences of 8k context vs none.
+        let mut busy = dsig(30 * 8192, 7000);
+        busy.running = 30;
+        let ws = ids(vec![busy, dsig(0, 0)]);
+        assert_eq!(idx(&ws, r.route(&req(8192), &ws, 0.0)), 1);
         // The emptiest decoder can't fit the context: skipped for one that can.
-        let mut ws = ids(vec![sig(0, 0, 0, Some(0)), sig(5, 0, 0, Some(0))]);
+        let mut ws = ids(vec![dsig(0, 0), dsig(5_000, 0)]);
         ws[0].free_kv_tokens = 100;
         assert_eq!(idx(&ws, r.route(&req(1024), &ws, 0.0)), 1);
         // A holder needs room only for what it lacks.
-        let mut ws = ids(vec![sig(0, 0, 0, Some(1000)), sig(5, 0, 0, Some(0))]);
+        let mut ws = ids(vec![dsig(0, 1000), dsig(5_000, 0)]);
         ws[0].free_kv_tokens = 100;
         assert_eq!(idx(&ws, r.route(&req(1024), &ws, 0.0)), 0);
         // Nobody fits: cheapest anyway.
-        let mut ws = ids(vec![sig(4, 0, 0, Some(0)), sig(2, 0, 0, Some(0))]);
+        let mut ws = ids(vec![dsig(4_000, 0), dsig(2_000, 0)]);
         ws[0].free_kv_tokens = 0;
         ws[1].free_kv_tokens = 0;
         assert_eq!(idx(&ws, r.route(&req(1024), &ws, 0.0)), 1);
+    }
+
+    #[test]
+    fn kv_aware_decode_counts_incoming_kv_in_load_and_fit() {
+        let mut r = KvAwareDecode { load_weight: 1.0 };
+        // KV claimed but not yet allocated (in flight or waiting for
+        // admission) is load like held KV: 2000 incoming loses to 1500 held.
+        let mut ws = ids(vec![dsig(0, 0), dsig(1_500, 0)]);
+        ws[0].incoming_kv_tokens = 2_000;
+        assert_eq!(idx(&ws, r.route(&req(512), &ws, 0.0)), 1);
+        // A small decoder with 1024 free tokens and 768 already incoming has
+        // room for 256 more: a 512-token transfer does not fit there, even
+        // though it is otherwise the cheapest.
+        let mut ws = ids(vec![dsig(0, 0), dsig(50_000, 0)]);
+        ws[0].free_kv_tokens = 1_024;
+        ws[0].incoming_kv_tokens = 768;
+        assert_eq!(idx(&ws, r.route(&req(512), &ws, 0.0)), 1);
+        // With 512 incoming it fits exactly.
+        ws[0].incoming_kv_tokens = 512;
+        assert_eq!(idx(&ws, r.route(&req(512), &ws, 0.0)), 0);
     }
 
     #[test]
