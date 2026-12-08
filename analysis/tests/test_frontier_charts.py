@@ -436,3 +436,12 @@ def test_shape_charts_end_to_end(results, tmp_path):
     assert FC.main([str(out), "--shape-charts-only", "--out", str(out2)]) == 0
     pd.testing.assert_frame_equal(pd.read_csv(out2 / "15_naive_regret.csv"), T)
     assert "shape_charts" in json.loads((out2 / "findings.json").read_text())
+
+
+def test_offset_colliding_reps():
+    rt = pd.DataFrame({"runs_dir": ["a/runs"] * 2 + ["b/runs"] * 3, "arm": ["spot-h2.3"] * 5,
+                       "candidate_key": ["c"] * 5, "load": [1.0, 2.0, 1.0, 1.0, 4.0], "rep": [0, 0, 0, 1, 0]})
+    out = FC.offset_colliding_reps(rt)
+    assert list(out["rep"]) == [0, 0, 1, 2, 1]  # b's reps 0-1 become 1-2 (load 4 shifts with its dir)
+    one = rt[rt.runs_dir == "a/runs"]
+    assert list(FC.offset_colliding_reps(one)["rep"]) == [0, 0]

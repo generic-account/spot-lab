@@ -480,6 +480,7 @@ def _runs(results_dir: Path) -> Tuple[pd.DataFrame, List[Path], List[Path]]:
     if od_lh.any():
         _warn(f"{int(od_lh.sum())} on-demand eviction runs skipped (the failure-free curve stands for them)")
     rt = rt[~drop].reset_index(drop=True)
+    rt = offset_colliding_reps(rt)
     if not (rt["arm"] == "on-demand").any():
         _warn("no on-demand configs (no ff_rebill siblings or on-demand runs found; is the plan dir present?)")
     rt["shape"] = [shape_label(r) for _, r in rt.iterrows()]
@@ -487,6 +488,29 @@ def _runs(results_dir: Path) -> Tuple[pd.DataFrame, List[Path], List[Path]]:
                           f"{r.get('policy') or ''}" + (f"@{r['replace_at']}" if isinstance(r.get("replace_at"), str)
                                                        and r.get("replace_at") else "") for _, r in rt.iterrows()]
     return rt, runs_dirs, plans
+
+
+def offset_colliding_reps(rt: pd.DataFrame) -> pd.DataFrame:
+    """Separate plans (e.g. a seed top-up with its own ``seed_base``) number their replicates from
+    0 again. When a runs dir reuses an (arm, candidate, load, rep) of an earlier runs dir (path
+    order), its reps are shifted past every earlier rep, so `pool` keeps both instead of
+    dropping one as a duplicate."""
+    if "rep" not in rt or rt["runs_dir"].nunique() < 2:
+        return rt
+    rt = rt.copy()
+    rt["rep"] = pd.to_numeric(rt["rep"], errors="coerce").fillna(0).astype(int)
+    seen: set = set()
+    top = -1
+    for rd in sorted(rt["runs_dir"].unique()):
+        m = rt["runs_dir"] == rd
+        key = lambda d: set(zip(d["arm"], d["candidate_key"], d["load"], d["rep"]))  # noqa: E731
+        if key(rt[m]) & seen:
+            off = top + 1
+            rt.loc[m, "rep"] += off
+            _warn(f"{rd}: replicate numbers collide with an earlier runs dir; reps shifted by +{off}")
+        seen |= key(rt[m])
+        top = max(top, int(rt.loc[m, "rep"].max()))
+    return rt
 
 
 def _warn(msg: str) -> None:
