@@ -145,6 +145,7 @@ TRACE = "axis_frontier.trace_arm"
 # Fitted per-instance-day hazard of each replayed trace's AZ (the regime fits of data/env that
 # HEADLINE_HAZARDS come from); --fitted-h overrides or extends it.
 TRACE_FITTED_H = {"us-east-1f": 19.0, "us-east-2a": 2.3, "us-west-2c": 9.8}
+INCLUDE_PILOT = [False]  # discover(): also read pilot* sub-directories
 _HDR_PAD = [0.0]  # inches of note lines under the last chart's subtitle (set by Ctx.title)
 _REPLAY_H: dict = {}  # replay arm -> realised hazard, set per invocation by set_replay_hazards
 COST_PARTS = ("serving", "idle", "startup", "standby", "noticed", "transfer")
@@ -362,7 +363,9 @@ def fleet_type(spot_fracs: Sequence[float]) -> str:
 
 # ------------------------------------------------------------------------------ discovery
 def discover(results_dir: Path) -> Tuple[List[Path], List[Path]]:
-    """(runs dirs, plan dirs) under ``results_dir`` (depth ≤ 3; run dirs are not descended)."""
+    """(runs dirs, plan dirs) under ``results_dir`` (depth ≤ 3; run dirs are not descended).
+    Sub-directories named ``pilot*`` (pilot sweeps on other plans, loads or seeds) are skipped
+    unless ``INCLUDE_PILOT`` (``--include-pilot``)."""
     runs, plans = [], []
     root = Path(results_dir)
     for d, subs, files in os.walk(root):
@@ -375,7 +378,7 @@ def discover(results_dir: Path) -> Tuple[List[Path], List[Path]]:
         if "manifest.json" in files or "index.jsonl" in files or depth >= 3:
             subs[:] = []
         else:
-            subs[:] = sorted(s for s in subs if s != "workloads")
+            subs[:] = sorted(s for s in subs if s != "workloads" and (INCLUDE_PILOT[0] or not s.startswith("pilot")))
     return sorted(runs), sorted(plans)
 
 
@@ -1551,8 +1554,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="fitted hazard of a replayed trace's AZ (adds to / overrides TRACE_FITTED_H)")
     ap.add_argument("--caveat", default="",
                     help="note stamped on every chart (e.g. 'seed 1 only; seeds 2-3 pending')")
+    ap.add_argument("--include-pilot", action="store_true",
+                    help="also read pilot* sub-directories of a results dir (skipped by default)")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
+    INCLUDE_PILOT[0] = a.include_pilot
     for kv in a.fitted_h:
         az, _, h = kv.partition("=")
         TRACE_FITTED_H[az.removeprefix("skypilot-")] = float(h)

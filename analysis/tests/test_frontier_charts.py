@@ -297,3 +297,17 @@ def test_realised_losses_and_note():
     assert r.loc[("b", 9.8), "realised_max"] == 0.0 and len(T) == 3
     assert FC.loss_note(T, 9.8) == "realised spot losses/instance-day at nominal h=9.8: a 50, 0 for b"
     assert FC.loss_note(T, 19.0) == "" and FC.realised_losses(P.drop(columns="realized_hazard")).empty
+
+
+def test_discover_skips_pilot(tmp_path):
+    for d in ("runs", "plan", "pilot/p1/runs"):
+        (tmp_path / d).mkdir(parents=True)
+    for d in ("runs", "pilot/p1/runs"):
+        (tmp_path / d / "index.jsonl").write_text("")
+    (tmp_path / "plan" / "plan.jsonl").write_text("")
+    assert FC.discover(tmp_path) == ([tmp_path / "runs"], [tmp_path / "plan"])
+    FC.INCLUDE_PILOT[0] = True
+    try:
+        assert FC.discover(tmp_path)[0] == [tmp_path / "pilot/p1/runs", tmp_path / "runs"]
+    finally:
+        FC.INCLUDE_PILOT[0] = False
