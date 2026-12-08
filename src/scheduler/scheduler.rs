@@ -2516,6 +2516,21 @@ impl Scheduler {
         true
     }
 
+    /// KV blocks the waiting queue will allocate on admission: each waiting
+    /// request's context (`prefill_len`) less the blocks it already holds,
+    /// its own or, for a delivered hand-off, its pinned prefix.
+    pub fn waiting_kv_blocks(&self) -> u64 {
+        self.waiting
+            .iter()
+            .map(|r| {
+                let held = r.kv_blocks.len() + r.aux_blocks.len() + self.handoff_pin_blocks(&r.request_id);
+                self.kv_cache_manager
+                    .blocks_for_context(r.prefill_len())
+                    .saturating_sub(held) as u64
+            })
+            .sum()
+    }
+
     /// Already-held content blocks of an inbound hand-off.
     pub(crate) fn handoff_pin_blocks(&self, request_id: &str) -> usize {
         self.handoff_pins

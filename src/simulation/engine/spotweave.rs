@@ -25,6 +25,9 @@ impl Engine {
             return Ok(None);
         }
         let mut signals = workers.routing_signals(req, workers.router.prefix_signal());
+        if source.is_some() {
+            self.add_incoming_kv(pool, &mut signals);
+        }
         let mut estimates = workers.router.wants_timing_estimates().then(|| match source {
             Some((sp, slot)) => {
                 let source = self.topology.pools[sp].worker(slot);
@@ -35,6 +38,18 @@ impl Engine {
             }
             None => self.prefill_estimates(pool, req, &signals),
         });
+        if source.is_some() && estimates.is_none() {
+            // The prefix a hand-off can skip is capped as the connector caps
+            // it (`start_handoff`): under NIXL the boundary block travels.
+            let workers = &self.topology.pools[pool];
+            for (signal, &slot) in signals.iter_mut().zip(&workers.routable) {
+                if let Some(cached) = signal.cached_prefix_tokens {
+                    let bs = workers.worker(slot).scheduler.kv_cache_manager().block_size();
+                    signal.cached_prefix_tokens =
+                        Some(self.pd_handoff_resident(req, req.num_prompt_tokens, cached, bs));
+                }
+            }
+        }
         if source.is_some() && self.pd.direct_decode_started {
             let regular: Vec<_> = workers.routable.iter().enumerate().filter_map(|(index, &slot)| {
                 (!workers.worker(slot).has_decode_fallback_work()).then_some(index)
@@ -45,6 +60,31 @@ impl Engine {
             }
         }
         self.topology.pools[pool].pick(req, &signals, estimates.as_deref(), self.current_time)
+    }
+
+    /// Fill each decode signal's `incoming_kv_tokens`: the blocks that
+    /// hand-offs in flight to it, and requests delivered to it and waiting
+    /// for admission, still have to allocate there — what a router tracking
+    /// the requests it routed would count as that worker's load.
+    fn add_incoming_kv(&self, pool: PoolId, signals: &mut [WorkerSignal]) {
+        let workers = &self.topology.pools[pool];
+        let capacity = |slot: usize, blocks: u64| {
+            blocks * u64::from(workers.worker(slot).scheduler.kv_cache_manager().block_size())
+        };
+        for (signal, &slot) in signals.iter_mut().zip(&workers.routable) {
+            let waiting = workers.worker(slot).scheduler.waiting_kv_blocks();
+            signal.incoming_kv_tokens = capacity(slot, waiting);
+        }
+        for (parked, slot) in self.parked.values() {
+            if let Some(i) = workers.routable.iter().position(|&s| s == *slot) {
+                let sched = &workers.worker(*slot).scheduler;
+                let blocks = sched
+                    .kv_cache_manager()
+                    .blocks_for_context(parked.num_computed_tokens)
+                    .saturating_sub(sched.handoff_pin_blocks(&parked.request_id));
+                signals[i].incoming_kv_tokens += capacity(*slot, blocks as u64);
+            }
+        }
     }
 
     fn prefill_estimates(
