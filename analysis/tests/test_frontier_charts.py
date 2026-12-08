@@ -184,3 +184,20 @@ def test_review_fixes(loaded, results, tmp_path):
     json.loads((out / "findings.json").read_text(), parse_constant=lambda c: pytest.fail(c))
     cdf = pd.read_csv(out / "09_latency_cdfs.csv")
     assert (cdf.n_counted > 0).all()
+
+
+def test_coordinator_fixes(loaded, results, tmp_path):
+    P, Q, C, QB = loaded
+    # on-demand points are policy-neutral (the planner's dedup keeps an arbitrary policy's copy)
+    assert set(P.loc[P.arm == "on-demand", "policy_label"]) == {FC.ON_DEMAND_POLICY}
+    assert set(P.loc[P.arm == "spot-ff", "policy_label"]) == {"drain@notice"}
+    # billed GPUs come from the provider table (the fixture has no provider.toml: TP × replicas)
+    assert set(P.loc[P.candidate_key == "candBs", "gpus"]) == {8}
+    # saturated configs (h=9.8 and 19 complete ~90 % and ~81 %) are flagged and never on an envelope
+    out = tmp_path / "f"
+    FC.main([str(results), "--out", str(out), "--quiet"])
+    pooled = pd.read_csv(out / "points_pooled.csv")
+    sat = pooled[pooled.saturated]
+    assert set(sat.arm) == {"spot-h9.8", "spot-h19"} and len(sat) == 8
+    env = pd.read_csv(out / "envelopes.csv")
+    assert not env.arm.isin(["spot-h9.8", "spot-h19"]).any() and not env.saturated.any()

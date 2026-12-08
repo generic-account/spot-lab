@@ -760,6 +760,23 @@ def test_g1_16_gpus_count_pp():
     assert O._gpus_of({"prefill": {"replicas": 1, "tp": 4}, "decode": {"replicas": 3, "tp": 2, "pp": 1}}) == 10
 
 
+def test_gpus_count_billed_standby_and_packing(tmp_path):
+    g = {"p5.48xlarge": 8, "g6e.12xlarge": 4}
+    # standby instances are billed GPUs (overprovision_fallback): 2 active + 1 standby p5 = 24
+    assert O._gpus_of({"aggregated": {"instance_type": "p5.48xlarge", "replicas": 2, "tp": 8, "standby": 1}}, g) == 24
+    assert O._gpus_of({"aggregated": {"instance_type": "p5.48xlarge", "replicas": 2, "tp": 8, "market_mix": [
+        {"slot": "active", "market": "spot", "count": 2}, {"slot": "standby", "market": "on_demand", "count": 2}]}},
+        g) == 32
+    # packed replicas: 6 TP1 replicas on 4-GPU instances need 2 instances = 8 billed GPUs
+    assert O._gpus_of({"aggregated": {"instance_type": "g6e.12xlarge", "replicas": 6, "tp": 1}}, g) == 8
+    # PP groups: replicas × PP instances
+    assert O._gpus_of({"aggregated": {"instance_type": "p5.48xlarge", "replicas": 2, "tp": 8, "pp": 2}}, g) == 32
+    # unknown type: replicas × TP × PP, standby as one replica's GPUs each
+    assert O._gpus_of({"aggregated": {"instance_type": "x", "replicas": 2, "tp": 2, "standby": 1}}, g) == 6
+    (tmp_path / "provider.toml").write_text('[[instance_type]]\nname = "p5.48xlarge"\ngpus = 8\n')
+    assert O._instance_gpus(tmp_path) == {"p5.48xlarge": 8}
+
+
 def test_rebill_per_role_reconciles_ledger_and_series(tmp_path):
     """P/D sibling with a different per-role factor: the ledger's scalar re-bill (per role, from
     instances.jsonl) equals Σ in-window rescaled ts_role costs per category."""

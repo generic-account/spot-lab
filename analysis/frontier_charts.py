@@ -71,6 +71,10 @@ Other charts
   completed share.
 * 10 winning shape along each arm's cost envelope: ``shapes.csv`` and an annotated chart.
 
+Saturated configs (completion < ``--min-completion``) keep their rows in every CSV with
+``saturated = True``; charts 1-3 draw them grey and hollow and no envelope (hence charts 6, 8,
+10) uses them. All-on-demand configs carry the policy label ``on-demand (any policy)``.
+
 Pooling: replicates (distinct ``rep``) of a config are pooled by the mean of each per-run metric,
 with min / max as ``<metric>_lo`` / ``<metric>_hi`` (error bars on envelope points where
 n_reps > 1); a second row with the same (config, rep), e.g. the same on-demand sibling re-billed
@@ -119,6 +123,9 @@ METRICS = ("user_tok_s_p50", "user_tok_s_mean", "tok_s_per_gpu", "delivered_tok_
            "completion", "committed_tokens", "n_counted", "n_completed", "kills")
 REQ_COLS = ["counted", "status", "ttft_s", "tpot_s", "max_gap_s", "input_tokens", "delivered_tokens"]
 REQ_BATCH = 8
+# All-on-demand fleets never see an eviction, so the recovery policy is irrelevant; the planner's
+# on-demand dedup keeps one policy's copy of each shape, whose label would be arbitrary.
+ON_DEMAND_POLICY = "on-demand (any policy)"
 
 # Palette: the dataviz reference palette (light mode), slots in the documented order. Checked with
 # its validate_palette.js: all 8 slots pass on adjacent pairs (worst CVD ΔE 11.8, normal 20.5); the
@@ -126,7 +133,7 @@ REQ_BATCH = 8
 # white, so every arm also has its own marker and dash, and every chart ships its data as CSV.
 # Arms share a chart beyond the all-pairs cap of 3, hence the marker / dash encoding.
 SLOTS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
-INK, INK2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
+INK, INK2, GRID, AXIS, MUTED = "#191919", "#666666", "#e7e7e7", "#c2c2c2", "#9a9a9a"
 ARM_MARKERS = ["o", "s", "^", "D", "v", "P", "X", "h"]
 ARM_DASH = ["-", "--", "-", "-.", ":", (0, (5, 1, 1, 1)), (0, (1, 1)), "--"]
 FLEET_COLORS = {"on-demand": SLOTS[0], "spot": SLOTS[1], "mixed": SLOTS[2]}  # all-pairs-valid trio
@@ -307,8 +314,9 @@ def _runs(results_dir: Path) -> Tuple[pd.DataFrame, List[Path], List[Path]]:
     if not (rt["arm"] == "on-demand").any():
         _warn("no on-demand configs (no ff_rebill siblings or on-demand runs found; is the plan dir present?)")
     rt["shape"] = [shape_label(r) for _, r in rt.iterrows()]
-    rt["policy_label"] = [f"{r.get('policy') or ''}" + (f"@{r['replace_at']}" if isinstance(r.get("replace_at"), str)
-                          and r.get("replace_at") else "") for _, r in rt.iterrows()]
+    rt["policy_label"] = [ON_DEMAND_POLICY if r["fleet"] == "on-demand" else
+                          f"{r.get('policy') or ''}" + (f"@{r['replace_at']}" if isinstance(r.get("replace_at"), str)
+                                                       and r.get("replace_at") else "") for _, r in rt.iterrows()]
     return rt, runs_dirs, plans
 
 
@@ -456,14 +464,22 @@ CHARTS = {  # name: (y column, sense, y label, log y)
 X = "user_tok_s_p50"
 
 
+def saturated(C: pd.DataFrame, min_completion: float) -> pd.Series:
+    """Configs completing < ``min_completion`` of their counted requests (or none): their
+    per-user speed is measured on the survivors only, so they are greyed and kept off envelopes."""
+    if "completion" not in C:
+        return pd.Series(False, index=C.index)
+    return ~(C["completion"].astype(float) >= min_completion)
+
+
 def envelope(C: pd.DataFrame, y: str, sense: str, x: str = X, min_completion: float = 0.0) -> pd.DataFrame:
     """The non-dominated configs per arm on (x max, y ``sense``), sorted by x, among configs
     with ``completion ≥ min_completion``."""
     out = []
     for arm, g in C.groupby("arm", sort=False):
         g = g[np.isfinite(g[x].astype(float)) & np.isfinite(g[y].astype(float))]
-        if min_completion > 0 and "completion" in g:
-            g = g[g["completion"].astype(float) >= min_completion]
+        if min_completion > 0:
+            g = g[~saturated(g, min_completion)]
         if not len(g):
             continue
         m = nondominated(g[[x, y]].to_numpy(float), ["max", sense])
@@ -604,15 +620,15 @@ def _log_axis(ax, axis="x"):
     ST.plain_log(ax, axis)
 
 
-def _arm_legend(fig, arms: Sequence[str]) -> float:
+def _arm_legend(fig, arms: Sequence[str], extra: Sequence = ()) -> float:
     """Arm legend as a row under the subtitle (never over data); returns the plot area's top."""
     h = fig.get_figheight()
     if not arms:
         return 1 - 0.55 / h
     hs = [Line2D([], [], color=arm_style(a)["color"], marker=arm_style(a)["marker"], ls=arm_style(a)["ls"],
-                 lw=1.4, ms=4.5, label=arm_label(a)) for a in arms]
-    ncol = min(len(arms), 3)
-    rows = math.ceil(len(arms) / ncol)
+                 lw=1.4, ms=4.5, label=arm_label(a)) for a in arms] + list(extra)
+    ncol = min(len(hs), 3)
+    rows = math.ceil(len(hs) / ncol)
     fig.legend(handles=hs, loc="upper left", bbox_to_anchor=(0.005, 1 - 0.46 / h), ncol=ncol, frameon=False,
                handlelength=2.6, columnspacing=1.8, borderaxespad=0)
     return 1 - (0.58 + 0.17 * rows) / h
@@ -624,10 +640,14 @@ def chart_frontier(ctx: Ctx, C: pd.DataFrame, name: str) -> pd.DataFrame:
     fig, ax = plt.subplots(figsize=(6.6, 4.4))
     arms = arm_order(C["arm"].unique())
     E = envelope(C, ycol, sense, min_completion=ctx.min_completion)
+    sat = saturated(C, ctx.min_completion)
     for a in arms:
         st = arm_style(a)
-        g = C[C["arm"] == a]
-        ax.scatter(g[X], g[ycol], s=9, color=st["color"], marker=st["marker"], alpha=0.22, lw=0, zorder=1)
+        g = C[(C["arm"] == a) & ~sat]
+        ax.scatter(g[X], g[ycol], s=9, color=st["color"], marker=st["marker"], alpha=0.25, lw=0, zorder=1)
+        gs = C[(C["arm"] == a) & sat]  # saturated: grey, hollow, never on an envelope
+        ax.scatter(gs[X], gs[ycol], s=10, facecolors="none", edgecolors=MUTED, marker=st["marker"], lw=0.6,
+                   alpha=0.7, zorder=1)
         e = E[E["arm"] == a]
         if not len(e):
             continue
@@ -650,9 +670,11 @@ def chart_frontier(ctx: Ctx, C: pd.DataFrame, name: str) -> pd.DataFrame:
         ax.set_ylim(bottom=0)
     ax.set_xlabel("Median per-user speed (tok/s, 1 / TPOT)")
     ax.set_ylabel(ylab)
-    top = _arm_legend(fig, arms)
+    satl = Line2D([], [], ls="none", marker="o", mfc="none", mec=MUTED, ms=4.5,
+                  label=f"saturated (completes < {ctx.min_completion:.0%})")
+    top = _arm_legend(fig, arms, [satl] if sat.any() else [])
     side = "upper" if sense == "max" else "lower"
-    sub = f"{side} envelope per arm over configs completing ≥ {ctx.min_completion:.0%}; faint = every config"
+    sub = f"{side} envelope per arm; faint = other configs; grey = saturated (survivor-biased speed)"
     ctx.title(fig, {"throughput": "Throughput per GPU vs per-user speed",
                     "cost_per_mtok": "Cost per million output tokens vs per-user speed",
                     "cost_per_request": "Cost per request vs per-user speed"}[name], sub)
@@ -952,6 +974,8 @@ def pick_headline(C: pd.DataFrame, slo: str, q_min: float, h: float) -> Optional
     else the cheapest spot-ff config."""
     for arm in (f"spot-h{_hfmt(h)}", "spot-ff"):
         c = C[(C["arm"] == arm) & np.isfinite(C["usd_per_mtok"].astype(float))]
+        if "saturated" in c and (~c["saturated"].astype(bool)).any():
+            c = c[~c["saturated"].astype(bool)]
         if not len(c):
             continue
         ok = c[c.get(f"q_{slo}", pd.Series(np.nan, index=c.index)) >= q_min]
@@ -1029,7 +1053,7 @@ def chart_shapes(ctx: Ctx, envs: pd.DataFrame, headline_h: float) -> pd.DataFram
         for i, (_, r) in enumerate(e.iterrows()):
             ax.annotate(str(int(r["rank"])), (r[X], r["usd_per_mtok"]), xytext=(-7, 3) if i % 2 else (4, -9),
                         textcoords="offset points", fontsize=6.5, color=INK)
-            pol = f", {r['policy_label']}" if a != "on-demand" and r.get("policy_label") else ""
+            pol = f", {r['policy_label']}" if a != "on-demand" and r.get("policy_label") else ""  # od: any
             keys.append(f"{int(r['rank']):>2}  {r['shape']} @{r['load']:g}× load{pol}  "
                         f"({r[X]:.0f} tok/s, ${r['usd_per_mtok']:.3g}/Mtok)")
         _log_axis(ax, "x")
@@ -1067,6 +1091,8 @@ def run(results_dir: Path, out: Path, slo: str = "interactive", q_min: float = 0
     ctx = Ctx(model, prec, out, slo, q_min, min_completion)
     set_hazards(P["hazard"].dropna().unique())
     C = pool(P, slo)
+    C["saturated"] = saturated(C, min_completion)
+    P["saturated"] = saturated(P, min_completion)
     QB = pool_budget(Q, P)
     P.to_csv(out / "points_runs.csv", index=False)
     C.to_csv(out / "points_pooled.csv", index=False)

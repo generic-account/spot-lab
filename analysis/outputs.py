@@ -281,7 +281,7 @@ def runs_table(runs_dir, plan_dir=None, *, summary: bool = True) -> pd.DataFrame
     outputs.json), ``workload_form, roles, slo_names, dt_fleet_s, dt_role_s, dt_replica_s,
     files, spotlab, backfilled_from``; the candidate columns of ``run.toml``; with ``summary``,
     the ledger's scalar summary columns (``t_warm_s, t_end_s, bill_*, cost, n_counted, q__<L>``…)
-    and ``gpus`` (Σ replicas × TP × PP over roles). ff_rebill siblings are expanded (``run_id`` null,
+    and ``gpus`` (billed GPUs incl. standby instances, `_gpus_of`). ff_rebill siblings are expanded (``run_id`` null,
     ``source_run_id`` = the representative, bills re-priced as in the ledger,
     ``rebill_factors`` = JSON {role: [active, standby]})."""
     from . import ledger as L
@@ -312,7 +312,7 @@ def runs_table(runs_dir, plan_dir=None, *, summary: bool = True) -> pd.DataFrame
             cfg = _read_toml(d / "run.toml") or {}
             if cfg.get("candidate"):
                 row.update(L.candidate_columns(cfg["candidate"], cfg.get("roles") or {}))
-                row["gpus"] = _gpus_of(cfg["candidate"])
+                row["gpus"] = _gpus_of(cfg["candidate"], _instance_gpus(d))
             if summary:
                 s = _read_json(d / "summary.json")
                 if s:
@@ -341,7 +341,7 @@ def runs_table(runs_dir, plan_dir=None, *, summary: bool = True) -> pd.DataFrame
             r["run_id"] = None
             r["source_run_id"] = row["source_run_id"] if row.get("status") == "ok" else None
             r["candidate_key"] = s["candidate_key"]
-            r["gpus"] = _gpus_of(s["table"])
+            r["gpus"] = _gpus_of(s["table"], _instance_gpus(Path(row["run_dir"])))
             if row.get("status") == "ok":
                 from .ff_rebill import rebill_factors
 
@@ -358,14 +358,43 @@ _CAND_PREFIXES = ("aggregated_", "prefill_", "decode_", "policy", "pd_ratio", "r
                   "scheduler_profile")
 
 
-def _gpus_of(cand: dict) -> Optional[int]:
-    """Σ over roles of replicas × TP × PP (GPUs per replica = TP × PP)."""
+def _gpus_of(cand: dict, instance_gpus: Optional[Dict[str, int]] = None) -> Optional[int]:
+    """Billed GPUs: Σ over roles of the active and standby instances × GPUs per instance.
+
+    Active instances are ⌈replicas / (GPUs per instance // TP)⌉ for single-instance replicas and
+    replicas × PP for PP groups; standby counts are physical instances (``standby``, or the
+    ``standby`` slots of ``market_mix``). ``instance_gpus`` maps instance type → GPUs per instance
+    (the run's provider, `_instance_gpus`); for a type it does not know, a role counts
+    replicas × TP × PP and its standby instances as TP × PP GPUs each (one replica's GPUs)."""
+    from tools.planner.layout import MarketCounts
+
     n = 0
     for r in S.ROLES:
         rc = cand.get(r)
-        if rc and "replicas" in rc:
-            n += int(rc["replicas"]) * int(rc.get("tp", 1) or 1) * int(rc.get("pp", 1) or 1)
+        if not rc or "replicas" not in rc:
+            continue
+        reps, tp, pp = int(rc["replicas"]), int(rc.get("tp", 1) or 1), int(rc.get("pp", 1) or 1)
+        standby = MarketCounts.from_mix(rc["market_mix"]).total("standby") if rc.get("market_mix") \
+            else int(rc.get("standby", 0) or 0)
+        g = (instance_gpus or {}).get(rc.get("instance_type"))
+        if g:
+            active = reps * pp if pp > 1 else math.ceil(reps / max(g // tp, 1))
+            n += (active + standby) * g
+        else:
+            n += (reps + standby) * tp * pp
     return n or None
+
+
+def _instance_gpus(run_dir: Path) -> Dict[str, int]:
+    """Instance type → GPUs per instance from the run's ``provider.toml`` (else the provider file
+    ``run.toml`` names); empty when neither is readable."""
+    d = Path(run_dir)
+    prov = _read_toml(d / "provider.toml")
+    if prov is None:
+        cfg = _read_toml(d / "run.toml") or {}
+        prov = _read_toml(Path(cfg["provider"])) if isinstance(cfg.get("provider"), str) else None
+    return {it["name"]: int(it["gpus"]) for it in (prov or {}).get("instance_type") or []
+            if "name" in it and "gpus" in it}
 
 
 def _outputs_columns(o: Optional[dict], d: Path) -> dict:
