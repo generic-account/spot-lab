@@ -63,12 +63,16 @@ pub struct WorkerSignal {
     pub kv_util: f64,
     /// Tokens of context the target's free KV blocks could hold right now.
     pub free_kv_tokens: u64,
-    /// KV the target's sequences hold or are about to, in tokens: its
-    /// referenced blocks (reclaimable prefix-cache content does not count)
-    /// and, when routing a hand-off to a decode pool, the part of each
-    /// hand-off already routed there whose blocks are still in flight. The
-    /// decode load Dynamo's KV router scores (its active blocks).
+    /// KV the target's sequences hold, in tokens of block capacity
+    /// (referenced blocks × block size; reclaimable prefix-cache content
+    /// does not count).
     pub active_kv_tokens: u64,
+    /// KV already claimed on the target but not yet allocated, in tokens of
+    /// block capacity: filled in only when routing a hand-off to a decode
+    /// pool — hand-offs routed there whose transfer is in flight, and
+    /// delivered requests waiting for admission, each less the prefix it
+    /// already holds. It will come out of `free_kv_tokens`. 0 otherwise.
+    pub incoming_kv_tokens: u64,
     /// Estimated prompt tokens the target holds for this request. Which
     /// tiers count depends on what the router asked for
     /// (`Router::prefix_signal`): any tier, or HBM-resident only. `None`
@@ -381,15 +385,18 @@ impl Router for KvAware {
     }
 }
 
-/// Decode-side routing for hand-offs. Minimise the KV the transfer must
-/// move (context minus the prompt prefix resident in the decoder's HBM, in
-/// tokens) plus `load_weight` × the KV the decoder's sequences already hold
-/// (`active_kv_tokens`) — the batch the request joins, whose every step
-/// reads that KV. Both terms are tokens of KV, as in Dynamo's KV router
-/// (`overlap_score_weight × prefill blocks + active decode blocks`); the
-/// default `load_weight = 1` is its default weighting. Decoders whose free
-/// KV cannot hold the incoming context are passed over while any can; if
-/// none can, the cheapest is chosen and the request waits there.
+/// Decode-side routing for hand-offs, Dynamo-inspired. Minimise the KV the
+/// transfer must move (context minus the usable prompt prefix resident in
+/// the decoder's HBM, in tokens; the engine caps that prefix as the hand-off
+/// connector does) plus `load_weight` × the decoder's KV load: what its
+/// sequences hold plus what is already on its way to it
+/// (`active_kv_tokens + incoming_kv_tokens`) — the batch the request joins,
+/// whose every step reads that KV. Both terms are tokens of KV, in the
+/// spirit of Dynamo's KV router (`overlap_score_weight × prefill blocks +
+/// active decode blocks`); the default `load_weight = 1` weighs them
+/// equally. Decoders whose free KV, less what is already incoming, cannot
+/// hold the transfer are passed over while any can; if none can, the
+/// cheapest is chosen and the request waits there.
 #[derive(Debug)]
 pub struct KvAwareDecode {
     pub load_weight: f64,
@@ -406,11 +413,15 @@ impl Router for KvAwareDecode {
         let context = req.num_prompt_tokens;
         let cost = |w: &WorkerSignal| {
             let resident = w.cached_prefix_tokens.unwrap_or(0).min(context);
-            (context - resident) as f64 + self.load_weight * w.active_kv_tokens as f64
+            (context - resident) as f64
+                + self.load_weight * (w.active_kv_tokens + w.incoming_kv_tokens) as f64
         };
+        // Free KV is whole blocks, so comparing it in tokens with the
+        // suffix is the same as comparing blocks.
         let fits = |w: &WorkerSignal| {
             let resident = w.cached_prefix_tokens.unwrap_or(0).min(context) as u64;
-            w.free_kv_tokens >= (context as u64).saturating_sub(resident)
+            w.free_kv_tokens.saturating_sub(w.incoming_kv_tokens)
+                >= (context as u64).saturating_sub(resident)
         };
         let pick = |only_fitting: bool| {
             let mut best: Option<(usize, f64)> = None;
@@ -571,6 +582,7 @@ mod tests {
             kv_util: 0.0,
             free_kv_tokens: u64::MAX,
             active_kv_tokens: 0,
+            incoming_kv_tokens: 0,
             cached_prefix_tokens: cached,
         }
     }
@@ -743,6 +755,26 @@ mod tests {
         ws[0].free_kv_tokens = 0;
         ws[1].free_kv_tokens = 0;
         assert_eq!(idx(&ws, r.route(&req(1024), &ws, 0.0)), 1);
+    }
+
+    #[test]
+    fn kv_aware_decode_counts_incoming_kv_in_load_and_fit() {
+        let mut r = KvAwareDecode { load_weight: 1.0 };
+        // KV claimed but not yet allocated (in flight or waiting for
+        // admission) is load like held KV: 2000 incoming loses to 1500 held.
+        let mut ws = ids(vec![dsig(0, 0), dsig(1_500, 0)]);
+        ws[0].incoming_kv_tokens = 2_000;
+        assert_eq!(idx(&ws, r.route(&req(512), &ws, 0.0)), 1);
+        // A small decoder with 1024 free tokens and 768 already incoming has
+        // room for 256 more: a 512-token transfer does not fit there, even
+        // though it is otherwise the cheapest.
+        let mut ws = ids(vec![dsig(0, 0), dsig(50_000, 0)]);
+        ws[0].free_kv_tokens = 1_024;
+        ws[0].incoming_kv_tokens = 768;
+        assert_eq!(idx(&ws, r.route(&req(512), &ws, 0.0)), 1);
+        // With 512 incoming it fits exactly.
+        ws[0].incoming_kv_tokens = 512;
+        assert_eq!(idx(&ws, r.route(&req(512), &ws, 0.0)), 0);
     }
 
     #[test]

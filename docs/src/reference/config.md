@@ -421,7 +421,7 @@ a KV-aware front end sees it, not the scheduler's admission-time lookup.
 |-------|------|---------|-------------|
 | `policy` | String | `"round_robin"` | `round_robin`, `least_loaded`, `prefix_affinity`, `kv_aware`, `kv_aware_decode` |
 | `max_load_ratio` | F64 | unset | `prefix_affinity` only: pass over the prefix holder for the least-loaded replica when its requests in system exceed `max_load_ratio ×` the pool mean (bounded-load affinity) |
-| `load_weight` | F64 | 1.0 | `kv_aware`: weight on the replica's queued prefill tokens. `kv_aware_decode`: tokens of transfer one token of KV the decoder already holds is worth (default 1, Dynamo's weighting) |
+| `load_weight` | F64 | 1.0 | `kv_aware`: weight on the replica's queued prefill tokens. `kv_aware_decode`: tokens of transfer one token of the decoder's KV load is worth (default 1) |
 
 - `round_robin` cycles through the replicas.
 - `least_loaded` picks the fewest requests in system (running + waiting),
@@ -433,11 +433,15 @@ a KV-aware front end sees it, not the scheduler's admission-time lookup.
   prefill tokens`: the prefill work the request adds plus the prefill work
   already ahead of it, in tokens. A prefill-side policy: on a decode pool
   the load term is always zero.
-- `kv_aware_decode` minimises `(context − prompt prefix resident in the
-  decoder's HBM) + load_weight × KV the decoder's sequences hold`
-  (referenced blocks plus hand-offs in flight to it): the KV the hand-off
-  must move plus the decode batch it joins, in tokens — Dynamo's KV-router
-  cost (`overlap_score_weight × prefill blocks + active decode blocks`). Decoders whose free
+- `kv_aware_decode` minimises `(context − usable prompt prefix resident
+  in the decoder's HBM) + load_weight × the decoder's KV load`: the KV the
+  hand-off must move plus the decode batch it joins. The load is the
+  blocks the decoder's sequences hold plus those claimed by hand-offs in
+  flight to it or waiting there for admission, in tokens of block
+  capacity. It is Dynamo-inspired (after its KV router's
+  `overlap_score_weight × prefill blocks + active decode blocks`), not
+  Dynamo's exact score. Decoders whose free KV, less incoming claims,
+  cannot hold the transfer suffix are passed over while any can. Decoders whose free
   KV cannot hold the incoming context are passed over while any can.
 
 The summary's `router` section (and `decode_router` on a disaggregated

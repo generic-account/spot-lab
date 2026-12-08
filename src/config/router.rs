@@ -58,7 +58,7 @@ pub enum RouterConfig {
     /// Decode-side counterpart for hand-offs: minimise `(context − prompt
     /// prefix resident in the decoder's HBM) + load_weight × KV its
     /// sequences hold`, in tokens — the KV the transfer must move plus the
-    /// decode batch it joins (Dynamo's KV-router cost). Decoders whose free KV cannot hold the
+    /// decode batch it joins (Dynamo-inspired). Decoders whose free KV cannot hold the
     /// context are passed over while any can.
     KvAwareDecode {
         #[serde(default = "default_decode_load_weight")]
@@ -76,7 +76,7 @@ fn default_load_weight() -> f64 {
 }
 
 /// One token of KV a decoder already holds weighs one token of transfer
-/// by default (Dynamo's KV router default weighting).
+/// by default.
 fn default_decode_load_weight() -> f64 {
     1.0
 }

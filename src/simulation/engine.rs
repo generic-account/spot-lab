@@ -555,6 +555,7 @@ impl WorkerPool {
                         kv_util: 0.0,
                         free_kv_tokens: mgr.total_blocks() as u64 * mgr.block_size() as u64,
                         active_kv_tokens: 0,
+                        incoming_kv_tokens: 0,
                         cached_prefix_tokens: match prefix {
                             PrefixSignal::None => None,
                             _ => Some(0),
@@ -573,6 +574,7 @@ impl WorkerPool {
                     free_kv_tokens: mgr.num_free_blocks() as u64 * mgr.block_size() as u64,
                     active_kv_tokens: (mgr.total_blocks() - mgr.num_free_blocks()) as u64
                         * mgr.block_size() as u64,
+                    incoming_kv_tokens: 0,
                     cached_prefix_tokens: shared_prefix_tokens.as_ref().map_or_else(
                         || match prefix {
                             PrefixSignal::None => None,
