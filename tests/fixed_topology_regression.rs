@@ -231,7 +231,8 @@ fn disaggregated_kv_aware_pools_are_unchanged() {
     // conv-pipe (moved): hand-offs start inside the retirement step and outputs commit at
     // retirement; under the compat shim the frontier also advances only at retirement, so the
     // KvAware router's mid-pass `queued_prefill_tokens` differs. Re-baseline at the conv-sched merge.
-    check("disagg", Engine::new(topo), (120, 3386516324001258638));
+    // Moved by kv_aware_decode weighing held KV tokens instead of running sequences.
+    check("disagg", Engine::new(topo), (120, 4913651941645713426));
 }
 
 #[test]
