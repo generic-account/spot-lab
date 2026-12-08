@@ -83,6 +83,7 @@ class RunnerOptions:
     data_root: Optional[Path] = None
     shard: Optional[tuple[int, int]] = None
     only: Optional[str] = None  # "failure_free" | "failure": run one phase only (sharded budget gate)
+    keys: Optional[frozenset] = None  # run only these planner keys (a fixed subset, like a shard)
     # spotlab-run --outputs level (outputs v1, design §6). None: the flag is not passed, so pinned old
     # binaries keep working; never part of run ids or spec_hash. Raising a finished run's level is
     # `backfill-outputs`, not a rerun (is_done ignores the level).
@@ -840,10 +841,17 @@ class Runner:
             if key in index and _stale_field(line, index[key]):
                 del index[key]
         sharded = self.o.shard is not None and self.o.shard[1] > 1
+        if self.o.keys is not None:
+            unknown = sorted(set(self.o.keys) - {l["planner_key"] for l in lines})
+            if unknown:
+                raise ValueError(f"--keys: {len(unknown)} key(s) not in the plan ({_fmt_keys(unknown)})")
+            lines = [l for l in lines if l["planner_key"] in self.o.keys]
+            sharded = True  # a fixed subset: never reduce here
         if self.o.only not in (None, "failure_free", "failure"):
             raise ValueError(f"only must be 'failure_free' or 'failure', not {self.o.only!r}")
         if sharded:
-            lines = shard_lines(lines, self.o.shard)
+            if self.o.shard is not None and self.o.shard[1] > 1:
+                lines = shard_lines(lines, self.o.shard)
             self.o.log("running a fixed shard: no budget reduction here (gate with --only and `budget`, docs/burst.md)")
         unsupported = [l for l in lines if l["status"] != "planned"]
         if unsupported:

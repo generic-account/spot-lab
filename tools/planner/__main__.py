@@ -172,6 +172,7 @@ def main(argv=None) -> int:
                                                   "else $SPOTLAB_DATA_ROOT, else --root)")
     p.add_argument("--shard", type=_shard, metavar="I/N", help="run only the deterministic partition I of N (0 <= I < N)")
     p.add_argument("--only", choices=("failure_free", "failure"), help="run one phase only (no budget reduction)")
+    p.add_argument("--keys", nargs="+", help="run only these planner keys, or @FILE (one per line; no budget reduction)")
     p.add_argument("--workers", type=int, default=3)
     p.add_argument("--mem-cap-mb", type=float, default=1500.0)
     p.add_argument("--default-rss-mb", type=float, default=600.0)
@@ -253,7 +254,7 @@ def main(argv=None) -> int:
                              mem_cap_mb=a.mem_cap_mb, default_rss_mb=a.default_rss_mb,
                              default_sec_per_sim_hour=a.default_sec_per_sim_hour, retry_errors=a.retry_errors,
                              ignore_budget=a.ignore_budget, timeout_s=a.timeout_s,
-                             root=a.root, data_root=a.data_root, shard=a.shard, only=a.only, outputs=a.outputs,
+                             root=a.root, data_root=a.data_root, shard=a.shard, only=a.only, keys=frozenset(_keys(a.keys)) if a.keys else None, outputs=a.outputs,
                              passes=a.passes)
         try:
             print(json.dumps(R.Runner(ro).run(), indent=1))

@@ -127,6 +127,25 @@ def test_sharded_runs_merge_to_the_single_runner_result(tmp_path, fake_bin):
         R.merge_runs(tmp_path / "merged4", [tmp_path / "shard0"])
 
 
+def test_run_keys_runs_exactly_the_selected_planned_lines(tmp_path, fake_bin):
+    spec = _spec(tmp_path, 1000.0)
+    P.plan(spec, P.Options(root=ROOT, data_root=tmp_path / "nodata", out=tmp_path / "plan", coverage=[],
+                           shape_paths=SHAPES))
+    planned = [l for l in R.load_plan(tmp_path / "plan") if l["status"] == "planned"]
+    pick = frozenset(l["planner_key"] for l in planned[:2])
+    _runner(tmp_path / "plan", tmp_path / "sub", fake_bin, keys=pick).run()
+    assert set(R.read_index(tmp_path / "sub")) == pick
+    with pytest.raises(ValueError, match="not in the plan"):
+        _runner(tmp_path / "plan", tmp_path / "bad", fake_bin, keys=frozenset({"nope"})).run()
+    keyfile = tmp_path / "keys.txt"
+    keyfile.write_text("\n".join(sorted(pick)) + "\n")
+    r = subprocess.run([sys.executable, "-m", "tools.planner", "run", str(tmp_path / "plan"), "--runs",
+                        str(tmp_path / "cli"), "--bin", str(fake_bin), "--keys", f"@{keyfile}"],
+                       cwd=ROOT, capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert set(R.read_index(tmp_path / "cli")) == pick
+
+
 def test_cli_run_shard_and_merge(tmp_path, fake_bin):
     spec = _spec(tmp_path, 1000.0)
     P.plan(spec, P.Options(root=ROOT, data_root=tmp_path / "nodata", out=tmp_path / "plan", coverage=[],
