@@ -102,7 +102,11 @@ Group by candidate, load, arm and hazard before pooling replicates. Committed ou
 GPU-second and median per-user token/s are the headline throughput and speed measures.
 Join cost over the same measurement window and report TTFT, completion or SLO attainment and
 dollars per committed token. Cost per token is undefined at zero committed output. A point with
-no completed requests has no per-user speed estimate. For comparisons with Epoch or InferenceMAX,
+no completed requests has no per-user speed estimate. `frontier_points` also returns the window cost (`cost_usd`), `usd_per_mtok`, `usd_per_request`
+and TTFT / TPOT quantiles. `python -m analysis.frontier_charts RESULTS --out FIGS` draws the
+standard chart set (throughput and cost envelopes per arm, SLO-budget and phase views, eviction
+penalty, anatomy, cost breakdown, latency CDFs, winning shapes) and writes tidy CSVs; its module
+docstring defines every metric. For comparisons with Epoch or InferenceMAX,
 align the model, precision, workload, latency statistic and GPU denominator, and show the
 simulator's failure-free curve alongside its matched eviction-shifted curve. Differences in
 workload construction or measurement should accompany any external numbers.

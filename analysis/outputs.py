@@ -67,6 +67,7 @@ import io
 import json
 import math
 import warnings
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -190,11 +191,40 @@ def _sibling_key(planner_key: str, sib_candidate: str) -> str:
     return f"{planner_key}+rebill:{sib_candidate}"
 
 
+_CATALOG_CACHE: Optional[dict] = None
+
+
+@contextmanager
+def cached_catalog():
+    """Within the block, each (runs dir, plan dir) is catalogued once and reused by every loader
+    call (`runs_table`, `load_requests`, `load_timeseries`, ...). For batch readers of a stable
+    runs dir; outside the block every call re-reads the run dirs, as before."""
+    global _CATALOG_CACHE
+    prev = _CATALOG_CACHE
+    if prev is None:
+        _CATALOG_CACHE = {}
+    try:
+        yield
+    finally:
+        _CATALOG_CACHE = prev
+
+
 def _catalog(runs_dir, plan_dir=None) -> Tuple[List[_Run], set, Dict[str, List[_Run]]]:
     """(real runs, every planner key of the index incl. siblings, planner_key -> units with data).
-    The level is always read from each run's outputs.json (never from the index or a cache:
-    backfill-outputs rewrites outputs.json and leaves index.jsonl alone)."""
+    The level is always read from each run's outputs.json (never from the index or a persistent
+    cache: backfill-outputs rewrites outputs.json and leaves index.jsonl alone); `cached_catalog`
+    memoises it for the duration of one batch read only."""
     runs_dir = Path(runs_dir).resolve()
+    if _CATALOG_CACHE is not None:
+        pk = [plan_dir] if isinstance(plan_dir, (str, Path)) else list(plan_dir or [])
+        ck = (str(runs_dir), tuple(str(Path(x).resolve()) for x in pk))
+        if ck not in _CATALOG_CACHE:
+            _CATALOG_CACHE[ck] = _catalog_uncached(runs_dir, plan_dir)
+        return _CATALOG_CACHE[ck]
+    return _catalog_uncached(runs_dir, plan_dir)
+
+
+def _catalog_uncached(runs_dir: Path, plan_dir=None) -> Tuple[List[_Run], set, Dict[str, List[_Run]]]:
     real: Dict[str, _Run] = {}
     known: set = set()
     by_key: Dict[str, List[_Run]] = {}
@@ -281,7 +311,7 @@ def runs_table(runs_dir, plan_dir=None, *, summary: bool = True) -> pd.DataFrame
     outputs.json), ``workload_form, roles, slo_names, dt_fleet_s, dt_role_s, dt_replica_s,
     files, spotlab, backfilled_from``; the candidate columns of ``run.toml``; with ``summary``,
     the ledger's scalar summary columns (``t_warm_s, t_end_s, bill_*, cost, n_counted, q__<L>``…)
-    and ``gpus`` (Σ replicas × TP × PP over roles). ff_rebill siblings are expanded (``run_id`` null,
+    and ``gpus`` (billed GPUs incl. standby instances, `_gpus_of`). ff_rebill siblings are expanded (``run_id`` null,
     ``source_run_id`` = the representative, bills re-priced as in the ledger,
     ``rebill_factors`` = JSON {role: [active, standby]})."""
     from . import ledger as L
@@ -312,7 +342,7 @@ def runs_table(runs_dir, plan_dir=None, *, summary: bool = True) -> pd.DataFrame
             cfg = _read_toml(d / "run.toml") or {}
             if cfg.get("candidate"):
                 row.update(L.candidate_columns(cfg["candidate"], cfg.get("roles") or {}))
-                row["gpus"] = _gpus_of(cfg["candidate"])
+                row["gpus"] = _gpus_of(cfg["candidate"], _instance_gpus(d))
             if summary:
                 s = _read_json(d / "summary.json")
                 if s:
@@ -341,7 +371,7 @@ def runs_table(runs_dir, plan_dir=None, *, summary: bool = True) -> pd.DataFrame
             r["run_id"] = None
             r["source_run_id"] = row["source_run_id"] if row.get("status") == "ok" else None
             r["candidate_key"] = s["candidate_key"]
-            r["gpus"] = _gpus_of(s["table"])
+            r["gpus"] = _gpus_of(s["table"], _instance_gpus(Path(row["run_dir"])))
             if row.get("status") == "ok":
                 from .ff_rebill import rebill_factors
 
@@ -358,14 +388,43 @@ _CAND_PREFIXES = ("aggregated_", "prefill_", "decode_", "policy", "pd_ratio", "r
                   "scheduler_profile")
 
 
-def _gpus_of(cand: dict) -> Optional[int]:
-    """Σ over roles of replicas × TP × PP (GPUs per replica = TP × PP)."""
+def _gpus_of(cand: dict, instance_gpus: Optional[Dict[str, int]] = None) -> Optional[int]:
+    """Billed GPUs: Σ over roles of the active and standby instances × GPUs per instance.
+
+    Active instances are ⌈replicas / (GPUs per instance // TP)⌉ for single-instance replicas and
+    replicas × PP for PP groups; standby counts are physical instances (``standby``, or the
+    ``standby`` slots of ``market_mix``). ``instance_gpus`` maps instance type → GPUs per instance
+    (the run's provider, `_instance_gpus`); for a type it does not know, a role counts
+    replicas × TP × PP and its standby instances as TP × PP GPUs each (one replica's GPUs)."""
+    from tools.planner.layout import MarketCounts
+
     n = 0
     for r in S.ROLES:
         rc = cand.get(r)
-        if rc and "replicas" in rc:
-            n += int(rc["replicas"]) * int(rc.get("tp", 1) or 1) * int(rc.get("pp", 1) or 1)
+        if not rc or "replicas" not in rc:
+            continue
+        reps, tp, pp = int(rc["replicas"]), int(rc.get("tp", 1) or 1), int(rc.get("pp", 1) or 1)
+        standby = MarketCounts.from_mix(rc["market_mix"]).total("standby") if rc.get("market_mix") \
+            else int(rc.get("standby", 0) or 0)
+        g = (instance_gpus or {}).get(rc.get("instance_type"))
+        if g:
+            active = reps * pp if pp > 1 else math.ceil(reps / max(g // tp, 1))
+            n += (active + standby) * g
+        else:
+            n += (reps + standby) * tp * pp
     return n or None
+
+
+def _instance_gpus(run_dir: Path) -> Dict[str, int]:
+    """Instance type → GPUs per instance from the run's ``provider.toml`` (else the provider file
+    ``run.toml`` names); empty when neither is readable."""
+    d = Path(run_dir)
+    prov = _read_toml(d / "provider.toml")
+    if prov is None:
+        cfg = _read_toml(d / "run.toml") or {}
+        prov = _read_toml(Path(cfg["provider"])) if isinstance(cfg.get("provider"), str) else None
+    return {it["name"]: int(it["gpus"]) for it in (prov or {}).get("instance_type") or []
+            if "name" in it and "gpus" in it}
 
 
 def _outputs_columns(o: Optional[dict], d: Path) -> dict:
@@ -967,7 +1026,8 @@ def slo_attainment(req: pd.DataFrame, L: str, by=None, counted_only: bool = True
     r = req[req["counted"].astype(bool)] if counted_only else req
     keys = [r[k] if isinstance(k, str) else k.loc[r.index] for k in by]
     m = r[f"slo_fail_{L}"]
-    cat = m.map(lambda x: "unknown" if pd.isna(x) else S.slo_category(int(x))).rename("cat")
+    lut = {v: S.slo_category(int(v)) for v in pd.unique(m.dropna())}  # few codes, many rows
+    cat = m.map(lut).fillna("unknown").rename("cat")
     g = cat.groupby(keys, observed=True, dropna=False)
     out = g.value_counts().unstack(fill_value=0)
     for c in S.SLO_FAIL_CATEGORIES:
@@ -1048,6 +1108,13 @@ def frontier_points(req: pd.DataFrame, ts_fleet: pd.DataFrame, gpus, by: Optiona
       (attributed to the release window, so tails past t_end count).
     * ``scheduled_tok_s_per_gpu`` (with ``ts_role``): Σ in-window ``ts_role.output_tokens`` over all
       roles: scheduled work including passes later rolled back by kills.
+    * Latency (counted requests): ``n_counted``, ``n_completed``, ``completion`` = n_completed /
+      n_counted; ``ttft_p50_s``, ``ttft_p90_s`` over completed requests; ``tpot_p50_s``,
+      ``tpot_p90_s`` over completed requests with a TPOT (≥ 2 output tokens).
+    * Cost (with ``ts_role``): ``cost_usd`` = Σ in-window ``ts_role.cost_total_usd`` + Σ in-window
+      ``ts_fleet.transfer_usd`` (the window's share of ``bill.total``, `cost_by`);
+      ``usd_per_mtok`` = cost_usd / committed_tokens × 1e6 (NaN at zero committed output);
+      ``usd_per_request`` = cost_usd / n_completed (NaN with no completed request).
 
     Windows and GPU-seconds are computed per run and summed, so groups spanning several runs
     (``by=["candidate_key"]`` over reps) are averages, not inflated. ``gpus``: a number, a
@@ -1067,6 +1134,8 @@ def frontier_points(req: pd.DataFrame, ts_fleet: pd.DataFrame, gpus, by: Optiona
     if ts_role is not None:
         w = ts_role[ts_role["in_window"].astype(bool)]
         U["scheduled_tokens"] = _groupby(w, unit)["output_tokens"].sum().astype("float64")
+        tr = _groupby(fl, unit)["transfer_usd"].sum().astype("float64") if "transfer_usd" in fl else 0.0
+        U["cost_usd"] = _groupby(w, unit)["cost_total_usd"].sum().astype("float64").add(tr, fill_value=0.0)
     if isinstance(gpus, str):
         U["gpus"] = _groupby(req, unit)[gpus].first().astype("float64")
     elif isinstance(gpus, (int, float)):
@@ -1082,7 +1151,8 @@ def frontier_points(req: pd.DataFrame, ts_fleet: pd.DataFrame, gpus, by: Optiona
     if extra:
         U = U.join(_groupby(req, unit)[extra].first())
     U = U.reset_index()
-    sums = ["window_s", "gpu_s", "committed_tokens", "delivered_tokens"] + (["scheduled_tokens"] if ts_role is not None else [])
+    sums = ["window_s", "gpu_s", "committed_tokens", "delivered_tokens"] + \
+        (["scheduled_tokens", "cost_usd"] if ts_role is not None else [])
     G = _groupby(U, by)
     out = G[sums].sum(min_count=1)
     out.insert(0, "n_runs", G.size())
@@ -1090,10 +1160,22 @@ def frontier_points(req: pd.DataFrame, ts_fleet: pd.DataFrame, gpus, by: Optiona
     sp = (1.0 / done["tpot_s"].astype("float64")).groupby([done[k] for k in by], dropna=False)
     out = out.join(pd.DataFrame({"n": sp.size(), "user_tok_s_p50": sp.median(), "user_tok_s_mean": sp.mean()}),
                    how="left")
+    comp = r[r["status"] == "completed"]
+    kc = [comp[k] for k in by]
+    ttft = comp["ttft_s"].astype("float64").groupby(kc, dropna=False)
+    tpot = done["tpot_s"].astype("float64").groupby([done[k] for k in by], dropna=False)
+    lat = pd.DataFrame({"n_counted": _groupby(r, by).size(), "n_completed": comp.groupby(kc, dropna=False).size(),
+                        "ttft_p50_s": ttft.quantile(0.5), "ttft_p90_s": ttft.quantile(0.9),
+                        "tpot_p50_s": tpot.quantile(0.5), "tpot_p90_s": tpot.quantile(0.9)})
+    out = out.join(lat, how="left")
+    out[["n_counted", "n_completed"]] = out[["n_counted", "n_completed"]].fillna(0).astype("int64")
+    out["completion"] = out["n_completed"] / out["n_counted"].where(out["n_counted"] > 0)
     out["tok_s_per_gpu"] = out["committed_tokens"] / out["gpu_s"]
     out["delivered_tok_s_per_gpu"] = out["delivered_tokens"] / out["gpu_s"]
     if ts_role is not None:
         out["scheduled_tok_s_per_gpu"] = out["scheduled_tokens"] / out["gpu_s"]
+        out["usd_per_mtok"] = out["cost_usd"] / out["committed_tokens"].where(out["committed_tokens"] > 0) * 1e6
+        out["usd_per_request"] = out["cost_usd"] / out["n_completed"].where(out["n_completed"] > 0)
     return out.reset_index()
 
 
