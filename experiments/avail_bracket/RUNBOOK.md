@@ -9,7 +9,7 @@ Keep the same checkout and generated plans through collection and analysis.
 ```bash
 PY=.venvs/tools/bin/python
 P=burst_plans/avail-bracket
-R=results/avail-bracket
+R=data/runs/avail-bracket   # results moved here 2026-12-08 (gitignored)
 DATA_CHECKOUT=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
 STAGE=$(mktemp -d /tmp/spotlab-availability-inputs.XXXXXX)
 
