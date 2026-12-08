@@ -332,3 +332,107 @@ def test_discover_match(tmp_path):
     finally:
         FC.DIR_MATCH[0] = ""
     assert len(FC.discover(tmp_path)[0]) == 3
+
+
+# ------------------------------------------------------------------ charts 13-16 (shapes vs speed)
+def _tiny():
+    """Hand-built pooled configs + budget attainment: shapes X (cheap, p5 TP8 PP2 ×2) and Y (dear,
+    g6e TP4 ×4). spot-ff holds X under two policies (exact tie; only ``x`` runs with evictions);
+    at h = 9.8, X attains 0.5 (misses) and Y 0.99, under policies ``restart`` (x, y) and ``other`` (x2b)."""
+    sp = FC.SPEED_GRID[:3]
+    rows, q = [], []
+
+    def add(arm, ck, shape, cost, qv, pol="restart", kills=0.0, speed=20.0):
+        it, tp, pp, reps = shape
+        d = {"arm": arm, "candidate_key": ck, "load": 1.0, "usd_per_mtok_norefund": cost, "usd_per_mtok": cost,
+             "usd_per_mtok_norefund_lo": cost, "usd_per_mtok_norefund_hi": cost, "n_reps": 1,
+             "fleet": "on-demand" if arm == "on-demand" else "spot", "aggregated_instance_type": it,
+             "aggregated_tp": tp, "aggregated_pp": pp, "aggregated_replicas": reps,
+             "aggregated_spot_fraction": 0.0 if arm == "on-demand" else 1.0, "policy": pol,
+             "policy_label": pol, "kills": kills, FC.X: speed, "completion": 1.0, "q_interactive": qv}
+        d["shape"] = FC.shape_label(pd.Series(d))
+        rows.append(d)
+        q.extend({"arm": arm, "candidate_key": ck, "load": 1.0, "speed": s, "q": qv} for s in sp)
+    X_, Y_ = ("p5.48xlarge", 8, 2, 2), ("g6e.12xlarge", 4, 1, 4)
+    add("on-demand", "xo", X_, 10.0, 0.99)
+    add("on-demand", "yo", Y_, 20.0, 0.99)
+    add("spot-ff", "x2", X_, 4.0, 0.99, pol="other")  # tie, never run with evictions: not the naive pick
+    add("spot-ff", "x", X_, 4.0, 0.99)
+    add("spot-ff", "y", Y_, 8.0, 0.99)
+    add("spot-ff", "x2b", X_, 4.5, 0.99, pol="other")
+    add("spot-h9.8", "x", X_, 4.4, 0.5, kills=3.0, speed=10.0)
+    add("spot-h9.8", "y", Y_, 8.8, 0.99, kills=1.0, speed=19.0)
+    add("spot-h9.8", "x2b", X_, 4.6, 0.97, pol="other", kills=2.0, speed=18.0)
+    return pd.DataFrame(rows), pd.DataFrame(q), sp
+
+
+def test_shape_parts():
+    r = pd.Series({"aggregated_instance_type": "g6e.24xlarge", "aggregated_tp": 8, "aggregated_pp": 3,
+                   "aggregated_replicas": 2, "aggregated_spot_fraction": 0.5})
+    p = FC.shape_parts(r, {"g6e.24xlarge": 4})
+    assert p["label"] == "TP8 PP3 ×2" and p["types"] == "g6e.24xl" and p["mixed"]
+    assert p["aggregated_gpus_per_replica"] == 24 and p["aggregated_nodes_per_replica"] == 6
+    assert p["aggregated_n_replicas"] == 2
+    pd_ = pd.Series({"prefill_instance_type": "p5.48xlarge", "prefill_tp": 4, "prefill_replicas": 1,
+                     "decode_instance_type": "g6e.48xlarge", "decode_tp": 8, "decode_replicas": 2})
+    q = FC.shape_parts(pd_, {})
+    assert q["label"] == "P TP4 ×1 / D TP8 ×2" and q["types"] == "P p5.48xl / D g6e.48xl"
+
+
+def test_winners_and_agreement():
+    C, QB, sp = _tiny()
+    W = FC.winners(C, QB, 0.95, "usd_per_mtok_norefund")
+    w = W.set_index(["arm", "speed"])
+    assert (w.loc["on-demand", "label"] == "TP8 PP2 ×2").all() and (w.loc["spot-ff", "label"] == "TP8 PP2 ×2").all()
+    # at h = 9.8 x misses (q 0.5): the cheapest meeting config is x2b (same shape, other policy)
+    assert (w.loc["spot-h9.8", "candidate_key"] == "x2b").all()
+    a = FC.shape_agreement(W, "spot-ff", "on-demand")
+    assert a == {"n": 3, "same_shape": 3, "same_config": 3, "differ_speeds": []}
+
+
+def test_naive_regret():
+    C, QB, sp = _tiny()
+    N = FC.naive_picks(C, QB, 0.95, "usd_per_mtok_norefund")
+    assert list(N["candidate_key"]) == ["x"] * 3  # the tie goes to the candidate run with evictions
+    T = FC.naive_regret(C, QB, 0.95, "usd_per_mtok_norefund")
+    assert len(T) == 3 and set(T["arm"]) == {"spot-h9.8"}
+    r = T.iloc[0]
+    assert r["match"] == "same candidate" and r["naive_q_ev"] == 0.5 and not r["naive_meets_ev"]
+    assert r["d_q_pts"] == pytest.approx(-49.0)
+    assert r["aware_candidate_key"] == "x2b" and r["same_shape"] and not r["same_pick"]
+    assert r["aware_vs_naive_predicted_pct"] == pytest.approx(100 * (4.6 / 4.0 - 1))
+    assert r["naive_ev_vs_aware_pct"] == pytest.approx(100 * (4.4 / 4.6 - 1))
+    S = FC.regret_summary(T)["spot-h9.8"]
+    assert S["naive_misses"] == 3 and S["naive_miss_share"] == 1.0 and S["aware_infeasible"] == 0
+    # a naive candidate missing from the eviction arm is matched by shape and load
+    C2 = C[~((C.arm == "spot-h9.8") & (C.candidate_key == "x"))]
+    T2 = FC.naive_regret(C2, QB[~((QB.arm == "spot-h9.8") & (QB.candidate_key == "x"))], 0.95, "usd_per_mtok_norefund")
+    assert T2.iloc[0]["match"] == "same shape, other" and T2.iloc[0]["naive_meets_ev"]
+
+
+def test_policy_table():
+    C, QB, sp = _tiny()
+    B, Fr = FC.policy_table(C, QB, 0.95, "usd_per_mtok_norefund", 9.8, "interactive")
+    assert set(B["policy"]) == {"restart", "other"}
+    assert set(B[B.policy == "restart"]["candidate_key"]) == {"y"}  # x misses under restart
+    f = Fr[Fr.policy == "restart"].set_index("candidate_key")
+    assert f.loc["x", "q_interactive"] == 0.5 and f.loc["x", "speed_ratio"] == pytest.approx(0.5)
+    assert FC.policy_name("overprovision_fallback") == "SpotHedge-style (single zone)"
+
+
+def test_shape_charts_end_to_end(results, tmp_path):
+    out = tmp_path / "figs"
+    assert FC.main([str(results), "--out", str(out), "--quiet", "--caveat", "seed 1 only"]) == 0
+    for n in ("13_shape_strip", "14_shape_size", "15_naive_regret"):
+        assert (out / f"{n}.png").stat().st_size > 0 and (out / f"{n}.csv").is_file()
+    Fd = json.loads((out / "findings.json").read_text())
+    sc = Fd["shape_charts"]
+    assert sc["cost_metric"] == "usd_per_mtok_norefund"
+    assert sc["shape_strip"]["agreement"]["spot-ff_vs_on-demand"]["n"] > 0
+    T = pd.read_csv(out / "15_naive_regret.csv")
+    assert set(T["arm"]) <= {"spot-h2.3", "spot-h9.8", "spot-h19"} and len(T)
+    # re-render only 13-16 from the cached CSVs into another dir: same tables
+    out2 = tmp_path / "figs2"
+    assert FC.main([str(out), "--shape-charts-only", "--out", str(out2)]) == 0
+    pd.testing.assert_frame_equal(pd.read_csv(out2 / "15_naive_regret.csv"), T)
+    assert "shape_charts" in json.loads((out2 / "findings.json").read_text())

@@ -5,6 +5,7 @@ CLI::
     python -m analysis.frontier_charts RESULTS_DIR [RESULTS_DIR ...] --out FIG_DIR
         [--slo interactive] [--q-min 0.95] [--headline-hazard 9.8]
         [--compare-fitted FIG_DIR_OR_points_pooled.csv] [--fitted-h AZ=h ...]
+    python -m analysis.frontier_charts FIG_DIR [FIG_DIR ...] --shape-charts-only [--out DIR]
 
 ``RESULTS_DIR`` holds one model's frontier sweep: any number of runs dirs (a dir with
 ``index.jsonl``; shards are merged, a planner key keeps its first ok run) and the plan dir(s)
@@ -815,13 +816,14 @@ def _log_axis(ax, axis="x"):
     ST.plain_log(ax, axis)
 
 
-def _arm_legend(fig, arms: Sequence[str], extra: Sequence = ()) -> float:
+def _arm_legend(fig, arms: Sequence[str], extra: Sequence = (), solid: bool = False) -> float:
     """Arm legend as a row under the subtitle (never over data); returns the plot area's top."""
     h = fig.get_figheight()
     if not arms:
         return 1 - (0.55 + _HDR_PAD[0]) / h
-    hs = [Line2D([], [], color=arm_style(a)["color"], marker=arm_style(a)["marker"], ls=arm_style(a)["ls"],
-                 mfc=arm_style(a)["mfc"], lw=1.4, ms=4.5, label=arm_label(a)) for a in arms] + list(extra)
+    hs = [Line2D([], [], color=arm_style(a)["color"], marker=None if solid else arm_style(a)["marker"],
+                 ls="-" if solid else arm_style(a)["ls"], mfc=arm_style(a)["mfc"], lw=2.4 if solid else 1.4, ms=4.5,
+                 label=arm_label(a)) for a in arms] + list(extra)
     ncol = min(len(hs), 3)
     rows = math.ceil(len(hs) / ncol)
     fig.legend(handles=hs, loc="upper left", bbox_to_anchor=(0.005, 1 - (0.46 + _HDR_PAD[0]) / h), ncol=ncol, frameon=False,
@@ -1460,6 +1462,636 @@ def chart_replay(ctx: Ctx, C: pd.DataFrame, fitted: Optional[pd.DataFrame], slo:
             "medians": M.to_dict("records")}
 
 
+# ------------------------------------------------------------------------------ shapes vs speed (13-16)
+SHAPE_YCOL = ["usd_per_mtok_norefund"]  # charts 13-16 rank by this ($/Mtok, refund off; --refund-on: usd_per_mtok)
+REPLICA_UNIT = ["auto"]  # chart 14: "gpus" (TP × PP), "nodes" (PP × instances per stage), "auto"
+POLICY_LABELS = {"overprovision_fallback": "SpotHedge-style (single zone)"}
+POLICY_SLOTS = (5, 6, 7, 2, 4)  # chart 16 policy colours (its one arm is drawn as policies, not arms)
+OTHER_TYPE = "#c9c9c9"  # chart 13: instance types beyond the 8 palette slots
+NO_FIT = "#f4f4f4"
+_PROVIDER = Path(__file__).resolve().parents[1] / "providers" / "aws.toml"
+
+
+def _instance_gpus_table() -> dict:
+    try:
+        from tools.common.run_files import read_toml
+        prov = read_toml(_PROVIDER) or {}
+    except Exception:  # noqa: BLE001  (a missing provider file only loses the node count)
+        return {}
+    return {it["name"]: int(it["gpus"]) for it in prov.get("instance_type") or [] if "name" in it and "gpus" in it}
+
+
+def _int(v, d: int = 1) -> int:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return d
+    return int(f) if np.isfinite(f) and f > 0 else d
+
+
+def shape_parts(row: pd.Series, inst_gpus: Optional[dict] = None) -> dict:
+    """The parts of a config's shape that charts 13-14 show, per role present: instance type,
+    a compact parallelism label (``TP8 PP3 ×2``; P/D ``P TP4 ×2 / D TP8 ×1``), GPUs per replica
+    (TP × PP), nodes per replica (PP × ⌈TP / GPUs per instance⌉: the planner places one instance
+    per PP stage) and replicas. ``types`` / ``label`` join the roles; ``mixed`` = some spot
+    fraction strictly between 0 and 1."""
+    inst_gpus = inst_gpus or {}
+    roles = [r for r in ROLES if isinstance(row.get(f"{r}_instance_type"), str)]
+    out: dict = {"roles": roles, "mixed": False}
+    types, labels = [], []
+    for r in roles:
+        it = row[f"{r}_instance_type"]
+        tp, pp, ep, reps = (_int(row.get(f"{r}_{k}")) for k in ("tp", "pp", "ep", "replicas"))
+        reps = _int(row.get(f"{r}_replicas"), 0)
+        g = inst_gpus.get(it)
+        per_stage = max(1, math.ceil(tp / g)) if g else 1
+        lab = f"TP{tp}" + (f" PP{pp}" if pp > 1 else "") + (f" EP{ep}" if ep > 1 else "") + f" ×{reps}"
+        sf = row.get(f"{r}_spot_fraction")
+        if sf is not None and pd.notna(sf) and 0 < float(sf) < 1:
+            out["mixed"] = True
+        pre = "" if r == "aggregated" else r[0].upper() + " "
+        types.append(pre + it.replace(".48xlarge", ".48xl").replace("xlarge", "xl"))
+        labels.append(pre + lab)
+        out[f"{r}_gpus_per_replica"] = tp * pp
+        out[f"{r}_nodes_per_replica"] = pp * per_stage
+        out[f"{r}_n_replicas"] = reps
+    out["types"] = " / ".join(types) if types else "?"
+    out["label"] = " / ".join(labels) if labels else "?"
+    return out
+
+
+def winners(C: pd.DataFrame, QB: pd.DataFrame, q_min: float, ycol: str) -> pd.DataFrame:
+    """Per (arm, speed): the cheapest config by ``ycol`` meeting the budget at q ≥ q_min (the
+    chart 04a / 05 rule, `cheapest_by_budget`) with its shape parts (`shape_parts`), policy and
+    attainment. Replay arms are left out."""
+    W = cheapest_by_budget(C[~C["arm"].astype(str).str.startswith("replay-")], QB, q_min, ycol)
+    if not len(W):
+        return W
+    W = W.rename(columns={"q": "q_budget"})
+    desc = [c for c in C.columns if c.startswith(ROLES) or c in ("policy", "policy_label", "gpus")]
+    W = W.merge(C[CONFIG + [c for c in desc if c not in W]], on=CONFIG, how="left")
+    ig = _instance_gpus_table()
+    parts = pd.DataFrame([shape_parts(r, ig) for _, r in W.iterrows()], index=W.index)
+    return pd.concat([W, parts.drop(columns=["roles"])], axis=1)
+
+
+def _speed_edges(speeds=SPEED_GRID) -> np.ndarray:
+    s = np.asarray(speeds, float)
+    mid = np.sqrt(s[:-1] * s[1:])
+    return np.concatenate([[s[0] ** 2 / mid[0]], mid, [s[-1] ** 2 / mid[-1]]])
+
+
+def _speed_axis(ax, speeds=SPEED_GRID) -> None:
+    from matplotlib.ticker import FixedLocator, NullFormatter, NullLocator
+    e = _speed_edges(speeds)
+    ax.set_xscale("log")
+    ax.set_xlim(e[0], e[-1])
+    ticks = [t for t in (2, 5, 10, 20, 50, 100, 200, 500) if e[0] <= t <= e[-1]]
+    ax.xaxis.set_major_locator(FixedLocator(ticks))
+    ax.set_xticklabels([f"{t:g}" for t in ticks])
+    ax.xaxis.set_minor_locator(NullLocator())
+    ax.xaxis.set_minor_formatter(NullFormatter())
+
+
+def _strip_arms(arms: Iterable[str]) -> List[str]:
+    return [a for a in arm_order(arms) if not a.startswith("replay-")]
+
+
+def _segments(w: pd.DataFrame) -> List[dict]:
+    """Runs of consecutive grid speeds won by the same (instance types, label)."""
+    by = w.set_index("speed")
+    segs: List[dict] = []
+    for i, s in enumerate(SPEED_GRID):
+        key = (by.at[s, "types"], by.at[s, "label"]) if s in by.index else None
+        if segs and segs[-1]["key"] == key and segs[-1]["i1"] == i - 1:
+            segs[-1]["i1"] = i
+        else:
+            segs.append({"key": key, "i0": i, "i1": i,
+                         "mixed": bool(by.at[s, "mixed"]) if key else False})
+    return [g for g in segs if g["key"] is not None]
+
+
+def shape_agreement(W: pd.DataFrame, a: str, b: str) -> dict:
+    """Budgets where both arms have a winner, and how many pick the same instance type(s) and
+    parallelism × replicas (``same_shape``), also at the same load (``same_config``)."""
+    x = W[W["arm"] == a].set_index("speed")
+    y = W[W["arm"] == b].set_index("speed")
+    both = x.index.intersection(y.index)
+    if not len(both):
+        return {"n": 0, "same_shape": 0, "same_config": 0, "differ_speeds": []}
+    xs, ys = x.loc[both], y.loc[both]
+    same = (xs["types"] == ys["types"]) & (xs["label"] == ys["label"])
+    samec = same & np.isclose(xs["load"].astype(float), ys["load"].astype(float))
+    return {"n": int(len(both)), "same_shape": int(same.sum()), "same_config": int(samec.sum()),
+            "differ_speeds": [float(s) for s in both[~same.to_numpy()]]}
+
+
+def _footer(fig, text: str, width: int = 150) -> float:
+    lines = textwrap.wrap(text, width)
+    fig.text(0.01, 0.008, "\n".join(lines), ha="left", va="bottom", fontsize=6.7, color=INK2, linespacing=1.3)
+    return (0.16 * len(lines) + 0.06) / fig.get_figheight()
+
+
+def chart_shape_strip(ctx: Ctx, W: pd.DataFrame, ycol: str) -> dict:
+    """Chart 13: per arm row and grid speed, the winning config's instance type (colour) and
+    parallelism × replicas (label where it fits)."""
+    from matplotlib.patches import Patch, Rectangle
+    arms = _strip_arms(W["arm"].unique()) if len(W) else []
+    counts = W["types"].value_counts() if len(W) else pd.Series(dtype=int)
+    types = sorted(counts.index, key=lambda t: (-counts[t], t))
+    pal = {t: SLOTS[i] for i, t in enumerate(sorted(types[:8]))}
+    if len(types) > 8:
+        pal.update({t: OTHER_TYPE for t in types[8:]})
+    row_h = 0.8
+    fig = plt.figure(figsize=(7.6, 1.95 + row_h * max(len(arms), 1)))
+    ax = fig.add_subplot(111)
+    edges = _speed_edges()
+    stats: dict = {}
+    for i, a in enumerate(arms):
+        y0 = len(arms) - 1 - i
+        ax.add_patch(Rectangle((edges[0], y0 + 0.06), edges[-1] - edges[0], 0.88, color=NO_FIT, lw=0, zorder=0))
+        for g in _segments(W[W["arm"] == a]):
+            x0, x1 = edges[g["i0"]], edges[g["i1"] + 1]
+            ax.add_patch(Rectangle((x0, y0 + 0.06), x1 - x0, 0.88, facecolor=pal.get(g["key"][0], OTHER_TYPE),
+                                   alpha=0.62, edgecolor="white", lw=1.6, zorder=1))
+            g.update(arm=a, y0=y0, x0=x0, x1=x1)
+            stats.setdefault("segs", []).append(g)
+    ax.set_ylim(0, max(len(arms), 1))
+    _speed_axis(ax)
+    ax.set_yticks(np.arange(len(arms)) + 0.5)
+    ax.set_yticklabels([arm_label(a).replace("Spot, h = ", "Spot, h = ") for a in reversed(arms)])
+    ax.tick_params(axis="y", length=0)
+    ax.grid(False)
+    for s in ("top", "right", "left"):
+        ax.spines[s].set_visible(False)
+    ax.set_xlabel("Required per-user speed (tok/s) = 1 / TPOT budget")
+    hs = [Patch(facecolor=pal[t], alpha=0.62, label=t) for t in sorted(t for t in pal if pal[t] != OTHER_TYPE)]
+    if any(c == OTHER_TYPE for c in pal.values()):
+        hs.append(Patch(facecolor=OTHER_TYPE, label="other types"))
+    hs.append(Patch(facecolor=NO_FIT, label="no config meets it"))
+    # agreement lines: spot-ff vs on-demand, each eviction arm vs spot-ff
+    notes, agree = [], {}
+    if "on-demand" in arms and "spot-ff" in arms:
+        agree["spot-ff_vs_on-demand"] = s0 = shape_agreement(W, "spot-ff", "on-demand")
+        notes.append(f"No evictions vs on-demand: same shape at {s0['same_shape']}/{s0['n']} budgets")
+    for a in arms:
+        if a.startswith("spot-h") and "spot-ff" in arms:
+            agree[f"{a}_vs_spot-ff"] = s1 = shape_agreement(W, a, "spot-ff")
+            notes.append(f"h = {_hfmt(arm_hazard(a))} vs no evictions: {s1['same_shape']}/{s1['n']}")
+    mixed = any(g["mixed"] for g in stats.get("segs", []))
+    foot = ("; ".join(notes)
+            + ". Same shape = same instance type(s), parallelism and replica count (load may differ)."
+            + (" * = mixed spot/on-demand fleet." if mixed else ""))
+    fh = _footer(fig, foot, 160)
+    ctx.title(fig, "Winning shape at each per-user speed budget",
+              f"cheapest config meeting {ctx.slo} TTFT + the TPOT budget at q ≥ {ctx.q_min:g}, by "
+              f"{'$/Mtok, refund off' if ycol.endswith('norefund') else '$/Mtok'}; colour = instance type")
+    top = ctx.top(fig)
+    ncol = min(len(hs), 5)
+    fig.legend(handles=hs, loc="upper left", bbox_to_anchor=(0.005, top + 0.005), ncol=ncol, frameon=False,
+               fontsize=7, handlelength=1.4, columnspacing=1.2)
+    top -= (0.2 * math.ceil(len(hs) / ncol) + 0.05) / fig.get_figheight()
+    fig.tight_layout(rect=(0, fh + 0.02, 1, top))
+    # labels where they fit: horizontal, else vertical, else none (the CSV has every cell)
+    fig.canvas.draw()
+    rend = fig.canvas.get_renderer()
+    to_px = ax.transData.transform
+    for g in stats.get("segs", []):
+        txt = g["key"][1] + ("*" if g["mixed"] else "")
+        xm = math.sqrt(g["x0"] * g["x1"])
+        (px0, py0), (px1, py1) = to_px((g["x0"], g["y0"] + 0.06)), to_px((g["x1"], g["y0"] + 0.94))
+        w, h = px1 - px0, py1 - py0
+        two = txt.replace(" ×", "\n×", 1).replace(" / ", "\n", 1) if (" ×" in txt or " / " in txt) else txt
+        for lab_, rot in ((txt, 0), (two, 0), (txt, 90)):
+            t = ax.text(xm, g["y0"] + 0.5, lab_, ha="center", va="center", fontsize=6, color=INK, rotation=rot,
+                        zorder=3, linespacing=1.1)
+            bb = t.get_window_extent(rend)
+            if bb.width <= w - 3 and bb.height <= h - 3:
+                break
+            t.remove()
+    ctx.written += ST.save(fig, ctx.out, "13_shape_strip")
+    cols = ["arm", "speed", ycol, "q_budget", "types", "label", "mixed", "load", "candidate_key", "policy_label",
+            "shape"] + [c for c in W.columns if c.endswith(("_gpus_per_replica", "_nodes_per_replica", "_n_replicas"))]
+    W[[c for c in dict.fromkeys(cols) if c in W]].to_csv(ctx.out / "13_shape_strip.csv", index=False)
+    ctx.written.append("13_shape_strip.csv")
+    return {"agreement": agree, "type_colours": {t: c for t, c in pal.items()}}
+
+
+def replica_unit(W: pd.DataFrame) -> str:
+    """``nodes`` when most winning configs span instances (PP > 1), else ``gpus``
+    (``REPLICA_UNIT`` overrides)."""
+    if REPLICA_UNIT[0] != "auto":
+        return REPLICA_UNIT[0]
+    pp = [c for c in W.columns if c.endswith("_pp")]
+    if not len(W) or not pp:
+        return "gpus"
+    multi = (W[pp].apply(pd.to_numeric, errors="coerce").fillna(1).max(axis=1) > 1).mean()
+    return "nodes" if multi >= 0.5 else "gpus"
+
+
+def chart_shape_size(ctx: Ctx, W: pd.DataFrame) -> dict:
+    """Chart 14: GPUs (or nodes) per replica and replica count of each arm's winner vs speed,
+    one row per role."""
+    from matplotlib.ticker import FixedLocator, NullLocator
+    arms = _strip_arms(W["arm"].unique()) if len(W) else []
+    roles = [r for r in ROLES if f"{r}_n_replicas" in W and W[f"{r}_n_replicas"].notna().any()] or ["aggregated"]
+    unit = replica_unit(W)
+    per = "nodes_per_replica" if unit == "nodes" else "gpus_per_replica"
+    fig, axes = plt.subplots(len(roles), 2, figsize=(7.6, 1.2 + 2.5 * len(roles)), squeeze=False, sharex=True)
+    for j, r in enumerate(roles):
+        for k, (col, lab) in enumerate(((f"{r}_{per}", ("Nodes" if unit == "nodes" else "GPUs") + " per replica"),
+                                        (f"{r}_n_replicas", "Replicas"))):
+            ax = axes[j, k]
+            vals = []
+            for a in arms:
+                g = W[W["arm"] == a].set_index("speed").reindex(SPEED_GRID)
+                if col not in g or not g[col].notna().any():
+                    continue
+                st = arm_style(a)
+                od = a == "on-demand"
+                ax.plot(_speed_edges()[:-1], g[col].to_numpy(float), drawstyle="steps-post", color=st["color"],
+                        ls=st["ls"], lw=3.4 if od else 1.5, alpha=0.5 if od else 1.0, zorder=2 if od else 3)
+                vals += list(g[col].dropna())
+            _speed_axis(ax)
+            if vals:
+                hi = max(vals)
+                ax.set_yscale("log", base=2)
+                tk = [2 ** i for i in range(0, int(math.log2(max(hi, 1))) + 2)]
+                ax.set_ylim(0.8, tk[-1] * 1.25)
+                ax.yaxis.set_major_locator(FixedLocator(tk))
+                ax.set_yticklabels([str(t) for t in tk])
+                ax.yaxis.set_minor_locator(NullLocator())
+            else:
+                ST.insufficient(ax, "no winning config")
+            role = "" if r == "aggregated" else f"{r.capitalize()}: "
+            ax.set_title(role + lab, loc="left", fontsize=8)
+            if j == len(roles) - 1:
+                ax.set_xlabel("Required per-user speed (tok/s)")
+    top = _arm_legend(fig, arms)
+    defn = ("nodes = PP stages × instances per stage" if unit == "nodes" else "GPUs = TP × PP")
+    ctx.title(fig, "Size of the winning replica, and how many, vs per-user speed",
+              f"winner as in chart 13; {defn}; on-demand drawn wide underneath")
+    ctx.save(fig, "14_shape_size", rect=(0, 0, 1, top))
+    T = W[["arm", "speed", "types", "label"] + [c for c in W.columns if c.endswith(
+        ("_gpus_per_replica", "_nodes_per_replica", "_n_replicas"))]]
+    T.to_csv(ctx.out / "14_shape_size.csv", index=False)
+    ctx.written.append("14_shape_size.csv")
+    return {"unit": unit}
+
+
+def naive_picks(C: pd.DataFrame, QB: pd.DataFrame, q_min: float, ycol: str) -> pd.DataFrame:
+    """Per speed: what a failure-free simulator would pick, the cheapest ``spot-ff`` config by
+    ``ycol`` meeting the budget at q ≥ q_min. Exact cost ties (recovery policies are re-labelled
+    copies without evictions) go to the candidate run in the most eviction arms."""
+    ff = C[C["arm"] == "spot-ff"]
+    m = QB[(QB["arm"] == "spot-ff") & (QB["q"] >= q_min)].merge(ff[CONFIG + [ycol, "shape", "policy_label"]], on=CONFIG)
+    m = m[np.isfinite(m[ycol].astype(float))]
+    if not len(m):
+        return m
+    ev = C[C["arm"].map(lambda a: isinstance(a, str) and a.startswith("spot-h"))]
+    cov = ev.groupby(["candidate_key", "load"])["arm"].nunique().rename("n_ev_arms").reset_index()
+    m = m.merge(cov, on=["candidate_key", "load"], how="left").fillna({"n_ev_arms": 0})
+    best = m.groupby("speed")[ycol].transform("min")
+    m = m[m[ycol] <= best * (1 + 1e-9)]
+    m = m.sort_values(["speed", "n_ev_arms", ycol, "candidate_key"], ascending=[True, False, True, True])
+    return m.drop_duplicates("speed").reset_index(drop=True)
+
+
+def naive_regret(C: pd.DataFrame, QB: pd.DataFrame, q_min: float, ycol: str) -> pd.DataFrame:
+    """Chart 15 table: per (speed, eviction arm), the failure-free pick (`naive_picks`) evaluated
+    in that arm (same candidate and load; else the same shape and load under another policy,
+    ``match``), against the eviction-aware pick (the arm's cheapest config meeting the budget)."""
+    N = naive_picks(C, QB, q_min, ycol)
+    arms = [a for a in arm_order(C["arm"].unique()) if a.startswith("spot-h")]
+    if not len(N) or not arms:
+        return pd.DataFrame()
+    qb = QB.set_index(CONFIG + ["speed"])["q"]
+    Ci = C.set_index(CONFIG)
+    A = cheapest_by_budget(C[C["arm"].isin(arms)], QB, q_min, ycol).set_index(["arm", "speed"])
+    od = cheapest_by_budget(C[C["arm"] == "on-demand"], QB, q_min, ycol).set_index("speed")
+    rows = []
+    for _, n in N.iterrows():
+        s, ck, ld = n["speed"], n["candidate_key"], n["load"]
+        for a in arms:
+            match, key = "same candidate", (a, ck, ld)
+            if key not in Ci.index:
+                alt = C[(C["arm"] == a) & (C["shape"] == n["shape"]) & np.isclose(C["load"].astype(float), ld)]
+                if len(alt):
+                    alt = alt.sort_values("candidate_key").iloc[0]
+                    key, match = (a, alt["candidate_key"], alt["load"]), f"same shape, {alt['policy_label']}"
+                else:
+                    key, match = None, "not run"
+            r = {"speed": s, "tpot_budget_ms": 1000.0 / s, "arm": a, "hazard": arm_hazard(a),
+                 "naive_candidate_key": ck, "naive_load": ld, "naive_shape": n["shape"],
+                 "naive_policy": n["policy_label"], "naive_q_ff": n["q"], f"naive_{ycol}_ff": n[ycol], "match": match}
+            if key is not None:
+                qv = qb.get(key + (s,), np.nan)
+                r.update({"naive_q_ev": qv, f"naive_{ycol}_ev": float(Ci.at[key, ycol]),
+                          "naive_kills": float(Ci.at[key, "kills"]) if "kills" in Ci else np.nan,
+                          "naive_meets_ev": bool(qv >= q_min) if np.isfinite(qv) else False})
+            else:
+                r.update({"naive_q_ev": np.nan, f"naive_{ycol}_ev": np.nan, "naive_kills": np.nan,
+                          "naive_meets_ev": False})
+            if (a, s) in A.index:
+                w = A.loc[(a, s)]
+                r.update({"aware_candidate_key": w["candidate_key"], "aware_load": w["load"], "aware_shape": w["shape"],
+                          f"aware_{ycol}": w[ycol], "aware_q": w["q"], "aware_fleet": w["fleet"],
+                          "aware_kills": float(Ci.at[(a, w["candidate_key"], w["load"]), "kills"])
+                          if "kills" in Ci else np.nan})
+            else:
+                r.update({"aware_candidate_key": None, "aware_load": np.nan, "aware_shape": None,
+                          f"aware_{ycol}": np.nan, "aware_q": np.nan, "aware_fleet": None, "aware_kills": np.nan})
+            r[f"od_{ycol}"] = od.at[s, ycol] if s in od.index else np.nan
+            rows.append(r)
+    T = pd.DataFrame(rows)
+    T["d_q_pts"] = 100 * (T["naive_q_ev"] - T["naive_q_ff"])
+    T["aware_vs_naive_predicted_pct"] = 100 * (T[f"aware_{ycol}"] / T[f"naive_{ycol}_ff"] - 1)
+    T["naive_ev_vs_aware_pct"] = 100 * (T[f"naive_{ycol}_ev"] / T[f"aware_{ycol}"] - 1)
+    T["same_pick"] = (T["aware_candidate_key"] == T["naive_candidate_key"]) & \
+        np.isclose(T["aware_load"].astype(float), T["naive_load"].astype(float))
+    T["same_shape"] = T["aware_shape"] == T["naive_shape"]
+    T["aware_feasible"] = T["aware_candidate_key"].notna()
+    return T
+
+
+def regret_summary(T: pd.DataFrame) -> dict:
+    out: dict = {}
+    for a, g in T.groupby("arm", sort=False):
+        miss = ~g["naive_meets_ev"].astype(bool)
+        sh = g[~g["same_shape"].astype(bool) & g["aware_feasible"]]
+        out[a] = {"n_budgets": int(len(g)), "naive_misses": int(miss.sum()), "naive_miss_share": float(miss.mean()),
+                  "median_d_q_pts": float(g["d_q_pts"].median()),
+                  "median_d_q_pts_missed": float(g.loc[miss, "d_q_pts"].median()) if miss.any() else None,
+                  "aware_infeasible": int((~g["aware_feasible"]).sum()),
+                  "aware_different_shape": int(len(sh)),
+                  "median_aware_vs_naive_predicted_pct": float(g["aware_vs_naive_predicted_pct"].median()),
+                  "median_aware_vs_naive_predicted_pct_missed":
+                      float(g.loc[miss, "aware_vs_naive_predicted_pct"].median()) if miss.any() else None,
+                  "speed_range": [float(g["speed"].min()), float(g["speed"].max())]}
+    return out
+
+
+def _bar_label(ax, x, y, text):
+    ax.text(x, y, text, ha="left", va="center", fontsize=7, color=INK)
+
+
+def chart_naive_regret(ctx: Ctx, T: pd.DataFrame, ycol: str) -> dict:
+    """Chart 15: (a) share of budgets where the failure-free pick misses the SLO under each
+    hazard; (b) that pick's attainment with and without evictions; (c) what meeting the SLO
+    under evictions costs (eviction-aware pick) relative to the failure-free prediction."""
+    fig = plt.figure(figsize=(9.6, 4.7))
+    gs = fig.add_gridspec(1, 3, width_ratios=[0.8, 1.25, 1.25], wspace=0.34)
+    ax0, ax1, ax2 = (fig.add_subplot(gs[0, i]) for i in range(3))
+    S = regret_summary(T) if len(T) else {}
+    arms = [a for a in arm_order(S) if a in S]
+    if not arms:
+        for ax in (ax0, ax1, ax2):
+            ST.insufficient(ax, "no failure-free pick or no eviction arm")
+    for i, a in enumerate(arms):
+        st, s = arm_style(a), S[a]
+        y = len(arms) - 1 - i
+        ax0.barh(y, 100 * s["naive_miss_share"], height=0.5, color=st["color"], zorder=2)
+        _bar_label(ax0, 100 * s["naive_miss_share"] + 2, y, f"{s['naive_misses']}/{s['n_budgets']}")
+    if arms:
+        ax0.set_yticks(range(len(arms)))
+        ax0.set_yticklabels([f"h = {_hfmt(arm_hazard(a))}/day" for a in reversed(arms)])
+        ax0.set_xlim(0, 118)
+        ax0.set_xticks([0, 25, 50, 75, 100])
+        ax0.grid(axis="y", visible=False)
+        ax0.tick_params(axis="y", length=0)
+    ax0.set_xlabel("Budgets where it misses the SLO (%)")
+    ax0.set_title("(a) Failure-free pick misses", loc="left", fontsize=8)
+    na = len(arms)
+    for i, a in enumerate(arms):
+        g = T[T["arm"] == a].set_index("speed").reindex(SPEED_GRID)
+        st = arm_style(a)
+        lw = 1.4 + 1.0 * (na - 1 - i)  # coinciding steps stay visible: lower hazards drawn wider underneath
+        if i == 0:
+            ffs = arm_style("spot-ff")
+            ax1.plot(_speed_edges()[:-1], 100 * g["naive_q_ff"].to_numpy(float), drawstyle="steps-post",
+                     color=ffs["color"], lw=1.4 + 1.0 * na, alpha=0.45, zorder=1)
+        ax1.plot(_speed_edges()[:-1], 100 * g["naive_q_ev"].to_numpy(float), drawstyle="steps-post", color=st["color"],
+                 lw=lw, zorder=2 + i, solid_capstyle="butt")
+        r = g[f"aware_{ycol}"] / g[f"naive_{ycol}_ff"]
+        ax2.plot(_speed_edges()[:-1], r.to_numpy(float), drawstyle="steps-post", color=st["color"], lw=lw,
+                 zorder=2 + i, solid_capstyle="butt")
+        inf = g[g["naive_q_ff"].notna() & ~g["aware_feasible"].fillna(False).astype(bool)]
+        if len(inf):  # no spot config meets it at this hazard: a tick along the top
+            ax2.scatter(inf.index, np.full(len(inf), 0.97), transform=ax2.get_xaxis_transform(), marker="x", s=14,
+                        color=st["color"], lw=1.0, zorder=4, clip_on=False)
+    ax1.axhline(100 * ctx.q_min, color=INK2, lw=0.9)
+    ax1.set_ylabel("Attainment of the failure-free pick (%)")
+    ax1.set_title(f"(b) Its SLO attainment (grey line: {100 * ctx.q_min:g}% target)", loc="left", fontsize=8)
+    lo = np.nanmin(100 * T["naive_q_ev"].to_numpy(float)) if len(T) and T["naive_q_ev"].notna().any() else 80
+    ax1.set_ylim(max(0, min(lo, 100 * ctx.q_min) - 4), 100.8)
+    ax2.axhline(1.0, color=INK2, lw=0.9)
+    ax2.set_yscale("log")
+    ST.plain_log(ax2, "y")
+    ax2.set_ylabel("Cost to meet the SLO ÷ failure-free prediction (×)")
+    ax2.set_title("(c) Eviction-aware pick's cost", loc="left", fontsize=8)
+    for ax in (ax1, ax2):
+        _speed_axis(ax)
+        ax.set_xlabel("Required per-user speed (tok/s)")
+    extra = [Line2D([], [], color=INK2, marker="x", ls="none", ms=4, label="no spot config meets it (c)")] \
+        if len(T) and (~T["aware_feasible"]).any() else []
+    top = _arm_legend(fig, ["spot-ff"] + arms if arms else [], extra, solid=True)
+
+    def _pts(v):
+        return f"{v:+.0f} pts" if v is not None and np.isfinite(v) else "n/a"
+
+    def _pct(v):
+        return f"{v:+.0f}%" if v is not None and np.isfinite(v) else "n/a"
+    miss = "; ".join(f"h = {_hfmt(arm_hazard(a))}: {S[a]['naive_misses']}/{S[a]['n_budgets']} budgets "
+                     f"(attainment {_pts(S[a]['median_d_q_pts_missed'])} median where it misses)" for a in arms)
+    cost = " / ".join(_pct(S[a]["median_aware_vs_naive_predicted_pct_missed"]) for a in arms)
+    inf = [S[a]["aware_infeasible"] for a in arms]
+    foot = ("Failure-free pick = the cheapest spot config meeting the budget without evictions "
+            f"({'$/Mtok, refund off' if ycol.endswith('norefund') else '$/Mtok'}), run unchanged in each eviction arm. "
+            f"It misses the SLO at {miss}." + (f" Where it misses, meeting the SLO costs a median {cost} more than "
+                                              "it predicted." if arms else "")
+            + (f" No spot config meets {'/'.join(str(x) for x in inf)} of those budgets (×)." if any(inf) else ""))
+    fh = _footer(fig, foot, 175)
+    ctx.title(fig, "Cost of ignoring evictions: what a failure-free simulator would pick",
+              f"{ctx.slo} TTFT + TPOT budget at q ≥ {ctx.q_min:g}; same candidate and load in each eviction arm")
+    fig.subplots_adjust(left=0.07, right=0.985, bottom=fh + 0.11, top=top - 0.06)
+    ctx.written += ST.save(fig, ctx.out, "15_naive_regret")
+    T.to_csv(ctx.out / "15_naive_regret.csv", index=False)
+    ctx.written.append("15_naive_regret.csv")
+    return S
+
+
+def _decade_ticks(ax, axis: str = "x") -> None:
+    """1-2-5 ticks on a log axis spanning less than a couple of decades."""
+    from matplotlib.ticker import FixedLocator, NullLocator
+    lo, hi = (ax.get_xlim() if axis == "x" else ax.get_ylim())
+    tk = [m * 10 ** e for e in range(-3, 6) for m in (1, 2, 5) if lo <= m * 10 ** e <= hi]
+    if len(tk) < 2:
+        return
+    a = ax.xaxis if axis == "x" else ax.yaxis
+    a.set_major_locator(FixedLocator(tk))
+    a.set_minor_locator(NullLocator())
+    (ax.set_xticklabels if axis == "x" else ax.set_yticklabels)([f"{t:g}" for t in tk])
+
+
+def policy_name(p) -> str:
+    p = str(p or "")
+    return POLICY_LABELS.get(p, p.replace("_", " "))
+
+
+def policy_table(C: pd.DataFrame, QB: pd.DataFrame, q_min: float, ycol: str, h: float, slo: str
+                 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Chart 16 tables at hazard ``h``: (budget) the cheapest config per (policy, speed) meeting the
+    budget; (frontier) each policy's own failure-free cost envelope (spot-ff configs of that
+    policy) matched to the same candidate and load at ``h``: $/Mtok, attainment and per-user
+    speed with and without evictions."""
+    arm = f"spot-h{_hfmt(h)}"
+    ev = C[C["arm"] == arm]
+    if "policy" not in C or ev["policy"].nunique() < 2:
+        return pd.DataFrame(), pd.DataFrame()
+    qc = f"q_{slo}"
+    B, F = [], []
+    for p, g in ev.groupby("policy"):
+        b = cheapest_by_budget(g.assign(arm=str(p)), QB.assign(arm=QB["arm"].where(QB["arm"] != arm, str(p))),
+                               q_min, ycol)
+        B.append(b[b["arm"] == str(p)].assign(policy=p))
+        ff = C[(C["arm"] == "spot-ff") & (C["policy"] == p)]
+        e = envelope(ff, ycol, "min", min_completion=0.95)
+        m = e.merge(g, on=["candidate_key", "load"], suffixes=("_ff", ""))
+        for _, r in m.iterrows():
+            F.append({"policy": p, "candidate_key": r["candidate_key"], "load": r["load"], "shape": r["shape"],
+                      f"ff_{X}": r[f"{X}_ff"], X: r[X], f"ff_{ycol}": r[f"{ycol}_ff"], ycol: r[ycol],
+                      "pct_cost": 100 * (r[ycol] / r[f"{ycol}_ff"] - 1), f"ff_{qc}": r.get(f"{qc}_ff"), qc: r.get(qc),
+                      "speed_ratio": r[X] / r[f"{X}_ff"], "completion": r["completion"], "kills": r.get("kills")})
+    return (pd.concat(B, ignore_index=True) if B else pd.DataFrame()), pd.DataFrame(F)
+
+
+def chart_policies(ctx: Ctx, C: pd.DataFrame, QB: pd.DataFrame, ycol: str, h: float) -> Optional[dict]:
+    """Chart 16 (only with ≥ 2 recovery policies at hazard ``h``): (a) cheapest config per policy
+    meeting each speed budget; (b) SLO attainment and (c) per-user speed under evictions of each
+    policy's failure-free cost-frontier configs."""
+    B, F = policy_table(C, QB, ctx.q_min, ycol, h, ctx.slo)
+    if not len(B) and not len(F):
+        return None
+    pols = sorted(set(B.get("policy", pd.Series(dtype=str))) | set(F.get("policy", pd.Series(dtype=str))), key=str)
+    sty = {p: {"color": SLOTS[POLICY_SLOTS[i % len(POLICY_SLOTS)]], "marker": ARM_MARKERS[(i + 1) % 8],
+               "ls": ARM_DASH[i % len(ARM_DASH)]} for i, p in enumerate(pols)}
+    qc = f"q_{ctx.slo}"
+    fig, axes = plt.subplots(1, 3, figsize=(9.8, 4.3))
+    ax0, ax1, ax2 = axes
+    od = cheapest_by_budget(C[C["arm"] == "on-demand"], QB, ctx.q_min, ycol)
+    if len(od):
+        ax0.plot(od["speed"], od[ycol], drawstyle="steps-post", color=arm_style("on-demand")["color"], lw=3.0,
+                 alpha=0.45, zorder=1)
+    if len(F):  # failure-free attainment of the frontier configs (policy-independent without evictions)
+        ffq = F.drop_duplicates(["candidate_key", "load"]).sort_values(f"ff_{X}")
+        ffq = ffq.groupby(f"ff_{X}")[f"ff_{qc}"].mean()
+        ax1.plot(ffq.index, 100 * ffq.to_numpy(float), color=arm_style("spot-ff")["color"], lw=3.0, alpha=0.4,
+                 zorder=1)
+    n = len(pols)
+    for i, p in enumerate(pols):
+        s = sty[p]
+        lw = 1.4 + 1.1 * (n - 1 - i)  # tied policies coincide: earlier ones drawn wider underneath
+        b = B[B["policy"] == p].sort_values("speed")
+        ax0.plot(b["speed"], b[ycol], drawstyle="steps-post", color=s["color"], ls="-", lw=lw, zorder=3 + i,
+                 solid_capstyle="butt")
+        f = F[F["policy"] == p].sort_values(f"ff_{X}")
+        for ax, v in ((ax1, 100 * f[qc].astype(float)), (ax2, f["speed_ratio"].astype(float))):
+            ax.plot(f[f"ff_{X}"], v, color=s["color"], ls="-", lw=0.7, alpha=0.55, zorder=2)
+            ax.plot(f[f"ff_{X}"], v, color=s["color"], ls="none", marker=s["marker"], ms=4.2, zorder=3 + i,
+                    markeredgecolor="white", markeredgewidth=0.6)
+    ax0.set_title(f"(a) Cheapest config meeting the budget", loc="left", fontsize=8)
+    ax0.set_xlabel("Required per-user speed (tok/s)")
+    ax0.set_ylabel("$ per million output tokens" + (", refund off" if ycol.endswith("norefund") else ""))
+    for ax in (ax0, ax1, ax2):
+        _log_axis(ax, "x")
+        _decade_ticks(ax)
+    _log_axis(ax0, "y")
+    ax1.axhline(100 * ctx.q_min, color=INK2, lw=0.9)
+    ax1.set_ylabel(f"SLO attainment, {ctx.slo} (%)")
+    ax1.set_ylim(-2, 102)
+    ax1.set_title("(b) Frontier configs: SLO attainment", loc="left", fontsize=8)
+    ax2.axhline(1.0, color=INK2, lw=0.9)
+    ax2.set_ylabel("Per-user speed vs no evictions (×)")
+    ax2.set_title("(c) Frontier configs: per-user speed", loc="left", fontsize=8)
+    for ax in (ax1, ax2):
+        ax.set_xlabel("Per-user speed without evictions (tok/s)")
+    hs = [Line2D([], [], color=sty[p]["color"], marker=sty[p]["marker"], ms=4, lw=1.5,
+                 label=policy_name(p)) for p in pols]
+    if len(F):
+        hs.append(Line2D([], [], color=arm_style("spot-ff")["color"], lw=3.0, alpha=0.4, label="No evictions (b)"))
+    if len(od):
+        hs.append(Line2D([], [], color=arm_style("on-demand")["color"], lw=3.0, alpha=0.45, label="On-demand (a)"))
+    h_ = fig.get_figheight()
+    ctx.title(fig, f"Recovery policies at h = {_hfmt(h)} evictions per instance-day",
+              f"frontier configs = each policy's own failure-free cost envelope, rerun at h = {_hfmt(h)}; "
+              f"{'refund off' if ycol.endswith('norefund') else 'refund on'}")
+    fig.legend(handles=hs, loc="upper left", bbox_to_anchor=(0.005, ctx.top(fig) + 0.005), ncol=min(len(hs), 5),
+               frameon=False, fontsize=7.5, handlelength=2.6)
+    top = ctx.top(fig) - (0.2 * math.ceil(len(hs) / 5) + 0.05) / h_
+    S = (F.groupby("policy").agg(n=("pct_cost", "size"), median_pct_cost=("pct_cost", "median"),
+                                 median_q=(qc, "median"), min_q=(qc, "min"),
+                                 median_speed_ratio=("speed_ratio", "median")).reset_index() if len(F) else pd.DataFrame())
+    if len(B):
+        S2 = B.groupby("policy").agg(n_budgets_met=("speed", "size"), max_speed_met=("speed", "max"),
+                                     median_cost_met=(ycol, "median")).reset_index()
+        S = S2.merge(S, on="policy", how="outer") if len(S) else S2
+    S["label"] = S["policy"].map(policy_name)
+    fig.tight_layout(rect=(0, 0, 1, top))
+    ctx.written += ST.save(fig, ctx.out, "16_policies")
+    pd.concat([B.assign(table="budget"), F.assign(table="frontier")], ignore_index=True).to_csv(
+        ctx.out / "16_policies.csv", index=False)
+    S.to_csv(ctx.out / "16_policies_summary.csv", index=False)
+    ctx.written += ["16_policies.csv", "16_policies_summary.csv"]
+    return {"hazard": h, "summary": S.to_dict("records")}
+
+
+def shape_charts(ctx: Ctx, C: pd.DataFrame, QB: pd.DataFrame, headline_h: float) -> dict:
+    """Charts 13-16; returns their findings."""
+    ycol = SHAPE_YCOL[0]
+    if ycol not in C:
+        ycol = "usd_per_mtok"
+    W = winners(C, QB, ctx.q_min, ycol)
+    out: dict = {"cost_metric": ycol}
+    out["shape_strip"] = chart_shape_strip(ctx, W, ycol)
+    out["shape_size"] = chart_shape_size(ctx, W)
+    T = naive_regret(C, QB, ctx.q_min, ycol)
+    out["naive_regret"] = chart_naive_regret(ctx, T, ycol)
+    pol = chart_policies(ctx, C, QB, ycol, headline_h)
+    if pol:
+        out["policies"] = pol
+    return out
+
+
+def run_shape_charts(fig_dir: Path, out: Optional[Path] = None, slo: str = "interactive", q_min: float = 0.95,
+                     headline_h: float = 9.8, caveat: str = "") -> dict:
+    """Charts 13-16 from a previous render's ``points_pooled.csv`` and ``slo_budget_q.csv`` (no
+    run data read); merges their findings into ``findings.json`` under ``shape_charts``."""
+    fig_dir = Path(fig_dir)
+    out = Path(out or fig_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    _style()
+    C = pd.read_csv(fig_dir / "points_pooled.csv", low_memory=False)
+    QB = pd.read_csv(fig_dir / "slo_budget_q.csv")
+    QB["speed"] = QB["speed"].astype(float).map(lambda v: SPEED_GRID[np.argmin(np.abs(SPEED_GRID - v))])
+    fj = fig_dir / "findings.json"
+    F = json.loads(fj.read_text()) if fj.is_file() else {}
+    ctx = Ctx(F.get("model", "model"), F.get("precision", "BF16"), out, slo, q_min, F.get("min_completion", 0.95))
+    ctx.caveat = caveat or F.get("caveat", "")
+    set_hazards(C["hazard"].dropna().unique())
+    rl = fig_dir / "12_realised_losses.csv"
+    if rl.is_file():
+        ctx.loss_note = loss_note(pd.read_csv(rl), headline_h)
+    S = shape_charts(ctx, C, QB, headline_h)
+    if (out / "findings.json").is_file() or not fj.is_file():
+        G = json.loads((out / "findings.json").read_text()) if (out / "findings.json").is_file() else {}
+    else:
+        G = F
+    G["shape_charts"] = S
+    (out / "findings.json").write_text(json.dumps(_finite(G), indent=1, sort_keys=True, default=_jsonable,
+                                                  allow_nan=False))
+    return S
+
+
 # ------------------------------------------------------------------------------ driver
 def run(results_dir: Path, out: Path, slo: str = "interactive", q_min: float = 0.95,
         headline_h: float = 9.8, progress: bool = True, min_completion: float = 0.95,
@@ -1532,6 +2164,7 @@ def _run(results_dir: Path, out: Path, slo: str, q_min: float, headline_h: float
     CDF = chart_cdfs(ctx, P, head_cdf, plans, why)
     SH = chart_shapes(ctx, env_cost, headline_h)
     F = findings(C, env_cost, BT, XT, PH, PEN, SH, head, anat, CDF, slo, q_min)
+    F["shape_charts"] = shape_charts(ctx, C, QB, headline_h)
     if realised:
         fitted = _read_pooled(compare_fitted) if compare_fitted else None
         F["replay"] = chart_replay(ctx, C, fitted, slo, min_completion)
@@ -1618,7 +2251,7 @@ def findings(C, env_cost, BT, XT, PH, PEN, SH, head, anat, CDF, slo, q_min) -> d
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m analysis.frontier_charts", description=__doc__.split("\n")[0])
     ap.add_argument("results_dirs", nargs="+", type=Path)
-    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--slo", default="interactive")
     ap.add_argument("--q-min", type=float, default=0.95)
     ap.add_argument("--headline-hazard", type=float, default=9.8)
@@ -1634,8 +2267,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="only runs/plan dirs whose path under the results dir matches this regex (e.g. '-pd$')")
     ap.add_argument("--include-pilot", action="store_true",
                     help="also read pilot* sub-directories of a results dir (skipped by default)")
+    ap.add_argument("--shape-charts-only", action="store_true",
+                    help="charts 13-16 only, from each positional FIG_DIR's points_pooled.csv + slo_budget_q.csv "
+                         "(a previous render); --out is then optional (default: that dir)")
+    ap.add_argument("--refund-on", action="store_true",
+                    help="charts 13-16 rank configs by $/Mtok with the first-hour refund (default: refund off)")
+    ap.add_argument("--replica-unit", choices=("auto", "gpus", "nodes"), default="auto",
+                    help="chart 14 replica size: GPUs (TP × PP) or nodes (PP stages); auto = nodes if most "
+                         "winners use PP")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
+    SHAPE_YCOL[0] = "usd_per_mtok" if a.refund_on else "usd_per_mtok_norefund"
+    REPLICA_UNIT[0] = a.replica_unit
+    if a.shape_charts_only:
+        for fd in a.results_dirs:
+            out = a.out if a.out and len(a.results_dirs) == 1 else (a.out / fd.name if a.out else fd)
+            run_shape_charts(fd, out, a.slo, a.q_min, a.headline_hazard, a.caveat)
+            print(f"{fd} -> {out}: charts 13-16", file=sys.stderr)
+        return 0
+    if a.out is None:
+        ap.error("--out is required")
     INCLUDE_PILOT[0] = a.include_pilot
     DIR_MATCH[0] = a.match
     for kv in a.fitted_h:
