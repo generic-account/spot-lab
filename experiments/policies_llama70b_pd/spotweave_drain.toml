@@ -1,0 +1,112 @@
+# Routing / recovery policy comparison, Llama-3.1-70B BF16 P/D, one AWS zone.
+# Arm: SpotWeave-style (single zone): SpotWeave router on both pools + drain at the notice.
+# Sibling specs in this directory differ ONLY in [engine.router]/[engine.decode_router], the recovery
+# policy and standby. Workload, windows, SLOs, loads, hazards, fleets and seeds are identical, and the
+# request-form splice scales the same trace per load (no per-router calibration), so every arm sees
+# the same arrivals. Static design (pre-declared): p5 TP4 -> p5 TP4, prefill:decode 2:1 at 4:2 and 8:4
+# replicas, all spot, loads 0.5/1/2, failure-free + regime_compound_k2 at 9.8 per instance-day, 3 seeds.
+schema = "experiment.v3"
+name = "policies-llama70b-pd-spotweave-drain"
+model = "llama-3.1-70b"
+provider = "providers/aws.toml"
+defaults = "experiments/defaults.toml"
+
+[engine.router]
+policy = "spotweave"                # also selects SpotWeave for the decode pool
+
+[timing]
+backend = "vllm"
+backend_version = "0.32.0"
+precision = "bf16"
+database_mode = "SILICON"
+nextn = 0
+kv_block_size = 16
+kv_blocks = 0
+mixed_prefill = true
+prefix_caching = true
+silicon_frac_min = 0.0
+
+[workload]
+file = "data/workloads/mooncake-conversation.c131072.jsonl"
+form = "request"
+composition = { op = "splice", copies = "auto", random_offset = true, ns_mode = "per_copy" }
+
+[frontier]
+arrival_rate_multipliers = [0.5, 1.0, 2.0]
+hazards = [9.8]                       # per-AZ trace-fitted hazard (data/env/README.md), plus the failure-free arm
+sec_per_sim_hour = 15
+
+[windows]
+t_warm_s = 3600
+t_end_s = 10800
+t_sess_max_s = 3600
+
+[[slo]]
+name = "interactive"
+ttft = { a_s = 2.0, b_s_per_input_token = 1.5e-4 }
+tpot_max_s = 0.1
+
+[[slo]]
+name = "relaxed"
+ttft = { a_s = 10.0, b_s_per_input_token = 3e-4 }
+tpot_max_s = 0.2
+
+[timeouts]
+t_abandon_s = 600
+q_min = 0.95
+
+[search]
+multi_instance = "none"
+variant = ["bf16"]
+concurrency = ["vllm_default"]
+ff_rebill = true
+shape_screen = { enabled = false }
+pd_pairs = [
+  { prefill = { instance_type = "p5.48xlarge", tp = 4 }, decode = { instance_type = "p5.48xlarge", tp = 4 } },
+]
+pd_ratio = ["2:1"]
+spot_fraction_coupling = "same"
+policy = ["drain"]
+replace_at = ["notice"]
+
+[search.prefill]
+instance_types = ["p5.48xlarge"]
+tp = [4]
+ep = [1]
+pp = [1]
+replicas = [4, 8]
+spot_fraction = [1.0]
+standby = [0]
+
+[search.decode]
+instance_types = ["p5.48xlarge"]
+tp = [4]
+ep = [1]
+pp = [1]
+replicas = [2, 4]
+spot_fraction = [1.0]
+standby = [0]
+
+[lifecycle]
+pending_s = ["default"]
+boot_s = ["default"]
+init_s = ["warm"]
+promotion_latency_s = ["default"]
+standby_weights_resident = [true]
+
+[network]
+weight_source_per_client_gbps = ["per_instance"]
+weight_source_aggregate_gbps = ["inf"]
+deser_gbps = ["default"]
+
+[environment]
+process = { name = "regime_compound_k2", fit = "data/env/fit_pooled.json" }
+victim = "fraction"
+availability = "windowed"
+notice = { lead_s = 120, p_zero = 0.0 }
+discount = [0.6]
+
+[runs]
+seed_base = 20261201
+n_selection = 3
+n_heldout = 0
