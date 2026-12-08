@@ -1,0 +1,123 @@
+# "What would a baseline simulator miss" ablations, Llama-3.1-70B BF16, prefill/decode: the
+# INSTANT-REPLACEMENT arm (Ablation A). Matched full-model sibling: ablation_llama70b_pd_bf16.toml
+# (its drain@notice runs); this file differs only in [lifecycle] / [network] and the policy list.
+schema = "experiment.v3"
+name = "ablation-llama70b-pd-instant-bf16"
+model = "llama-3.1-70b"
+provider = "providers/aws.toml"
+defaults = "experiments/defaults.toml"
+
+[timing]
+backend = "vllm"
+backend_version = "0.32.0"
+precision = "bf16"
+database_mode = "SILICON"
+nextn = 0
+# max_num_seqs / max_batched_tokens absent = "vllm_default" per GPU tier (search-v3 §3.1).
+# chunk_size absent = vLLM V1 default (chunk = token budget, long_prefill_token_threshold 0).
+kv_block_size = 16                    # matches the coverage tuples / compiled specs
+kv_blocks = 0
+mixed_prefill = true
+prefix_caching = true
+silicon_frac_min = 0.0
+
+[workload]
+file = "data/workloads/mooncake-conversation.c131072.jsonl"
+form = "request"
+composition = { op = "splice", copies = "auto", random_offset = true, ns_mode = "per_copy" }
+
+[frontier]
+arrival_rate_multipliers = [0.5, 1.0, 2.0]
+hazards = [9.8]                       # headline per-AZ trace-fitted hazard (data/env/README.md), plus the failure-free arm
+sec_per_sim_hour = 15                  # planning estimate; replaced by the pilot measurement in the run notes
+
+[windows]
+t_warm_s = 3600                       # = AWS refund horizon (arch §6.2 minimum)
+t_end_s = 10800                       # same measurement window at every load and hazard
+t_sess_max_s = 3600
+
+# Pre-declared in data/runs/first-eviction/report.md ("Pre-declared SLOs"); headline = interactive.
+[[slo]]
+name = "interactive"
+ttft = { a_s = 2.0, b_s_per_input_token = 1.5e-4 }
+tpot_max_s = 0.1
+
+[[slo]]
+name = "relaxed"
+ttft = { a_s = 10.0, b_s_per_input_token = 3e-4 }
+tpot_max_s = 0.2
+
+[timeouts]
+t_abandon_s = 600
+q_min = 0.95
+
+[search]
+multi_instance = "none"
+_drop_opf_without_standby = true      # OPF with no standby == drain at the kill (spot always available)
+variant = ["bf16"]                    # BF16 only (fp8dyn / fp8 are separate experiments)
+concurrency = ["vllm_default"]
+ff_rebill = true                      # lever 1: one failure-free run per serving group, re-billed
+shape_screen = { enabled = false }    # §3.6 DEFERRED: every feasible shape is searched
+
+# Static pairings (no throughput ranking), a subset of the rich P/D spec's.
+pd_pairs = [
+  { prefill = { instance_type = "p5.48xlarge", tp = 4 },   decode = { instance_type = "p5.48xlarge", tp = 4 } },
+  { prefill = { instance_type = "p5.48xlarge", tp = 4 },   decode = { instance_type = "p5.48xlarge", tp = 8 } },
+  { prefill = { instance_type = "p5en.48xlarge", tp = 4 }, decode = { instance_type = "p5en.48xlarge", tp = 4 } },
+]
+pd_ratio = ["4:1", "2:1", "1:1"]       # prefill:decode replicas (prefill-heavy trace; TP4:TP8 4:1 = 2:1 in GPUs)
+spot_fraction_coupling = "same"
+policy = ["drain"]                    # Ablation A: drain only
+replace_at = ["notice"]               # every policy, OPF included, boots its replacement at the notice
+
+[search.prefill]
+instance_types = ["p5.48xlarge", "p5en.48xlarge"]
+tp = [4]
+ep = [1]
+pp = [1]
+replicas = [1, 2, 4, 8]
+spot_fraction = [1.0]
+standby = [0]
+
+[search.decode]
+instance_types = ["p5.48xlarge", "p5en.48xlarge"]
+tp = [4, 8]
+ep = [1]
+pp = [1]
+replicas = [1, 2, 4, 8]
+spot_fraction = [1.0]
+standby = [0]
+
+[lifecycle]
+# ABLATION A (instant replacement): what most simulators assume. Pending, boot and init cost nothing
+# and weight loading is effectively instant: per-client source, deserialization and per-flow
+# (single-flow x streams) caps are lifted far above any NIC, so a load is bounded only by the
+# instance NIC (p5 IP sub-cap 800 Gbps: ~1.4 s per 140 GB copy; p5en 3200 Gbps: ~0.35 s;
+# g6e.48xlarge 400 Gbps: ~2.8 s). Making that residual exactly zero would need a Rust change.
+pending_s = [0]
+boot_s = [0]
+init_s = [0]
+promotion_latency_s = [0]
+standby_weights_resident = [true]
+
+[network]
+weight_source_per_client_gbps = [1000000]
+weight_source_aggregate_gbps = ["inf"]
+deser_gbps = [1000000]
+deser_gbps_per_gpu = [1000000]
+parallel_streams = [100000]
+
+[environment]
+process = { name = "regime_compound_k2", fit = "data/env/fit_pooled.json" }   # pooled shape
+victim = "fraction"
+availability = "windowed"
+notice = { lead_s = 120, p_zero = 0.0 }
+discount = [0.6]
+
+[runs]
+seed_base = 20261201
+n_selection = 3                       # 3 seeds at every load
+n_heldout = 0
+
+[robustness]
+headline_cells = [{ h_per_instance_day = 9.8 }]   # policy_scope: extra policies run here only

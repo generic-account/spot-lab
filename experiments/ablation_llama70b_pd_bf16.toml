@@ -1,0 +1,123 @@
+# "What would a baseline simulator miss" ablations, Llama-3.1-70B BF16, prefill/decode
+# disaggregated serving: the DEFAULT arm (the full model: default lifecycle, max-min NIC sharing of
+# hand-off, recovery and weight-load flows). Ablated siblings, identical except the named section:
+#   ablation_llama70b_pd_instant_bf16.toml  Ablation A, instant replacement ([lifecycle]/[network])
+#   ablation_llama70b_pd_nocont_bf16.toml   Ablation B, no NIC contention ([network] sharing)
+# Matched on candidate, load, hazard and seed (same seed_base). Pre-declared static subset of
+# experiments/frontier_llama70b_rich_pd_bf16.toml, chosen before any result: pairings p5->p5 TP4,
+# p5en->p5en TP4 and p5 TP4->p5 TP8, ratios 4:1, 2:1, 1:1, all spot, no standby; drain@notice and
+# migrate_all@notice (the policy that puts recovery KV flows on survivors' NICs); loads {0.5, 1, 2};
+# hazard 9.8 plus the failure-free arm; 3 seeds.
+schema = "experiment.v3"
+name = "ablation-llama70b-pd-bf16"
+model = "llama-3.1-70b"
+provider = "providers/aws.toml"
+defaults = "experiments/defaults.toml"
+
+[timing]
+backend = "vllm"
+backend_version = "0.32.0"
+precision = "bf16"
+database_mode = "SILICON"
+nextn = 0
+# max_num_seqs / max_batched_tokens absent = "vllm_default" per GPU tier (search-v3 §3.1).
+# chunk_size absent = vLLM V1 default (chunk = token budget, long_prefill_token_threshold 0).
+kv_block_size = 16                    # matches the coverage tuples / compiled specs
+kv_blocks = 0
+mixed_prefill = true
+prefix_caching = true
+silicon_frac_min = 0.0
+
+[workload]
+file = "data/workloads/mooncake-conversation.c131072.jsonl"
+form = "request"
+composition = { op = "splice", copies = "auto", random_offset = true, ns_mode = "per_copy" }
+
+[frontier]
+arrival_rate_multipliers = [0.5, 1.0, 2.0]
+hazards = [9.8]                       # headline per-AZ trace-fitted hazard (data/env/README.md), plus the failure-free arm
+sec_per_sim_hour = 15                  # planning estimate; replaced by the pilot measurement in the run notes
+
+[windows]
+t_warm_s = 3600                       # = AWS refund horizon (arch §6.2 minimum)
+t_end_s = 10800                       # same measurement window at every load and hazard
+t_sess_max_s = 3600
+
+# Pre-declared in data/runs/first-eviction/report.md ("Pre-declared SLOs"); headline = interactive.
+[[slo]]
+name = "interactive"
+ttft = { a_s = 2.0, b_s_per_input_token = 1.5e-4 }
+tpot_max_s = 0.1
+
+[[slo]]
+name = "relaxed"
+ttft = { a_s = 10.0, b_s_per_input_token = 3e-4 }
+tpot_max_s = 0.2
+
+[timeouts]
+t_abandon_s = 600
+q_min = 0.95
+
+[search]
+multi_instance = "none"
+_drop_opf_without_standby = true      # OPF with no standby == drain at the kill (spot always available)
+variant = ["bf16"]                    # BF16 only (fp8dyn / fp8 are separate experiments)
+concurrency = ["vllm_default"]
+ff_rebill = true                      # lever 1: one failure-free run per serving group, re-billed
+shape_screen = { enabled = false }    # §3.6 DEFERRED: every feasible shape is searched
+
+# Static pairings (no throughput ranking), a subset of the rich P/D spec's.
+pd_pairs = [
+  { prefill = { instance_type = "p5.48xlarge", tp = 4 },   decode = { instance_type = "p5.48xlarge", tp = 4 } },
+  { prefill = { instance_type = "p5.48xlarge", tp = 4 },   decode = { instance_type = "p5.48xlarge", tp = 8 } },
+  { prefill = { instance_type = "p5en.48xlarge", tp = 4 }, decode = { instance_type = "p5en.48xlarge", tp = 4 } },
+]
+pd_ratio = ["4:1", "2:1", "1:1"]       # prefill:decode replicas (prefill-heavy trace; TP4:TP8 4:1 = 2:1 in GPUs)
+spot_fraction_coupling = "same"
+policy = ["drain", "migrate_all"]     # per candidate (both roles)
+replace_at = ["notice"]               # every policy, OPF included, boots its replacement at the notice
+
+[search.prefill]
+instance_types = ["p5.48xlarge", "p5en.48xlarge"]
+tp = [4]
+ep = [1]
+pp = [1]
+replicas = [1, 2, 4, 8]
+spot_fraction = [1.0]
+standby = [0]
+
+[search.decode]
+instance_types = ["p5.48xlarge", "p5en.48xlarge"]
+tp = [4, 8]
+ep = [1]
+pp = [1]
+replicas = [1, 2, 4, 8]
+spot_fraction = [1.0]
+standby = [0]
+
+[lifecycle]
+pending_s = ["default"]
+boot_s = ["default"]
+init_s = ["warm"]
+promotion_latency_s = ["default"]
+standby_weights_resident = [true]
+
+[network]
+weight_source_per_client_gbps = ["per_instance"]
+weight_source_aggregate_gbps = ["inf"]
+deser_gbps = ["default"]
+
+[environment]
+process = { name = "regime_compound_k2", fit = "data/env/fit_pooled.json" }   # pooled shape
+victim = "fraction"
+availability = "windowed"
+notice = { lead_s = 120, p_zero = 0.0 }
+discount = [0.6]
+
+[runs]
+seed_base = 20261201
+n_selection = 3                       # 3 seeds at every load
+n_heldout = 0
+
+[robustness]
+headline_cells = [{ h_per_instance_day = 9.8 }]   # policy_scope: extra policies run here only
