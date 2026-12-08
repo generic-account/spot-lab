@@ -139,7 +139,9 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
     if reduction:
         feasible, red_log = apply_reduction(feasible, spec, reduction)
         reduction_log += red_log
-    feasible, od_log = dedup_on_demand(feasible, bool((spec.get("search") or {}).get("_drop_opf_without_standby", False)))
+    search = spec.get("search") or {}
+    feasible, od_log = dedup_on_demand(feasible, bool(search.get("_drop_opf_without_standby", False)),
+                                       bool(search.get("_dedup_realized_spot", False)))
     reduction_log += od_log
     modes = spec["runs"]["modes"]
     failure_modes = [m for m in modes if m != "failure_free"]

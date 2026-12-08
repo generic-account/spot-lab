@@ -33,7 +33,8 @@ pp = { vocab_size = 128256, tie_word_embeddings = false, embedding_precision = "
 default_variant = "bf16"
 
 # BF16 engine variant for experiment.v3 [search].variant (frontier_llama8b_bf16.toml). The default
-# variant is omitted from candidate ids, so v2 and PP specs keep their keys.
+# variant is omitted from candidate ids, so existing candidate and planner keys are unchanged; v3
+# shape keys now carry variant "bf16". As for 70B, a v3 spec without [search].variant runs BF16.
 [models."llama-3.1-8b".variants.bf16]
 checkpoint = "meta-llama/Llama-3.1-8B"
 coverage_label = "llama3.1-8b"

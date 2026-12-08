@@ -24,13 +24,32 @@ def role_spec(c: Candidate) -> Dict[str, str]:
     return {r: rc.spec for r, rc in c.roles.items() if rc.spec != "off"}
 
 
-def dedup_on_demand(cands: List[Candidate], drop_opf_without_standby: bool = False) -> Tuple[List[Candidate], List[str]]:
+def _label_gap(c: Candidate) -> float:
+    """Distance between a candidate's spot_fraction labels and its realized active spot shares."""
+    gap = 0.0
+    for name, res in c.results.items():
+        role = c.table.get(name) or {}
+        markets = res.layout.markets if res.layout else None
+        if "spot_fraction" not in role or markets is None or not markets.total("active"):
+            continue
+        gap += abs(float(role["spot_fraction"]) - markets.count("active", "spot") / markets.total("active"))
+    return gap
+
+
+def dedup_on_demand(cands: List[Candidate], drop_opf_without_standby: bool = False,
+                    dedup_realized_spot: bool = False) -> Tuple[List[Candidate], List[str]]:
     """Spot-free candidates (no spot instances, no spot standby) behave identically under every
     recovery policy: keep the first policy table (candidate key order) per fleet, preferring a
     non-oracle one (an ``oracle_*`` policy is a reference line, never selectable, so it must not be
-    the only row standing in for the fleet)."""
-    keep, seen, log = [], {}, []
-    for c in sorted(cands, key=lambda c: (str(c.table.get("policy", "")).startswith("oracle_"), c.key)):
+    the only row standing in for the fleet).
+
+    With ``dedup_realized_spot`` ([search]._dedup_realized_spot), spot candidates whose
+    ``spot_fraction`` labels round to the same realized market mix (e.g. 0.5 and 1.0 on a
+    one-instance fleet) run the same simulation: keep the one whose label is closest to the
+    realized spot share and log the others as ``spot_fraction_duplicate``."""
+    keep, seen, seen_spot, log = [], {}, {}, []
+    order = lambda c: (str(c.table.get("policy", "")).startswith("oracle_"), _label_gap(c), c.key)
+    for c in sorted(cands, key=order):
         sb = sum(int(rc.standby) for rc in c.roles.values())
         spot_active = sum(int(r.derived.get("spot_instances", 0)) for r in c.results.values())
         # Standby is promoted only by overprovision_fallback, and only when spot actives can be
@@ -55,6 +74,15 @@ def dedup_on_demand(cands: List[Candidate], drop_opf_without_standby: bool = Fal
                     seen[fleet].scope = "all"
                 continue
             seen[fleet] = c
+        elif dedup_realized_spot and all(r.layout is not None and r.layout.markets is not None for r in c.results.values()):
+            # v3_table() replaces each role's spot_fraction label with its realized market mix.
+            fleet = canonical_json(c.v3_table() | {"pd_ratio": c.table.get("pd_ratio", ""), "spec": role_spec(c)})
+            if fleet in seen_spot:
+                log.append(f"spot_fraction_duplicate: {c.key} (same realized fleet as {seen_spot[fleet].key})")
+                if c.scope == "all":
+                    seen_spot[fleet].scope = "all"
+                continue
+            seen_spot[fleet] = c
         keep.append(c)
     order = {c.key: i for i, c in enumerate(cands)}
     return sorted(keep, key=lambda c: order[c.key]), log

@@ -29,7 +29,7 @@ pp_shrink_grace_s pp_restore spotserve_init_s detect_s
 """.split())
 _SEARCH = _POLICY | frozenset((*ROLES, *"""
 multi_instance variant concurrency pd_pairs pd_ratio spot_fraction_coupling ff_rebill policy_scope
-shape_screen _drop_opf_without_standby
+shape_screen _drop_opf_without_standby _dedup_realized_spot
 """.split()))
 _SEARCH_ROLE = _POLICY | frozenset("""
 instance_types tp ep pp dp_attention replicas spot_fraction standby standby_market spec

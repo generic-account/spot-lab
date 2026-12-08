@@ -1,0 +1,8 @@
+# Llama-3.1-8B BF16 frontier, main spec (experiments/frontier_llama8b_bf16.toml): every run, 6 shards.
+# The plan is made on burst (task.sh plan ... --stage frontier) and collected to burst_plans/llama8b-main/plan.
+#
+#   tools/burst/stamp.sh && burst sweep tools/burst/frontier_llama8b_main.toml --backend gce --workers 3 --parallel 1 --max-hours 3.5
+command = "bash tools/burst/task.sh run burst_plans/llama8b-main/plan --shard {shard} --workers 8 --mem-cap-mb 28000 --outputs standard"
+
+[grid]
+shard = ["0/6", "1/6", "2/6", "3/6", "4/6", "5/6"]

@@ -36,7 +36,7 @@ form = "request"
 composition = { op = "splice", copies = "auto", random_offset = true, ns_mode = "per_copy" }
 
 [frontier]
-arrival_rate_multipliers = [0.125, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0]
+arrival_rate_multipliers = [0.125, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0, 8.0]   # 8.0: pilot showed the largest fleets unsaturated at 4.0
 hazards = [2.3, 9.8, 19]               # per-AZ trace-fitted rates (data/env/README.md), plus the failure-free arm
 sec_per_sim_hour = 15                  # planning estimate; replaced by the pilot measurement in the report
 
@@ -63,6 +63,7 @@ q_min = 0.95
 [search]
 multi_instance = "none"
 _drop_opf_without_standby = true
+_dedup_realized_spot = true          # spot_fraction 0.5 on a 1-instance fleet realizes as 1.0: run it once
 variant = ["bf16"]
 concurrency = ["vllm_default"]
 ff_rebill = true
@@ -71,7 +72,7 @@ shape_screen = { enabled = false }    # every feasible shape is searched
 [search.aggregated]
 # Cheap single-GPU L40S (g6e) and RTX PRO 6000 (g7e) sizes, the multi-GPU PCIe boxes, and H100/H200.
 instance_types = ["g6e.xlarge", "g6e.2xlarge", "g6e.4xlarge", "g6e.12xlarge", "g6e.48xlarge",
-                  "g7e.2xlarge", "g7e.4xlarge", "g7e.12xlarge", "g7e.48xlarge",
+                  "g7e.2xlarge", "g7e.4xlarge", "g7e.12xlarge", "g7e.24xlarge", "g7e.48xlarge",
                   "p5.48xlarge", "p5en.48xlarge"]
 ep = [1]
 pp = [1]
@@ -90,6 +91,7 @@ default = [1, 2, 4, 8]
 "g7e.2xlarge" = [1]
 "g7e.4xlarge" = [1]
 "g7e.12xlarge" = [1, 2]
+"g7e.24xlarge" = [1, 2, 4]
 
 [lifecycle]
 pending_s = ["default"]

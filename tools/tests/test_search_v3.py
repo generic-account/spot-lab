@@ -1198,6 +1198,25 @@ def test_spec_variants_never_share_ff_group_or_dedup():
     assert len([l for l in log if l.startswith("on_demand_duplicate")]) == 3
 
 
+def test_spot_fraction_labels_with_one_realized_fleet_dedup():
+    """A one-instance fleet realizes spot_fraction 0.5 as 1 spot instance, the same simulation as
+    1.0: keep the 1.0 label. On two instances 0.5 is a distinct (1 spot + 1 on-demand) fleet."""
+    def cand(instances, sf):
+        rc = RoleChoice("aggregated", "p5.48xlarge", 8, 1, 1, instances, sf, 0, False, "bf16", "")
+        table = {"policy": "drain", "variant": "bf16", "scheduler_profile": "vllm_default", "aggregated": rc.table()}
+        res = RoleResult(True, layout=RoleLayout(8, 1, 1, 1, markets=MarketCounts.from_fraction(instances, sf, 0)))
+        return P.Candidate(id_of(_id_table(table, {"aggregated": rc})), table, {"aggregated": rc},
+                           {"aggregated": res}, True, [])
+
+    cands = [cand(n, sf) for n in (1, 2) for sf in (0.0, 0.5, 1.0)]
+    assert len(P.dedup_on_demand(cands)[0]) == 6, "off by default"
+    keep, log = P.dedup_on_demand(cands, dedup_realized_spot=True)
+    kept = sorted((c.roles["aggregated"].replicas, c.roles["aggregated"].spot_fraction) for c in keep)
+    assert kept == [(1, 0.0), (1, 1.0), (2, 0.0), (2, 0.5), (2, 1.0)]
+    dup = [l for l in log if l.startswith("spot_fraction_duplicate")]
+    assert len(dup) == 1 and dup[0].split()[1] == cands[1].key
+
+
 def test_dedup_on_demand_never_keeps_only_an_oracle():
     """Round-2 review C2: an ``oracle_*`` policy table sorting first must not be the one row that
     stands in for an all-on-demand fleet (oracles are reference-only and never selectable)."""
