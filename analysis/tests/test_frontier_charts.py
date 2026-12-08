@@ -282,3 +282,18 @@ def test_cached_catalog(results, monkeypatch):
     assert len(calls) == 3
     O.load_requests(runs, ["pk001"], columns=["counted"])
     assert len(calls) == 4
+
+
+def test_realised_losses_and_note():
+    P = pd.DataFrame({
+        "arm": ["spot-h9.8", "spot-h9.8", "spot-h9.8", "spot-ff", "spot-h2.3"],
+        "hazard": [9.8, 9.8, 9.8, np.nan, 2.3], "rep": [0, 0, 0, 0, 0],
+        "aggregated_instance_type": ["a", "a", "b", "a", "a"],
+        "aggregated_spot_fraction": [1.0, 1.0, 1.0, 1.0, 0.5],
+        "realized_hazard": [40.0, 60.0, 0.0, np.nan, 18.0]})
+    T = FC.realised_losses(P)
+    r = T.set_index(["spot_instance_types", "nominal_hazard"])
+    assert r.loc[("a", 9.8), "realised_median"] == 50.0 and r.loc[("a", 9.8), "n_runs"] == 2
+    assert r.loc[("b", 9.8), "realised_max"] == 0.0 and len(T) == 3
+    assert FC.loss_note(T, 9.8) == "realised losses/inst-day at nominal h=9.8: a 50, b 0"
+    assert FC.loss_note(T, 19.0) == "" and FC.realised_losses(P.drop(columns="realized_hazard")).empty

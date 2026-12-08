@@ -78,6 +78,11 @@ Other charts
   over counted requests: non-completed requests count as +inf, so a curve tops out at the
   completed share.
 * 10 winning shape along each arm's cost envelope: ``shapes.csv`` and an annotated chart.
+* ``12_realised_losses.csv``: realised spot losses per instance-day of the fitted-hazard arms per
+  (spot instance type(s), nominal hazard, replicate), from each run's ``realized_hazard``. Runs of
+  one pool at one hazard and seed share an eviction history, so with few seeds the realised rate
+  can be far from nominal and differ by instance type; every chart's top-right note gives the
+  realised rate per type at ``--headline-hazard``, plus ``--caveat`` text if given.
 * 11 trace replay vs fitted hazards (only when replay arms exist): per config, the change of
   ``usd_per_mtok`` (%), ``tok_s_per_gpu`` (%) and ``q_<slo>`` (points) versus the same
   candidate and load without evictions *of the same sweep* (replicate means), against hazard.
@@ -234,6 +239,41 @@ def set_replay_hazards(P: pd.DataFrame) -> dict:
         e = g["spot_days_window"].astype(float)
         _REPLAY_H[a] = float(g["spot_notices_window"].sum() / e.sum()) if e.sum() > 0 else math.nan
     return dict(_REPLAY_H)
+
+
+def realised_losses(P: pd.DataFrame) -> pd.DataFrame:
+    """Realised spot losses per instance-day of the fitted-hazard arms, per (spot instance
+    type(s), nominal hazard, replicate): the median and range over runs of each run's
+    ``realized_hazard`` (provider losses / spot instance-days over the horizon, from its summary).
+    Runs of a pool at one hazard and seed share one eviction history, so with few seeds the
+    realised rate can sit far from the nominal one and differ between instance types."""
+    if "realized_hazard" not in P or "arm" not in P:
+        return pd.DataFrame()
+    ev = P[P["arm"].astype(str).str.startswith("spot-h")].copy()
+    if not len(ev):
+        return pd.DataFrame()
+    roles = [c[:-len("_instance_type")] for c in ev.columns if c.endswith("_instance_type")]
+
+    def spot_types(r):
+        ts = {str(r[f"{k}_instance_type"]) for k in roles
+              if pd.notna(r.get(f"{k}_instance_type")) and float(r.get(f"{k}_spot_fraction") or 0) > 0}
+        return "+".join(sorted(ts))
+    ev["spot_instance_types"] = ev.apply(spot_types, axis=1)
+    ev["rep"] = ev["rep"] if "rep" in ev else 0
+    g = ev.groupby(["spot_instance_types", "hazard", "rep"])["realized_hazard"]
+    T = g.agg(n_runs="size", realised_median="median", realised_min="min", realised_max="max").reset_index()
+    return T.rename(columns={"hazard": "nominal_hazard"})
+
+
+def loss_note(T: pd.DataFrame, h: float) -> str:
+    """One line: realised losses / instance-day at nominal hazard ``h`` per spot instance type."""
+    if not len(T):
+        return ""
+    t = T[np.isclose(T["nominal_hazard"].astype(float), h)]
+    if not len(t):
+        return ""
+    m = t.groupby("spot_instance_types")["realised_median"].median().sort_values(ascending=False)
+    return f"realised losses/inst-day at nominal h={_hfmt(h)}: " + ", ".join(f"{k} {v:.3g}" for k, v in m.items())
 
 
 def _hfmt(h: float) -> str:
@@ -707,6 +747,8 @@ class Ctx:
         self.model, self.precision, self.out, self.slo, self.q_min = model, precision, out, slo, q_min
         self.min_completion = min_completion
         self.written: List[str] = []
+        self.caveat = ""  # stamped on every chart's subtitle line (e.g. "seed 1 only")
+        self.loss_note = ""  # realised-loss line under eviction charts' subtitles
 
     @property
     def tag(self) -> str:
@@ -717,6 +759,10 @@ class Ctx:
         fig.text(0.01, 1 - 0.06 / h, title, ha="left", va="top", fontsize=10.5, fontweight="bold", color=INK)
         fig.text(0.01, 1 - 0.30 / h, f"{self.tag}" + (f" · {sub}" if sub else ""), ha="left", va="top",
                  fontsize=7.5, color=INK2)
+        note = " · ".join(x for x in (self.caveat, self.loss_note) if x)
+        if note:
+            fig.text(0.99, 1 - 0.06 / h, note, ha="right", va="top", fontsize=6.8, color=SLOTS[7],
+                     fontstyle="italic")
 
     @staticmethod
     def top(fig) -> float:
@@ -1354,16 +1400,16 @@ def chart_replay(ctx: Ctx, C: pd.DataFrame, fitted: Optional[pd.DataFrame], slo:
 # ------------------------------------------------------------------------------ driver
 def run(results_dir: Path, out: Path, slo: str = "interactive", q_min: float = 0.95,
         headline_h: float = 9.8, progress: bool = True, min_completion: float = 0.95,
-        compare_fitted: Optional[Path] = None) -> dict:
+        compare_fitted: Optional[Path] = None, caveat: str = "") -> dict:
     """Load one model's results, write every chart and CSV into ``out``; returns findings.
     ``compare_fitted``: a fig dir (or its ``points_pooled.csv``) of a fitted-hazard sweep for
     chart 11."""
     with O.cached_catalog():
-        return _run(results_dir, out, slo, q_min, headline_h, progress, min_completion, compare_fitted)
+        return _run(results_dir, out, slo, q_min, headline_h, progress, min_completion, compare_fitted, caveat)
 
 
 def _run(results_dir: Path, out: Path, slo: str, q_min: float, headline_h: float, progress: bool,
-         min_completion: float, compare_fitted: Optional[Path]) -> dict:
+         min_completion: float, compare_fitted: Optional[Path], caveat: str = "") -> dict:
     _style()
     out.mkdir(parents=True, exist_ok=True)
     P, Q = load_points(results_dir, slo, progress)
@@ -1372,7 +1418,13 @@ def _run(results_dir: Path, out: Path, slo: str, q_min: float, headline_h: float
     plans = discover(results_dir)[1]
     model, prec = _model_of(Path(P["run_dir"].dropna().iloc[0]))
     ctx = Ctx(model, prec, out, slo, q_min, min_completion)
+    ctx.caveat = caveat
     set_hazards(P["hazard"].dropna().unique())
+    RL = realised_losses(P)
+    if len(RL):
+        RL.to_csv(out / "12_realised_losses.csv", index=False)
+        ctx.written.append("12_realised_losses.csv")
+    ctx.loss_note = loss_note(RL, headline_h)
     realised = set_replay_hazards(P)
     rp = P["arm"].str.startswith("replay-")
     if rp.any():
@@ -1414,6 +1466,10 @@ def _run(results_dir: Path, out: Path, slo: str, q_min: float, headline_h: float
     F.update(model=model, precision=prec, n_runs=int(len(P)), n_configs=int(len(C)),
              arms={a: int((C["arm"] == a).sum()) for a in arm_order(C["arm"].unique())})
     F["min_completion"] = min_completion
+    if len(RL):
+        F["realised_losses"] = RL.to_dict("records")
+    if caveat:
+        F["caveat"] = caveat
     (out / "findings.json").write_text(json.dumps(_finite(F), indent=1, sort_keys=True, default=_jsonable,
                                                   allow_nan=False))
     ctx.written.append("findings.json")
@@ -1486,6 +1542,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="chart 11: fig dir (or points_pooled.csv) of the fitted-hazard sweep to compare replay arms with")
     ap.add_argument("--fitted-h", action="append", default=[], metavar="AZ=H",
                     help="fitted hazard of a replayed trace's AZ (adds to / overrides TRACE_FITTED_H)")
+    ap.add_argument("--caveat", default="",
+                    help="note stamped on every chart (e.g. 'seed 1 only; seeds 2-3 pending')")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
     for kv in a.fitted_h:
@@ -1497,7 +1555,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             out = a.out / (rd.name[len("frontier-"):] if rd.name.startswith("frontier-") else rd.name)
         print(f"{rd} -> {out}", file=sys.stderr)
         F = run(rd, out, a.slo, a.q_min, a.headline_hazard, progress=not a.quiet, min_completion=a.min_completion,
-                compare_fitted=a.compare_fitted)
+                compare_fitted=a.compare_fitted, caveat=a.caveat)
         print(json.dumps({k: F[k] for k in ("model", "n_runs", "n_configs", "arms")}, default=_jsonable))
     return 0
 
