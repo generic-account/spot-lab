@@ -1607,11 +1607,12 @@ def _footer(fig, text: str, width: int = 150) -> float:
     return (0.16 * len(lines) + 0.06) / fig.get_figheight()
 
 
-def chart_shape_strip(ctx: Ctx, W: pd.DataFrame, ycol: str) -> dict:
+def chart_shape_strip(ctx: Ctx, W: pd.DataFrame, ycol: str, arms: Optional[Sequence[str]] = None) -> dict:
     """Chart 13: per arm row and grid speed, the winning config's instance type (colour) and
-    parallelism × replicas (label where it fits)."""
+    parallelism × replicas (label where it fits). ``arms``: the rows (default: arms with a
+    winner); an arm without any winner is an all-grey row."""
     from matplotlib.patches import Patch, Rectangle
-    arms = _strip_arms(W["arm"].unique()) if len(W) else []
+    arms = _strip_arms(arms if arms is not None else (W["arm"].unique() if len(W) else []))
     counts = W["types"].value_counts() if len(W) else pd.Series(dtype=int)
     types = sorted(counts.index, key=lambda t: (-counts[t], t))
     pal = {t: SLOTS[i] for i, t in enumerate(sorted(types[:8]))}
@@ -1653,7 +1654,8 @@ def chart_shape_strip(ctx: Ctx, W: pd.DataFrame, ycol: str) -> dict:
     for a in arms:
         if a.startswith("spot-h") and "spot-ff" in arms:
             agree[f"{a}_vs_spot-ff"] = s1 = shape_agreement(W, a, "spot-ff")
-            notes.append(f"h = {_hfmt(arm_hazard(a))} vs no evictions: {s1['same_shape']}/{s1['n']}")
+            notes.append(f"h = {_hfmt(arm_hazard(a))} vs no evictions: " +
+                         (f"{s1['same_shape']}/{s1['n']}" if s1["n"] else "no config meets any budget"))
     mixed = any(g["mixed"] for g in stats.get("segs", []))
     foot = ("; ".join(notes)
             + ". Same shape = same instance type(s), parallelism and replica count (load may differ)."
@@ -1918,7 +1920,7 @@ def chart_naive_regret(ctx: Ctx, T: pd.DataFrame, ycol: str) -> dict:
         return f"{v:+.0f} pts" if v is not None and np.isfinite(v) else "n/a"
 
     def _pct(v):
-        return f"{v:+.0f}%" if v is not None and np.isfinite(v) else "n/a"
+        return f"{v:+.0f}%" if v is not None and np.isfinite(v) else "n/a (no spot config meets it)"
     miss = "; ".join(f"h = {_hfmt(arm_hazard(a))}: {S[a]['naive_misses']}/{S[a]['n_budgets']} budgets "
                      f"(attainment {_pts(S[a]['median_d_q_pts_missed'])} median where it misses)" for a in arms)
     cost = " / ".join(_pct(S[a]["median_aware_vs_naive_predicted_pct_missed"]) for a in arms)
@@ -2073,7 +2075,7 @@ def shape_charts(ctx: Ctx, C: pd.DataFrame, QB: pd.DataFrame, headline_h: float)
     W = winners(C, QB, ctx.q_min, ycol)
     _SPEED_XMAX[0] = _speed_xmax(W["speed"]) if len(W) else math.inf
     out: dict = {"cost_metric": ycol}
-    out["shape_strip"] = chart_shape_strip(ctx, W, ycol)
+    out["shape_strip"] = chart_shape_strip(ctx, W, ycol, list(C["arm"].unique()))
     out["shape_size"] = chart_shape_size(ctx, W)
     T = naive_regret(C, QB, ctx.q_min, ycol)
     out["naive_regret"] = chart_naive_regret(ctx, T, ycol)
