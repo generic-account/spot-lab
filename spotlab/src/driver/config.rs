@@ -731,6 +731,8 @@ impl EngineConfig {
     pub(crate) fn decode_router(&self) -> RouterConfig {
         self.decode_router.clone().unwrap_or_else(|| match &self.router {
             Some(RouterConfig::SpotWeave {}) => RouterConfig::SpotWeave {},
+            // Weight 1: a token of KV the decoder holds against a token of transfer
+            // (Dynamo's KV-router weighting; inference-lab's default).
             _ => RouterConfig::KvAwareDecode { load_weight: 1.0 },
         })
     }

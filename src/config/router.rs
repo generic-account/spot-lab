@@ -56,9 +56,9 @@ pub enum RouterConfig {
         load_weight: f64,
     },
     /// Decode-side counterpart for hand-offs: minimise `(context − prompt
-    /// prefix resident in the decoder's HBM) + load_weight × running
-    /// sequences`, in tokens — the KV the transfer must move plus the
-    /// decode batch it joins. Decoders whose free KV cannot hold the
+    /// prefix resident in the decoder's HBM) + load_weight × KV its
+    /// sequences hold`, in tokens — the KV the transfer must move plus the
+    /// decode batch it joins (Dynamo's KV-router cost). Decoders whose free KV cannot hold the
     /// context are passed over while any can.
     KvAwareDecode {
         #[serde(default = "default_decode_load_weight")]
@@ -75,9 +75,10 @@ fn default_load_weight() -> f64 {
     1.0
 }
 
-/// One running sequence weighs one block of transfer by default.
+/// One token of KV a decoder already holds weighs one token of transfer
+/// by default (Dynamo's KV router default weighting).
 fn default_decode_load_weight() -> f64 {
-    64.0
+    1.0
 }
 
 impl Default for RouterConfig {
@@ -124,7 +125,7 @@ mod tests {
         let kv: RouterConfig = toml::from_str("policy = \"kv_aware\"").unwrap();
         assert_eq!(kv, RouterConfig::KvAware { load_weight: 1.0 });
         let kd: RouterConfig = toml::from_str("policy = \"kv_aware_decode\"").unwrap();
-        assert_eq!(kd, RouterConfig::KvAwareDecode { load_weight: 64.0 });
+        assert_eq!(kd, RouterConfig::KvAwareDecode { load_weight: 1.0 });
         let sw: RouterConfig = toml::from_str("policy = \"spotweave\"").unwrap();
         assert_eq!(sw, RouterConfig::SpotWeave {});
     }

@@ -25,6 +25,18 @@ impl Engine {
             return Ok(None);
         }
         let mut signals = workers.routing_signals(req, workers.router.prefix_signal());
+        if source.is_some() {
+            // Hand-offs already routed to a decoder hold only their pinned
+            // prefix there until their transfer lands; count the rest, as a
+            // router tracking what it routed would.
+            for (parked, slot) in self.parked.values() {
+                if let Some(i) = workers.routable.iter().position(|&s| s == *slot) {
+                    let pinned = parked.decode_cached_tokens.unwrap_or(0);
+                    signals[i].active_kv_tokens +=
+                        u64::from(parked.num_computed_tokens.saturating_sub(pinned));
+                }
+            }
+        }
         let mut estimates = workers.router.wants_timing_estimates().then(|| match source {
             Some((sp, slot)) => {
                 let source = self.topology.pools[sp].worker(slot);

@@ -225,7 +225,7 @@ fn disaggregated_kv_aware_pools_are_unchanged() {
         .unwrap()
         .with_routers(
             &RouterConfig::KvAware { load_weight: 1.0 },
-            &RouterConfig::KvAwareDecode { load_weight: 64.0 },
+            &RouterConfig::KvAwareDecode { load_weight: 1.0 },
         );
     // WP3: default P/D connector is now Nixl at every P (was FirstTokenWithKv at P = 1).
     // conv-pipe (moved): hand-offs start inside the retirement step and outputs commit at

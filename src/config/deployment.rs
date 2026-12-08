@@ -403,7 +403,7 @@ alpha = 0.5
         assert_eq!(b200.router, RouterConfig::LeastLoaded {});
         assert_eq!(
             *b200.decode_router(),
-            RouterConfig::KvAwareDecode { load_weight: 64.0 }
+            RouterConfig::KvAwareDecode { load_weight: 1.0 }
         );
         assert_eq!(b200.cluster().num_workers, 4);
         assert_eq!(b200.time_correction, None);
@@ -426,7 +426,7 @@ alpha = 0.5
         // No per-entry decode_router: the shared block applies.
         assert_eq!(
             *gh.decode_router(),
-            RouterConfig::KvAwareDecode { load_weight: 64.0 }
+            RouterConfig::KvAwareDecode { load_weight: 1.0 }
         );
         assert_eq!(gh.hardware.name, "GH200");
         assert_eq!(gh.scheduler.max_num_batched_tokens, 4096);

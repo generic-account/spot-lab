@@ -421,7 +421,7 @@ a KV-aware front end sees it, not the scheduler's admission-time lookup.
 |-------|------|---------|-------------|
 | `policy` | String | `"round_robin"` | `round_robin`, `least_loaded`, `prefix_affinity`, `kv_aware`, `kv_aware_decode` |
 | `max_load_ratio` | F64 | unset | `prefix_affinity` only: pass over the prefix holder for the least-loaded replica when its requests in system exceed `max_load_ratio ×` the pool mean (bounded-load affinity) |
-| `load_weight` | F64 | 1.0 / 64.0 | `kv_aware`: weight on the replica's queued prefill tokens. `kv_aware_decode`: tokens of transfer one running sequence is worth (default one 64-token block) |
+| `load_weight` | F64 | 1.0 | `kv_aware`: weight on the replica's queued prefill tokens. `kv_aware_decode`: tokens of transfer one token of KV the decoder already holds is worth (default 1, Dynamo's weighting) |
 
 - `round_robin` cycles through the replicas.
 - `least_loaded` picks the fewest requests in system (running + waiting),
@@ -434,8 +434,10 @@ a KV-aware front end sees it, not the scheduler's admission-time lookup.
   already ahead of it, in tokens. A prefill-side policy: on a decode pool
   the load term is always zero.
 - `kv_aware_decode` minimises `(context − prompt prefix resident in the
-  decoder's HBM) + load_weight × running sequences`: the KV the hand-off
-  must move plus the decode batch it joins, in tokens. Decoders whose free
+  decoder's HBM) + load_weight × KV the decoder's sequences hold`
+  (referenced blocks plus hand-offs in flight to it): the KV the hand-off
+  must move plus the decode batch it joins, in tokens — Dynamo's KV-router
+  cost (`overlap_score_weight × prefill blocks + active decode blocks`). Decoders whose free
   KV cannot hold the incoming context are passed over while any can.
 
 The summary's `router` section (and `decode_router` on a disaggregated

@@ -748,7 +748,7 @@ bandwidth = 1e12
                 .unwrap()
                 .with_routers(
                     &RouterConfig::LeastLoaded {},
-                    &RouterConfig::KvAwareDecode { load_weight: 64.0 },
+                    &RouterConfig::KvAwareDecode { load_weight: 1.0 },
                 ),
         );
         for i in 0..2u64 {
@@ -773,7 +773,7 @@ bandwidth = 1e12
         // The prefill-side kv_aware policy has almost no load signal on a
         // decode pool (under default NIXL decoders only run a 1-token recompute
         // pass, never full prefills) and piles hand-offs onto the first
-        // decoder; kv_aware_decode weighs running sequences and spreads evenly.
+        // decoder; kv_aware_decode weighs the KV each decoder holds and spreads.
         let build = |decode: RouterConfig| {
             let (mut cluster, model, sched) = small_dense_parts();
             cluster.num_workers = 4;
@@ -808,11 +808,13 @@ bandwidth = 1e12
             vec![16, 15, 1, 0]
         );
 
-        let mut kd = build(RouterConfig::KvAwareDecode { load_weight: 64.0 });
+        let mut kd = build(RouterConfig::KvAwareDecode { load_weight: 1.0 });
         cold(&mut kd);
+        // Was [8, 8, 8, 8] when the load was a count of running sequences:
+        // held KV grows as sequences decode, so the split is no longer exact.
         assert_eq!(
             kd.decode_router_stats().unwrap().per_worker,
-            vec![8, 8, 8, 8]
+            vec![9, 7, 8, 8]
         );
         // Prefill pool kept its own (least-loaded) policy.
         assert_eq!(kd.router_stats().total(), 32);
@@ -842,6 +844,46 @@ bandwidth = 1e12
         let per_block = model.kv_storage_bytes(16);
         assert_eq!(h.bytes_skipped, 32 * 32 * per_block);
         assert_eq!(h.bytes, 32 * 33 * per_block);
+    }
+
+    /// Regression: hand-offs sharing a long prompt prefix (a common system
+    /// prompt) spread over the decoders. `kv_aware_decode` once priced each
+    /// running sequence at one token of transfer (spotlab's default weight),
+    /// so the decoder holding the shared prefix took every hand-off; it now
+    /// weighs the KV each decoder holds, in-flight hand-offs included.
+    #[test]
+    fn kv_aware_decode_spreads_hand_offs_with_a_shared_prefix() {
+        let (mut cluster, model, sched) = small_dense_parts();
+        cluster.num_workers = 4;
+        let topo = DisaggTopology {
+            prefill: cluster.clone(),
+            decode: cluster,
+            kv_link_bw: Some(1e12),
+        };
+        let mut engine = Engine::new(
+            Topology::from_disagg(&topo, model, sched)
+                .unwrap()
+                .with_routers(
+                    &RouterConfig::LeastLoaded {},
+                    &RouterConfig::KvAwareDecode { load_weight: 1.0 },
+                ),
+        );
+        for i in 0..32u64 {
+            let mut r = Request::new(format!("r{i}"), 0, i as f64 * 0.001, 512, 200);
+            // 24 shared blocks, then 8 of the request's own.
+            r.prompt_block_hashes = (1..=24)
+                .chain((1..=8).map(|b| 100_000 * (i + 1) + b))
+                .collect();
+            engine.submit(r);
+        }
+        run_until(&mut engine, 32);
+        let st = engine.decode_router_stats().unwrap();
+        let per = &st.per_worker;
+        assert_eq!(per.iter().sum::<u64>(), 32);
+        assert!(
+            per.iter().all(|&n| (6..=10).contains(&n)),
+            "hand-offs should spread over all four decoders: {per:?}"
+        );
     }
 
     /// Prefill and decode pools on the b200 preset with no `kv_link_bw`:

@@ -63,6 +63,12 @@ pub struct WorkerSignal {
     pub kv_util: f64,
     /// Tokens of context the target's free KV blocks could hold right now.
     pub free_kv_tokens: u64,
+    /// KV the target's sequences hold or are about to, in tokens: its
+    /// referenced blocks (reclaimable prefix-cache content does not count)
+    /// and, when routing a hand-off to a decode pool, the part of each
+    /// hand-off already routed there whose blocks are still in flight. The
+    /// decode load Dynamo's KV router scores (its active blocks).
+    pub active_kv_tokens: u64,
     /// Estimated prompt tokens the target holds for this request. Which
     /// tiers count depends on what the router asked for
     /// (`Router::prefix_signal`): any tier, or HBM-resident only. `None`
@@ -377,10 +383,13 @@ impl Router for KvAware {
 
 /// Decode-side routing for hand-offs. Minimise the KV the transfer must
 /// move (context minus the prompt prefix resident in the decoder's HBM, in
-/// tokens) plus `load_weight` × the decoder's running sequences — the
-/// batch the request joins, whose every step it lengthens. Decoders whose
-/// free KV cannot hold the incoming context are passed over while any can;
-/// if none can, the cheapest is chosen and the request waits there.
+/// tokens) plus `load_weight` × the KV the decoder's sequences already hold
+/// (`active_kv_tokens`) — the batch the request joins, whose every step
+/// reads that KV. Both terms are tokens of KV, as in Dynamo's KV router
+/// (`overlap_score_weight × prefill blocks + active decode blocks`); the
+/// default `load_weight = 1` is its default weighting. Decoders whose free
+/// KV cannot hold the incoming context are passed over while any can; if
+/// none can, the cheapest is chosen and the request waits there.
 #[derive(Debug)]
 pub struct KvAwareDecode {
     pub load_weight: f64,
@@ -397,7 +406,7 @@ impl Router for KvAwareDecode {
         let context = req.num_prompt_tokens;
         let cost = |w: &WorkerSignal| {
             let resident = w.cached_prefix_tokens.unwrap_or(0).min(context);
-            (context - resident) as f64 + self.load_weight * w.running as f64
+            (context - resident) as f64 + self.load_weight * w.active_kv_tokens as f64
         };
         let fits = |w: &WorkerSignal| {
             let resident = w.cached_prefix_tokens.unwrap_or(0).min(context) as u64;
@@ -561,6 +570,7 @@ mod tests {
             queued_prefill_tokens: queued,
             kv_util: 0.0,
             free_kv_tokens: u64::MAX,
+            active_kv_tokens: 0,
             cached_prefix_tokens: cached,
         }
     }
@@ -690,34 +700,46 @@ mod tests {
         assert_eq!(idx(&ws, r.route(&req(1000), &ws, 0.0)), 0);
     }
 
+    /// A decode signal: `active` tokens of KV held, `cached` resident prefix.
+    fn dsig(active: u64, cached: u32) -> WorkerSignal {
+        WorkerSignal {
+            active_kv_tokens: active,
+            ..sig(0, 0, 0, Some(cached))
+        }
+    }
+
     #[test]
-    fn kv_aware_decode_prices_transfer_and_batch_and_checks_fit() {
-        let mut r = KvAwareDecode { load_weight: 64.0 };
-        // Cold context everywhere: pick the smallest running batch.
-        let ws = ids(vec![
-            sig(10, 0, 0, Some(0)),
-            sig(3, 0, 0, Some(0)),
-            sig(7, 0, 0, Some(0)),
-        ]);
+    fn kv_aware_decode_prices_transfer_and_held_kv_and_checks_fit() {
+        let mut r = KvAwareDecode { load_weight: 1.0 };
+        // Cold context everywhere: pick the decoder holding the least KV.
+        let ws = ids(vec![dsig(10_000, 0), dsig(3_000, 0), dsig(7_000, 0)]);
         assert_eq!(idx(&ws, r.route(&req(1024), &ws, 0.0)), 1);
-        // A decoder holding 512 of 1024 saves 512 tokens of transfer, worth
-        // 8 running sequences at load_weight 64: 10 running (512 + 640 =
-        // 1152) beats 3 running cold (1024 + 192 = 1216).
-        let ws = ids(vec![sig(10, 0, 0, Some(512)), sig(3, 0, 0, Some(0))]);
+        // A decoder holding 512 of 1024 saves 512 tokens of transfer: it wins
+        // while it holds under 512 tokens more KV than the cold one
+        // (512 + 3400 = 3912 < 1024 + 3000 = 4024) …
+        let ws = ids(vec![dsig(3_400, 512), dsig(3_000, 0)]);
         assert_eq!(idx(&ws, r.route(&req(1024), &ws, 0.0)), 0);
-        // With 12 running the holder loses: 512 + 768 = 1280 > 1216.
-        let ws = ids(vec![sig(12, 0, 0, Some(512)), sig(3, 0, 0, Some(0))]);
+        // … and loses past it (512 + 3600 = 4112 > 4024).
+        let ws = ids(vec![dsig(3_600, 512), dsig(3_000, 0)]);
         assert_eq!(idx(&ws, r.route(&req(1024), &ws, 0.0)), 1);
+        // Regression: the load is KV in tokens, not a count of running
+        // sequences. A holder of a long prompt prefix with a far bigger batch
+        // than an idle decoder no longer takes every hand-off: 30 running
+        // sequences of 8k context vs none.
+        let mut busy = dsig(30 * 8192, 7000);
+        busy.running = 30;
+        let ws = ids(vec![busy, dsig(0, 0)]);
+        assert_eq!(idx(&ws, r.route(&req(8192), &ws, 0.0)), 1);
         // The emptiest decoder can't fit the context: skipped for one that can.
-        let mut ws = ids(vec![sig(0, 0, 0, Some(0)), sig(5, 0, 0, Some(0))]);
+        let mut ws = ids(vec![dsig(0, 0), dsig(5_000, 0)]);
         ws[0].free_kv_tokens = 100;
         assert_eq!(idx(&ws, r.route(&req(1024), &ws, 0.0)), 1);
         // A holder needs room only for what it lacks.
-        let mut ws = ids(vec![sig(0, 0, 0, Some(1000)), sig(5, 0, 0, Some(0))]);
+        let mut ws = ids(vec![dsig(0, 1000), dsig(5_000, 0)]);
         ws[0].free_kv_tokens = 100;
         assert_eq!(idx(&ws, r.route(&req(1024), &ws, 0.0)), 0);
         // Nobody fits: cheapest anyway.
-        let mut ws = ids(vec![sig(4, 0, 0, Some(0)), sig(2, 0, 0, Some(0))]);
+        let mut ws = ids(vec![dsig(4_000, 0), dsig(2_000, 0)]);
         ws[0].free_kv_tokens = 0;
         ws[1].free_kv_tokens = 0;
         assert_eq!(idx(&ws, r.route(&req(1024), &ws, 0.0)), 1);
