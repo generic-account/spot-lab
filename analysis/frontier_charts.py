@@ -97,6 +97,7 @@ import math
 import os
 import re
 import sys
+import textwrap
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple
 
@@ -1037,8 +1038,21 @@ def chart_shapes(ctx: Ctx, envs: pd.DataFrame, headline_h: float) -> pd.DataFram
     show = [a for a in ("on-demand", f"spot-h{_hfmt(headline_h)}") if a in set(S["arm"])]
     if len(show) < 2:
         show = arm_order(S["arm"].unique())[:2]
-    n_key = max([int((S["arm"] == a).sum()) for a in show] + [1])
-    key_h = 0.15 * n_key + 0.2
+    width = max(40, 150 // max(len(show), 1))  # monospace chars that fit one panel at 5.9 pt
+
+    def key_lines(a: str) -> list[str]:
+        out = []
+        for _, r in S[S["arm"] == a].iterrows():
+            pol = f", {r['policy_label']}" if a != "on-demand" and r.get("policy_label") else ""  # od: any
+            txt = (f"{r['shape']} @{r['load']:g}× load{pol}  "
+                   f"({r[X]:.0f} tok/s, ${r['usd_per_mtok']:.3g}/Mtok)")
+            out += textwrap.wrap(txt, width - 4, initial_indent=f"{int(r['rank']):>2}  ",
+                                 subsequent_indent="    ", break_on_hyphens=False)
+        return out
+
+    keys_by = {a: key_lines(a) for a in show}
+    n_key = max([len(k) for k in keys_by.values()] + [1])
+    key_h = 0.115 * n_key + 0.2
     fig = plt.figure(figsize=(7.8, 3.9 + key_h))
     gs = fig.add_gridspec(2, max(len(show), 1), height_ratios=[3.3, key_h], hspace=0.32, wspace=0.12)
     axes = [fig.add_subplot(gs[0, i]) for i in range(max(len(show), 1))]
@@ -1049,13 +1063,10 @@ def chart_shapes(ctx: Ctx, envs: pd.DataFrame, headline_h: float) -> pd.DataFram
         e = S[S["arm"] == a]
         st = arm_style(a)
         ax.plot(e[X], e["usd_per_mtok"], color=st["color"], ls=st["ls"], marker=st["marker"], ms=4, lw=1.4)
-        keys = []
         for i, (_, r) in enumerate(e.iterrows()):
             ax.annotate(str(int(r["rank"])), (r[X], r["usd_per_mtok"]), xytext=(-7, 3) if i % 2 else (4, -9),
                         textcoords="offset points", fontsize=6.5, color=INK)
-            pol = f", {r['policy_label']}" if a != "on-demand" and r.get("policy_label") else ""  # od: any
-            keys.append(f"{int(r['rank']):>2}  {r['shape']} @{r['load']:g}× load{pol}  "
-                        f"({r[X]:.0f} tok/s, ${r['usd_per_mtok']:.3g}/Mtok)")
+        keys = keys_by[a]
         _log_axis(ax, "x")
         _log_axis(ax, "y")
         ax.set_title(arm_label(a), loc="left", fontsize=8)
