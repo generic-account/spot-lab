@@ -1048,6 +1048,13 @@ def frontier_points(req: pd.DataFrame, ts_fleet: pd.DataFrame, gpus, by: Optiona
       (attributed to the release window, so tails past t_end count).
     * ``scheduled_tok_s_per_gpu`` (with ``ts_role``): Σ in-window ``ts_role.output_tokens`` over all
       roles: scheduled work including passes later rolled back by kills.
+    * Latency (counted requests): ``n_counted``, ``n_completed``, ``completion`` = n_completed /
+      n_counted; ``ttft_p50_s``, ``ttft_p90_s`` over completed requests; ``tpot_p50_s``,
+      ``tpot_p90_s`` over completed requests with a TPOT (≥ 2 output tokens).
+    * Cost (with ``ts_role``): ``cost_usd`` = Σ in-window ``ts_role.cost_total_usd`` + Σ in-window
+      ``ts_fleet.transfer_usd`` (the window's share of ``bill.total``, `cost_by`);
+      ``usd_per_mtok`` = cost_usd / committed_tokens × 1e6 (NaN at zero committed output);
+      ``usd_per_request`` = cost_usd / n_completed (NaN with no completed request).
 
     Windows and GPU-seconds are computed per run and summed, so groups spanning several runs
     (``by=["candidate_key"]`` over reps) are averages, not inflated. ``gpus``: a number, a
@@ -1067,6 +1074,8 @@ def frontier_points(req: pd.DataFrame, ts_fleet: pd.DataFrame, gpus, by: Optiona
     if ts_role is not None:
         w = ts_role[ts_role["in_window"].astype(bool)]
         U["scheduled_tokens"] = _groupby(w, unit)["output_tokens"].sum().astype("float64")
+        tr = _groupby(fl, unit)["transfer_usd"].sum().astype("float64") if "transfer_usd" in fl else 0.0
+        U["cost_usd"] = _groupby(w, unit)["cost_total_usd"].sum().astype("float64").add(tr, fill_value=0.0)
     if isinstance(gpus, str):
         U["gpus"] = _groupby(req, unit)[gpus].first().astype("float64")
     elif isinstance(gpus, (int, float)):
@@ -1082,7 +1091,8 @@ def frontier_points(req: pd.DataFrame, ts_fleet: pd.DataFrame, gpus, by: Optiona
     if extra:
         U = U.join(_groupby(req, unit)[extra].first())
     U = U.reset_index()
-    sums = ["window_s", "gpu_s", "committed_tokens", "delivered_tokens"] + (["scheduled_tokens"] if ts_role is not None else [])
+    sums = ["window_s", "gpu_s", "committed_tokens", "delivered_tokens"] + \
+        (["scheduled_tokens", "cost_usd"] if ts_role is not None else [])
     G = _groupby(U, by)
     out = G[sums].sum(min_count=1)
     out.insert(0, "n_runs", G.size())
@@ -1090,10 +1100,22 @@ def frontier_points(req: pd.DataFrame, ts_fleet: pd.DataFrame, gpus, by: Optiona
     sp = (1.0 / done["tpot_s"].astype("float64")).groupby([done[k] for k in by], dropna=False)
     out = out.join(pd.DataFrame({"n": sp.size(), "user_tok_s_p50": sp.median(), "user_tok_s_mean": sp.mean()}),
                    how="left")
+    comp = r[r["status"] == "completed"]
+    kc = [comp[k] for k in by]
+    ttft = comp["ttft_s"].astype("float64").groupby(kc, dropna=False)
+    tpot = done["tpot_s"].astype("float64").groupby([done[k] for k in by], dropna=False)
+    lat = pd.DataFrame({"n_counted": _groupby(r, by).size(), "n_completed": comp.groupby(kc, dropna=False).size(),
+                        "ttft_p50_s": ttft.quantile(0.5), "ttft_p90_s": ttft.quantile(0.9),
+                        "tpot_p50_s": tpot.quantile(0.5), "tpot_p90_s": tpot.quantile(0.9)})
+    out = out.join(lat, how="left")
+    out[["n_counted", "n_completed"]] = out[["n_counted", "n_completed"]].fillna(0).astype("int64")
+    out["completion"] = out["n_completed"] / out["n_counted"].where(out["n_counted"] > 0)
     out["tok_s_per_gpu"] = out["committed_tokens"] / out["gpu_s"]
     out["delivered_tok_s_per_gpu"] = out["delivered_tokens"] / out["gpu_s"]
     if ts_role is not None:
         out["scheduled_tok_s_per_gpu"] = out["scheduled_tokens"] / out["gpu_s"]
+        out["usd_per_mtok"] = out["cost_usd"] / out["committed_tokens"].where(out["committed_tokens"] > 0) * 1e6
+        out["usd_per_request"] = out["cost_usd"] / out["n_completed"].where(out["n_completed"] > 0)
     return out.reset_index()
 
 

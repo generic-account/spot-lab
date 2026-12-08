@@ -1,0 +1,1095 @@
+"""Load-frontier charts and tidy CSVs (docs/design/frontier.md "Plan, outputs and analysis").
+
+CLI::
+
+    python -m analysis.frontier_charts RESULTS_DIR [RESULTS_DIR ...] --out FIG_DIR
+        [--slo interactive] [--q-min 0.95] [--headline-hazard 9.8]
+
+``RESULTS_DIR`` holds one model's frontier sweep: any number of runs dirs (a dir with
+``index.jsonl``; shards are merged, a planner key keeps its first ok run) and the plan dir(s)
+(``plan.jsonl``) whose meta the runs rejoin. With one results dir the figures go to
+``FIG_DIR``; with several, to ``FIG_DIR/<model>/``. Every chart is written as PNG (dpi 200) and
+PDF, and every chart's data as CSV next to it.
+
+Arms (one fixed colour each, on every chart)
+--------------------------------------------
+* ``on-demand``: all-on-demand fleets (spot fraction 0 in every role), failure-free runs. The
+  planner shares these across hazards (no evictions), so the same curve is the on-demand option
+  at every hazard.
+* ``spot-ff``: fleets with any spot capacity (spot fraction > 0 in some role), failure-free.
+* ``spot-h<h>``: the same fleets in the ``long_horizon`` runs at hazard ``h`` evictions per
+  instance-day (``[frontier].hazards``; fitted ``regime_compound_k2`` process).
+
+A *config* is (candidate, arrival-rate multiplier, arm). Fleet type: ``on-demand`` (spot
+fraction 0), ``spot`` (every role all-spot), ``mixed`` (otherwise).
+
+Metrics (per run, from `analysis.outputs.frontier_points`; window = [t_warm, t_end))
+------------------------------------------------------------------------------------
+* ``user_tok_s_p50`` (x of charts 1-3, 10): per-user speed, the median of 1 / ``tpot_s`` over
+  counted, completed requests with a TPOT (≥ 2 output tokens). Undefined (NaN) with no completed
+  request: such a config is not plotted.
+* ``tok_s_per_gpu`` (chart 1): committed output tokens per GPU-second, Σ in-window
+  ``ts_fleet.committed_tokens`` / (GPUs × window seconds). GPUs = Σ roles replicas × TP × PP.
+* ``cost_usd``: the window's bill, Σ in-window ``ts_role.cost_total_usd`` + ``ts_fleet.transfer_usd``.
+* ``usd_per_mtok`` (chart 2): cost_usd / committed output tokens × 1e6; undefined at zero
+  committed output.
+* ``usd_per_request`` (chart 3): cost_usd / counted completed requests; undefined with none.
+* ``ttft_p50_s``, ``ttft_p90_s``, ``tpot_p50_s``, ``tpot_p90_s``, ``completion``: latency
+  quantiles over counted completed requests and the completed share of counted requests.
+* ``q_<slo>``: the run's attainment of the named SLO (``slo_fail_<slo> == 0`` over counted
+  requests; non-completed requests fail).
+
+SLO-budget metrics (charts 4, 5)
+--------------------------------
+For a TPOT budget ``b`` (required per-user speed ``1/b`` tok/s; a fixed log grid of
+``SPEED_GRID`` speeds), a request meets the budget when it is counted, completed, meets the TTFT
+rule and max-gap term of ``--slo`` (``a_s + b_s_per_input_token × input``, from each run's
+``run.toml``) and has ``tpot_s ≤ b`` (a null TPOT, i.e. one output token, passes, as in the
+simulator). ``q(b)`` = met / counted, recomputed from ``requests.parquet``
+(`analysis.outputs.recompute_slo`). A config *meets* ``b`` when its replicate-mean ``q(b) ≥
+q_min``. Per arm and ``b``, the cheapest meeting config by ``usd_per_mtok`` (and, separately, by
+``usd_per_request``) is plotted. The crossover for hazard ``h`` is the smallest required speed at
+which the cheapest on-demand config is cheaper than the cheapest spot config at ``h`` (or no
+spot config meets the budget while an on-demand one does), with every faster budget likewise.
+Phase chart (5): for each (budget, hazard) cell, the winning fleet type among on-demand configs
+and the spot/mixed configs at that hazard (hazard 0 row = failure-free).
+
+Other charts
+------------
+* 6 eviction penalty: for the configs on the ``spot-ff`` cost envelope (chart 2), the % change of
+  ``usd_per_mtok`` and of ``tpot_p90_s`` at each hazard versus the matched failure-free config
+  (same candidate, load); thin line per config, bold median.
+* 7 eviction anatomy: one long-horizon run with a kill in the window (prefers ``full`` outputs,
+  the highest hazard, the headline config): committed tok/s, TTFT and TPOT p50/p90 of requests
+  released per 30 s bin, and NIC-busy seconds per second by class (``nic_s_handoff``,
+  ``nic_s_rec``, ``nic_s_wl``), from 5 min before to 15 min after the kill.
+* 8 cost breakdown: $/Mtok of the cost-envelope configs split by bill category (``ts_role``
+  cost columns and transfer; refunds below zero).
+* 9 TTFT and TPOT CDFs of the headline config (the cheapest config at ``--headline-hazard``
+  meeting ``--slo`` at q_min; fallback the cheapest spot config) failure-free vs each hazard,
+  over counted requests: non-completed requests count as +inf, so a curve tops out at the
+  completed share.
+* 10 winning shape along each arm's cost envelope: ``shapes.csv`` and an annotated chart.
+
+Pooling: replicates (``rep``) of a config are pooled by the mean of each per-run metric, with
+min / max as ``<metric>_lo`` / ``<metric>_hi`` (error bars on envelope points where n_reps > 1).
+Envelopes (`analysis.pareto.nondominated`): upper-right for throughput (max both), lower-right
+for cost (max speed, min cost), per arm, over the pooled configs; points are not SLO-filtered.
+
+Caveats carried on every chart: absolute costs and speeds are "vLLM 0.32-class" (AISim
+calibrated timing, compute only: TTFT is optimistic); lead with relative comparisons.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Iterable, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+
+from . import outputs as O
+from .figures import style as ST
+from .pareto import nondominated
+
+import matplotlib.pyplot as plt  # noqa: E402  (style selects Agg)
+from matplotlib.lines import Line2D  # noqa: E402
+
+# ------------------------------------------------------------------------------ constants
+HAZ = "axis_environment.h_per_instance_day"
+LOAD = "axis_frontier.arrival_rate_multiplier"
+CONC = "axis_frontier.concurrency"
+ROLES = ("aggregated", "prefill", "decode")
+SPEED_GRID = np.round(np.geomspace(2.0, 500.0, 49), 3)  # required per-user tok/s (TPOT budget = 1/s)
+HEADLINE_HAZARDS = (2.3, 9.8, 19.0)
+COST_PARTS = ("serving", "idle", "startup", "standby", "noticed", "transfer")
+METRICS = ("user_tok_s_p50", "user_tok_s_mean", "tok_s_per_gpu", "delivered_tok_s_per_gpu", "cost_usd",
+           "usd_per_mtok", "usd_per_request", "ttft_p50_s", "ttft_p90_s", "tpot_p50_s", "tpot_p90_s",
+           "completion", "committed_tokens", "n_counted", "n_completed", "kills")
+REQ_COLS = ["counted", "status", "ttft_s", "tpot_s", "max_gap_s", "input_tokens", "delivered_tokens"]
+REQ_BATCH = 8
+
+# Palette: the dataviz reference palette (light mode), slots in the documented order. Checked with
+# its validate_palette.js: all 8 slots pass on adjacent pairs (worst CVD ΔE 11.8, normal 20.5); the
+# fleet-type trio (slots 1-3) passes on all pairs (CVD 12.6). Slots 2-5 are below 3:1 contrast on
+# white, so every arm also has its own marker and dash, and every chart ships its data as CSV.
+# Arms share a chart beyond the all-pairs cap of 3, hence the marker / dash encoding.
+SLOTS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+INK, INK2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
+ARM_MARKERS = ["o", "s", "^", "D", "v", "P", "X", "h"]
+ARM_DASH = ["-", "--", "-", "-.", ":", (0, (5, 1, 1, 1)), (0, (1, 1)), "--"]
+FLEET_COLORS = {"on-demand": SLOTS[0], "spot": SLOTS[1], "mixed": SLOTS[2]}  # all-pairs-valid trio
+NIC_CLASSES = (("nic_s_handoff", "P/D hand-off", SLOTS[5]), ("nic_s_rec", "recovery", SLOTS[6]),
+               ("nic_s_wl", "weight load", SLOTS[7]))
+PART_COLORS = dict(zip(COST_PARTS + ("refunded",), SLOTS[:7]))
+
+
+# ------------------------------------------------------------------------------ arms
+def arm_key(fleet: str, mode: str, hazard) -> Optional[str]:
+    """``on-demand`` / ``spot-ff`` / ``spot-h<h>`` (None for runs outside the frontier arms:
+    on-demand fleets in eviction runs duplicate the failure-free curve)."""
+    if mode == "failure_free":
+        return "on-demand" if fleet == "on-demand" else "spot-ff"
+    if mode == "long_horizon" and fleet != "on-demand" and hazard is not None and np.isfinite(hazard):
+        return f"spot-h{_hfmt(hazard)}"
+    return None
+
+
+def _hfmt(h: float) -> str:
+    return f"{float(h):g}"
+
+
+def arm_hazard(arm: str) -> float:
+    return float(arm[6:]) if arm.startswith("spot-h") else 0.0
+
+
+def arm_order(arms: Iterable[str]) -> List[str]:
+    arms = set(arms)
+    return [a for a in ("on-demand", "spot-ff") if a in arms] + sorted(
+        (a for a in arms if a.startswith("spot-h")), key=arm_hazard)
+
+
+def arm_label(arm: str) -> str:
+    if arm == "on-demand":
+        return "On-demand"
+    if arm == "spot-ff":
+        return "Spot, no evictions"
+    return f"Spot, h = {_hfmt(arm_hazard(arm))}/day"
+
+
+def arm_style(arm: str) -> dict:
+    """Fixed colour / marker / dash per arm, independent of which arms a chart shows: slots 1-5
+    for on-demand, spot-ff and the three trace-fitted hazards; other hazards take slots 6-8."""
+    if arm == "on-demand":
+        i = 0
+    elif arm == "spot-ff":
+        i = 1
+    else:
+        h = arm_hazard(arm)
+        hits = [j for j, x in enumerate(HEADLINE_HAZARDS) if abs(x - h) < 1e-9]
+        i = 2 + hits[0] if hits else 5 + (int(round(h * 1000)) % 3)
+    return {"color": SLOTS[i], "marker": ARM_MARKERS[i], "ls": ARM_DASH[i]}
+
+
+def fleet_type(spot_fracs: Sequence[float]) -> str:
+    s = [float(x) for x in spot_fracs if x is not None and not (isinstance(x, float) and math.isnan(x))]
+    if not s or max(s) <= 0:
+        return "on-demand"
+    return "spot" if min(s) >= 1 else "mixed"
+
+
+# ------------------------------------------------------------------------------ discovery
+def discover(results_dir: Path) -> Tuple[List[Path], List[Path]]:
+    """(runs dirs, plan dirs) under ``results_dir`` (depth ≤ 3; run dirs are not descended)."""
+    runs, plans = [], []
+    root = Path(results_dir)
+    for d, subs, files in os.walk(root):
+        p = Path(d)
+        depth = len(p.relative_to(root).parts)
+        if "index.jsonl" in files:
+            runs.append(p)
+        if "plan.jsonl" in files:
+            plans.append(p)
+        if "manifest.json" in files or depth >= 3:
+            subs[:] = []
+        else:
+            subs[:] = sorted(s for s in subs if s != "workloads")
+    return sorted(runs), sorted(plans)
+
+
+def _model_of(run_dir: Path) -> Tuple[str, str]:
+    """(model id, precision label) from a run's ``run.toml``."""
+    from tools.common.run_files import read_toml
+
+    cfg = read_toml(Path(run_dir) / "run.toml") or {}
+    m = Path(str((cfg.get("engine") or {}).get("model", "model"))).stem
+    m = re.sub(r"-instruct$", "", m)
+    var = str((cfg.get("candidate") or {}).get("variant") or "bf16")
+    return m, ("FP8" if var.startswith("fp8") else "BF16")
+
+
+def pretty_model(m: str) -> str:
+    parts = m.split("-")
+    out = []
+    for p in parts:
+        if re.fullmatch(r"\d+(\.\d+)?[bm]", p):
+            out.append(p[:-1] + p[-1].upper())
+        elif p in ("llama", "qwen", "mistral", "mixtral", "deepseek", "gemma"):
+            out.append(p.capitalize())
+        else:
+            out.append(p)
+    return "-".join(out)
+
+
+# ------------------------------------------------------------------------------ loading
+def _role_vals(row: pd.Series, k: str) -> list:
+    return [row.get(f"{r}_{k}") for r in ROLES if f"{r}_{k}" in row.index and pd.notna(row.get(f"{r}_{k}"))]
+
+
+def shape_label(row: pd.Series, short: bool = False) -> str:
+    """``g6e.12xl TP4 ×8`` per role (P/D: ``P: … | D: …``); spot fraction when mixed."""
+    parts = []
+    for r in ROLES:
+        it = row.get(f"{r}_instance_type")
+        if not isinstance(it, str):
+            continue
+        it = it.replace("xlarge", "xl")
+        s = f"{it} TP{int(row.get(f'{r}_tp') or 1)}"
+        pp = row.get(f"{r}_pp")
+        if pp is not None and pd.notna(pp) and int(pp) > 1:
+            s += f" PP{int(pp)}"
+        ep = row.get(f"{r}_ep")
+        if ep is not None and pd.notna(ep) and int(ep) > 1:
+            s += f" EP{int(ep)}"
+        s += f" ×{int(row.get(f'{r}_replicas') or 0)}"
+        sf = row.get(f"{r}_spot_fraction")
+        if sf is not None and pd.notna(sf) and 0 < float(sf) < 1:
+            s += f" ({float(sf):.0%} spot)"
+        parts.append(("" if r == "aggregated" else r[0].upper() + ": ") + s)
+    return " | ".join(parts) if parts else "?"
+
+
+def _runs(results_dir: Path) -> Tuple[pd.DataFrame, List[Path], List[Path]]:
+    runs_dirs, plans = discover(results_dir)
+    if not runs_dirs:
+        raise SystemExit(f"{results_dir}: no runs dir (index.jsonl) found")
+    frames = []
+    for rd in runs_dirs:
+        rt = O.runs_table(rd, plans or None)
+        if not len(rt):
+            continue
+        rt["runs_dir"] = str(rd)
+        frames.append(rt)
+    rt = pd.concat(frames, ignore_index=True, sort=False)
+    rt = rt[(rt["status"] == "ok") & rt["planner_key"].notna() & rt["source_run_id"].notna()]
+    rt = rt.drop_duplicates("planner_key", keep="first").reset_index(drop=True)
+    for c in (HAZ, LOAD, CONC):
+        if c not in rt:
+            rt[c] = np.nan
+    if rt[LOAD].isna().all() and rt[CONC].notna().any():
+        rt[LOAD] = rt[CONC]
+    rt["load"] = pd.to_numeric(rt[LOAD], errors="coerce")
+    rt["hazard"] = pd.to_numeric(rt[HAZ], errors="coerce")
+    rt["fleet"] = [fleet_type(_role_vals(r, "spot_fraction")) for _, r in rt.iterrows()]
+    rt["arm"] = [arm_key(f, m, h) for f, m, h in zip(rt["fleet"], rt["mode"], rt["hazard"])]
+    rt = rt[rt["arm"].notna()].reset_index(drop=True)
+    rt["shape"] = [shape_label(r) for _, r in rt.iterrows()]
+    rt["policy_label"] = [f"{r.get('policy') or ''}" + (f"@{r['replace_at']}" if isinstance(r.get("replace_at"), str)
+                          and r.get("replace_at") else "") for _, r in rt.iterrows()]
+    return rt, runs_dirs, plans
+
+
+def _budget_q(req: pd.DataFrame, slo: Tuple[float, float, float, float], speeds=SPEED_GRID) -> np.ndarray:
+    """q(1/s) for each required speed s (module docstring), over counted requests."""
+    r = req[req["counted"].astype(bool)]
+    n = len(r)
+    if n == 0:
+        return np.full(len(speeds), np.nan)
+    a, b, _, g = slo
+    base = O.recompute_slo(r, a, b, math.inf, g)["slo_fail"].to_numpy() == 0
+    tp = r["tpot_s"].astype("float64").to_numpy()
+    tp = np.where(base, np.nan_to_num(tp, nan=0.0), np.inf)
+    tp.sort()
+    return np.searchsorted(tp, 1.0 / np.asarray(speeds, float), side="right") / n
+
+
+ANATOMY_WINDOW = (-300.0, 900.0)
+
+
+def _isolated_kill(fl: pd.DataFrame, window=ANATOMY_WINDOW) -> float:
+    """``t_lo`` of the first interval with kills whose context window lies inside the
+    measurement window and holds no other interval with kills (simultaneous kills = one event);
+    NaN if none."""
+    w = fl[fl["in_window"].astype(bool)]
+    if not len(w):
+        return np.nan
+    w0, w1 = float(w["t_lo"].min()), float(w["t_hi"].max())
+    t = np.sort(fl.loc[fl["kills"].fillna(0) > 0, "t_lo"].astype(float).to_numpy())
+    for x in t:
+        if x + window[0] < w0 or x + window[1] > w1:
+            continue
+        if not np.any((t != x) & (t >= x + window[0]) & (t < x + window[1])):
+            return float(x)
+    return np.nan
+
+
+def load_points(results_dir: Path, slo_name: str = "interactive", progress: bool = True
+                ) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Per-run frontier rows (runs_table columns + `frontier_points` metrics + cost parts +
+    ``q_<slo>`` + ``kills``) and the per-run SLO-budget attainment ``q`` (long: planner_key,
+    speed, q)."""
+    rt, runs_dirs, plans = _runs(Path(results_dir))
+    pts, qs = [], []
+    plan_arg = plans or None
+    for rd, sub in rt.groupby("runs_dir", sort=True):
+        keys = list(sub["planner_key"])
+        gpus = dict(zip(sub["planner_key"], sub["gpus"].astype(float)))
+        run_dir = dict(zip(sub["planner_key"], sub["run_dir"].fillna("")))
+        src = dict(zip(sub["planner_key"], sub["source_run_id"]))
+        # siblings share their representative's run dir
+        by_src = sub.set_index("source_run_id")["run_dir"].dropna().to_dict()
+        for i in range(0, len(keys), REQ_BATCH):
+            ks = keys[i:i + REQ_BATCH]
+            if progress:
+                print(f"  {Path(rd).name}: runs {i + 1}-{i + len(ks)} of {len(keys)}", file=sys.stderr)
+            req = O.load_requests(rd, ks, columns=REQ_COLS + [f"slo_fail_{slo_name}"], plan_dir=plan_arg)
+            fl = O.load_timeseries(rd, "fleet", ks, plan_dir=plan_arg,
+                                   columns=["t_lo", "t_hi", "in_window", "committed_tokens", "transfer_usd", "kills", "dt_s"])
+            ro = O.load_timeseries(rd, "role", ks, plan_dir=plan_arg)
+            fp = O.frontier_points(req, fl, gpus=gpus, ts_role=ro)
+            cb = O.cost_by(ro).groupby("planner_key")[[f"cost_{p}_usd" for p in COST_PARTS if p != "transfer"]
+                                                     + ["cost_refunded_usd"]].sum()
+            w = fl[fl["in_window"].astype(bool)].groupby("planner_key")
+            cb["cost_transfer_usd"] = w["transfer_usd"].sum()
+            cb["kills"] = w["kills"].sum()
+            cb["iso_kill_t"] = pd.Series({k: _isolated_kill(g) for k, g in fl.groupby("planner_key")})
+            fp = fp.merge(cb.reset_index(), on="planner_key", how="left")
+            att = O.slo_attainment(req, slo_name)
+            fp = fp.merge(att[["planner_key", "q"]].rename(columns={"q": f"q_{slo_name}"}), on="planner_key", how="left")
+            pts.append(fp)
+            for k, g in req.groupby("planner_key", sort=False):
+                d = run_dir.get(k) or by_src.get(src.get(k), "")
+                try:
+                    params = O.slo_params(d, slo_name)
+                except (KeyError, FileNotFoundError, TypeError):
+                    continue
+                qs.append(pd.DataFrame({"planner_key": k, "speed": SPEED_GRID, "q": _budget_q(g, params)}))
+    P = pd.concat(pts, ignore_index=True) if pts else pd.DataFrame(columns=["planner_key"])
+    P = P.drop(columns=[c for c in ("run_id",) if c in P])
+    keep = ["planner_key", "source_run_id", "run_dir", "runs_dir", "candidate_key", "mode", "rep", "arm", "fleet",
+            "hazard", "load", "shape", "policy_label", "gpus", "level"] + \
+        [c for c in rt.columns if c.startswith(ROLES) or c in ("policy", "replace_at", "variant")]
+    P = rt[list(dict.fromkeys(c for c in keep if c in rt))].merge(P.drop(columns=["gpus"], errors="ignore"),
+                                                                  on="planner_key", how="inner")
+    Q = pd.concat(qs, ignore_index=True) if qs else pd.DataFrame(columns=["planner_key", "speed", "q"])
+    return P, Q
+
+
+# ------------------------------------------------------------------------------ pooling
+CONFIG = ["arm", "candidate_key", "load"]
+
+
+def pool(P: pd.DataFrame, slo_name: str = "interactive") -> pd.DataFrame:
+    """One row per config: mean of each metric over replicates, ``<m>_lo`` / ``<m>_hi`` = min /
+    max, ``n_reps``, plus the config's descriptive columns."""
+    if not len(P):
+        return pd.DataFrame(columns=CONFIG)
+    ms = [m for m in list(METRICS) + [f"q_{slo_name}"] + [f"cost_{p}_usd" for p in COST_PARTS] + ["cost_refunded_usd"]
+          if m in P]
+    g = P.groupby(CONFIG, dropna=False, sort=True)
+    out = g[ms].mean()
+    lo, hi = g[ms].min().add_suffix("_lo"), g[ms].max().add_suffix("_hi")
+    desc = [c for c in P.columns if c not in ms and c not in CONFIG and c not in
+            ("planner_key", "source_run_id", "run_dir", "runs_dir", "rep", "n_runs", "window_s", "gpu_s",
+             "delivered_tokens", "scheduled_tokens", "n", "scheduled_tok_s_per_gpu", "level")]
+    out = out.join(lo).join(hi).join(g[desc].first())
+    out["n_reps"] = g.size()
+    out["planner_keys"] = g["planner_key"].agg(lambda s: ";".join(s))
+    return out.reset_index()
+
+
+def pool_budget(Q: pd.DataFrame, P: pd.DataFrame) -> pd.DataFrame:
+    """Replicate-mean q per (config, speed)."""
+    if not len(Q):
+        return pd.DataFrame(columns=CONFIG + ["speed", "q"])
+    m = Q.merge(P[["planner_key"] + CONFIG], on="planner_key")
+    return m.groupby(CONFIG + ["speed"], dropna=False)["q"].mean().reset_index()
+
+
+# ------------------------------------------------------------------------------ envelopes
+CHARTS = {  # name: (y column, sense, y label, log y)
+    "throughput": ("tok_s_per_gpu", "max", "Committed output tok/s per GPU", False),
+    "cost_per_mtok": ("usd_per_mtok", "min", "$ per million output tokens", True),
+    "cost_per_request": ("usd_per_request", "min", "$ per completed request", True),
+}
+X = "user_tok_s_p50"
+
+
+def envelope(C: pd.DataFrame, y: str, sense: str, x: str = X) -> pd.DataFrame:
+    """The non-dominated configs per arm on (x max, y ``sense``), sorted by x."""
+    out = []
+    for arm, g in C.groupby("arm", sort=False):
+        g = g[np.isfinite(g[x].astype(float)) & np.isfinite(g[y].astype(float))]
+        if not len(g):
+            continue
+        m = nondominated(g[[x, y]].to_numpy(float), ["max", sense])
+        out.append(g[m].sort_values(x))
+    return pd.concat(out, ignore_index=True) if out else C.iloc[0:0].copy()
+
+
+def cheapest_by_budget(C: pd.DataFrame, QB: pd.DataFrame, q_min: float, ycol: str) -> pd.DataFrame:
+    """Per (arm, speed): the cheapest config by ``ycol`` with mean q ≥ q_min (rows only where one
+    exists)."""
+    if not len(QB):
+        return pd.DataFrame(columns=["arm", "speed", ycol, "candidate_key", "load", "fleet", "shape"])
+    m = QB[QB["q"] >= q_min].merge(C[CONFIG + [ycol, f"{ycol}_lo", f"{ycol}_hi", "fleet", "shape", "n_reps"]],
+                                   on=CONFIG)
+    m = m[np.isfinite(m[ycol].astype(float))]
+    if not len(m):
+        return m
+    idx = m.groupby(["arm", "speed"])[ycol].idxmin()
+    return m.loc[idx].sort_values(["arm", "speed"]).reset_index(drop=True)
+
+
+def crossovers(B: pd.DataFrame, ycol: str, arms: Optional[Iterable[str]] = None) -> pd.DataFrame:
+    """Per spot arm (``arms``, default those of ``B``): the smallest required speed from which
+    on-demand is cheapest at every faster budget it meets (spot arm infeasible counts as
+    on-demand cheaper). NaN if never. ``spot_feasible``: the arm meets some budget."""
+    rows = []
+    od = B[B["arm"] == "on-demand"].set_index("speed")[ycol]
+    for arm in arm_order(set(B["arm"].unique()) | set(arms or ())):
+        if arm == "on-demand":
+            continue
+        sp = B[B["arm"] == arm].set_index("speed")[ycol]
+        speeds = sorted(set(od.index) | set(sp.index))
+        win = []
+        for s in speeds:
+            o, p = od.get(s, np.nan), sp.get(s, np.nan)
+            if np.isnan(o):
+                win.append(None)  # on-demand infeasible: not an on-demand win
+            else:
+                win.append(bool(np.isnan(p) or o < p))
+        x = np.nan
+        for i in range(len(speeds)):
+            tail = [w for w in win[i:] if w is not None]
+            if win[i] is True and tail and all(tail):
+                x = speeds[i]
+                break
+        any_od = any(w is True for w in win)
+        rows.append({"arm": arm, "hazard": arm_hazard(arm), "metric": ycol, "crossover_speed": x,
+                     "crossover_tpot_ms": 1000.0 / x if np.isfinite(x) else np.nan, "od_ever_cheapest": any_od,
+                     "spot_feasible": bool(len(sp))})
+    return pd.DataFrame(rows)
+
+
+def phase_table(C: pd.DataFrame, QB: pd.DataFrame, q_min: float, ycol: str = "usd_per_mtok") -> pd.DataFrame:
+    """Winning fleet type per (speed, hazard row): on-demand configs vs the spot / mixed configs
+    of that hazard (hazard 0 = failure-free)."""
+    if not len(QB):
+        return pd.DataFrame(columns=["hazard", "speed", "winner", ycol])
+    ok = QB[QB["q"] >= q_min].merge(C[CONFIG + [ycol, "fleet", "shape"]], on=CONFIG)
+    ok = ok[np.isfinite(ok[ycol].astype(float))]
+    rows = []
+    hazards = sorted({arm_hazard(a) for a in C["arm"].unique() if a != "on-demand"})
+    for h in hazards:
+        arms = ["on-demand", "spot-ff" if h == 0 else f"spot-h{_hfmt(h)}"]
+        sub = ok[ok["arm"].isin(arms)]
+        for s in SPEED_GRID:
+            c = sub[sub["speed"] == s]
+            if not len(c):
+                rows.append({"hazard": h, "speed": s, "winner": "none", ycol: np.nan, "shape": None, "arm": None})
+                continue
+            b = c.loc[c[ycol].idxmin()]
+            rows.append({"hazard": h, "speed": s, "winner": b["fleet"], ycol: b[ycol], "shape": b["shape"],
+                         "arm": b["arm"]})
+    return pd.DataFrame(rows)
+
+
+def penalty_table(C: pd.DataFrame, env_ff: pd.DataFrame) -> pd.DataFrame:
+    """% change of $/Mtok and p90 TPOT at each hazard vs the matched failure-free config, for
+    the configs of the spot-ff cost envelope."""
+    rows = []
+    sh = C[C["arm"].str.startswith("spot-h")]
+    for _, f in env_ff.iterrows():
+        m = sh[(sh["candidate_key"] == f["candidate_key"]) & (sh["load"] == f["load"])]
+        for _, s in m.iterrows():
+            rows.append({"candidate_key": f["candidate_key"], "load": f["load"], "shape": f["shape"],
+                         "hazard": arm_hazard(s["arm"]), "arm": s["arm"],
+                         "ff_usd_per_mtok": f["usd_per_mtok"], "usd_per_mtok": s["usd_per_mtok"],
+                         "pct_usd_per_mtok": 100 * (s["usd_per_mtok"] / f["usd_per_mtok"] - 1),
+                         "ff_tpot_p90_s": f["tpot_p90_s"], "tpot_p90_s": s["tpot_p90_s"],
+                         "pct_tpot_p90": 100 * (s["tpot_p90_s"] / f["tpot_p90_s"] - 1),
+                         "ff_completion": f["completion"], "completion": s["completion"], "kills": s.get("kills"),
+                         "n_reps": s["n_reps"]})
+    return pd.DataFrame(rows)
+
+
+# ------------------------------------------------------------------------------ plotting helpers
+def _style() -> None:
+    ST.apply()
+    plt.rcParams.update({"savefig.dpi": 200, "grid.color": GRID, "axes.edgecolor": AXIS, "axes.labelcolor": INK,
+                         "xtick.color": INK2, "ytick.color": INK2, "text.color": INK, "lines.linewidth": 1.4,
+                         "font.size": 8.5, "axes.titlesize": 9.5, "legend.fontsize": 7.5,
+                         "xtick.labelsize": 7.5, "ytick.labelsize": 7.5})
+
+
+class Ctx:
+    def __init__(self, model: str, precision: str, out: Path, slo: str, q_min: float):
+        self.model, self.precision, self.out, self.slo, self.q_min = model, precision, out, slo, q_min
+        self.written: List[str] = []
+
+    @property
+    def tag(self) -> str:
+        return f"{pretty_model(self.model)} · vLLM 0.32-class, {self.precision}"
+
+    def title(self, fig, title: str, sub: str = "") -> None:
+        h = fig.get_figheight()
+        fig.text(0.01, 1 - 0.06 / h, title, ha="left", va="top", fontsize=10.5, fontweight="bold", color=INK)
+        fig.text(0.01, 1 - 0.30 / h, f"{self.tag}" + (f" · {sub}" if sub else ""), ha="left", va="top",
+                 fontsize=7.5, color=INK2)
+
+    @staticmethod
+    def top(fig) -> float:
+        return 1 - 0.55 / fig.get_figheight()
+
+    def save(self, fig, name: str, df: Optional[pd.DataFrame] = None, rect=None) -> None:
+        fig.tight_layout(rect=rect or (0, 0, 1, self.top(fig)))
+        self.written += ST.save(fig, self.out, name)
+        if df is not None:
+            df.to_csv(self.out / f"{name}.csv", index=False)
+            self.written.append(f"{name}.csv")
+
+
+def _log_axis(ax, axis="x"):
+    (ax.set_xscale if axis == "x" else ax.set_yscale)("log")
+    ST.plain_log(ax, axis)
+
+
+def _arm_legend(fig, arms: Sequence[str]) -> float:
+    """Arm legend as a row under the subtitle (never over data); returns the plot area's top."""
+    h = fig.get_figheight()
+    if not arms:
+        return 1 - 0.55 / h
+    hs = [Line2D([], [], color=arm_style(a)["color"], marker=arm_style(a)["marker"], ls=arm_style(a)["ls"],
+                 lw=1.4, ms=4.5, label=arm_label(a)) for a in arms]
+    ncol = min(len(arms), 3)
+    rows = math.ceil(len(arms) / ncol)
+    fig.legend(handles=hs, loc="upper left", bbox_to_anchor=(0.005, 1 - 0.46 / h), ncol=ncol, frameon=False,
+               handlelength=2.6, columnspacing=1.8, borderaxespad=0)
+    return 1 - (0.58 + 0.17 * rows) / h
+
+
+# ------------------------------------------------------------------------------ charts
+def chart_frontier(ctx: Ctx, C: pd.DataFrame, name: str) -> pd.DataFrame:
+    ycol, sense, ylab, logy = CHARTS[name]
+    fig, ax = plt.subplots(figsize=(6.6, 4.4))
+    arms = arm_order(C["arm"].unique())
+    E = envelope(C, ycol, sense)
+    for a in arms:
+        st = arm_style(a)
+        g = C[C["arm"] == a]
+        ax.scatter(g[X], g[ycol], s=9, color=st["color"], marker=st["marker"], alpha=0.22, lw=0, zorder=1)
+        e = E[E["arm"] == a]
+        if not len(e):
+            continue
+        # on-demand is drawn as a wide underlay: without evictions it often coincides with spot
+        # (the same runs, re-billed), and must stay visible beneath it
+        od = a == "on-demand"
+        ax.plot(e[X], e[ycol], color=st["color"], ls=st["ls"], marker=st["marker"], ms=5.5 if od else 4,
+                lw=3.2 if od else 1.5, alpha=0.55 if od else 1.0, zorder=2 if od else 3,
+                markeredgecolor="white", markeredgewidth=0.6)
+        multi = e["n_reps"] > 1
+        if multi.any():
+            em = e[multi]
+            ax.errorbar(em[X], em[ycol], yerr=[em[ycol] - em[f"{ycol}_lo"], em[f"{ycol}_hi"] - em[ycol]],
+                        xerr=[em[X] - em[f"{X}_lo"], em[f"{X}_hi"] - em[X]], fmt="none", ecolor=st["color"],
+                        elinewidth=0.7, alpha=0.8, zorder=2)
+    _log_axis(ax, "x")
+    if logy:
+        _log_axis(ax, "y")
+    elif len(C):
+        ax.set_ylim(bottom=0)
+    ax.set_xlabel("Median per-user speed (tok/s, 1 / TPOT)")
+    ax.set_ylabel(ylab)
+    top = _arm_legend(fig, arms)
+    sub = {"throughput": "upper envelope per arm; faint = every config",
+           "cost_per_mtok": "lower envelope per arm; faint = every config",
+           "cost_per_request": "lower envelope per arm; faint = every config"}[name]
+    ctx.title(fig, {"throughput": "Throughput per GPU vs per-user speed",
+                    "cost_per_mtok": "Cost per million output tokens vs per-user speed",
+                    "cost_per_request": "Cost per request vs per-user speed"}[name], sub)
+    ctx.save(fig, f"{_num(name)}_{name}", E[_env_cols(E, ycol)], rect=(0, 0, 1, top))
+    return E
+
+
+def _num(name: str) -> str:
+    return {"throughput": "01", "cost_per_mtok": "02", "cost_per_request": "03"}[name]
+
+
+def _env_cols(E: pd.DataFrame, ycol: str) -> List[str]:
+    base = ["arm", "fleet", "candidate_key", "load", "shape", "policy_label", "n_reps", X, f"{X}_lo", f"{X}_hi",
+            ycol, f"{ycol}_lo", f"{ycol}_hi", "tok_s_per_gpu", "usd_per_mtok", "usd_per_request", "ttft_p90_s",
+            "tpot_p90_s", "completion"]
+    return [c for c in dict.fromkeys(base) if c in E]
+
+
+def chart_budget(ctx: Ctx, B: pd.DataFrame, X_: pd.DataFrame, ycol: str, fname: str, ylab: str) -> None:
+    """Cheapest meeting config per arm vs required per-user speed (top), and relative to the
+    cheapest on-demand config (bottom)."""
+    fig, (ax, ax2) = plt.subplots(2, 1, figsize=(6.6, 6.0), sharex=True, gridspec_kw={"height_ratios": [3, 2]})
+    arms = arm_order(B["arm"].unique()) if len(B) else []
+    od = B[B["arm"] == "on-demand"].set_index("speed")[ycol] if len(B) else pd.Series(dtype=float)
+    for a in arms:
+        st = arm_style(a)
+        g = B[B["arm"] == a].sort_values("speed")
+        ax.plot(g["speed"], g[ycol], color=st["color"], ls=st["ls"], lw=1.5, drawstyle="steps-post")
+        if a != "on-demand":
+            r = g.set_index("speed")[ycol] / od.reindex(g["speed"]).to_numpy()
+            ax2.plot(r.index, r.to_numpy(), color=st["color"], ls=st["ls"], lw=1.5, drawstyle="steps-post")
+    lines = []
+    for _, c in X_.iterrows():
+        lab = arm_label(c["arm"]).replace("Spot, ", "")
+        if not c["spot_feasible"]:
+            lines.append(f"{lab}: spot never meets it")
+        elif np.isfinite(c["crossover_speed"]):
+            st = arm_style(c["arm"])
+            for a_ in (ax, ax2):
+                a_.axvline(c["crossover_speed"], color=st["color"], lw=0.9, ls=":", alpha=0.9)
+            lines.append(f"{lab}: from {c['crossover_speed']:.0f} tok/s")
+        else:
+            lines.append(f"{lab}: never" if not c["od_ever_cheapest"] else f"{lab}: only in gaps")
+    if lines:
+        fig.text(0.01, 0.005, "On-demand is cheapest (dotted lines) vs spot at " + "; ".join(lines) + ".",
+                 ha="left", va="bottom", fontsize=7, color=INK2, wrap=True)
+    ax2.axhline(1.0, color=INK2, lw=0.8)
+    if len(B):
+        _log_axis(ax, "x")
+        _log_axis(ax, "y")
+        _log_axis(ax2, "y")
+    ax.set_ylabel(ylab)
+    ax2.set_ylabel("Relative to on-demand (×)")
+    ax2.set_xlabel(f"Required per-user speed (tok/s) = 1 / TPOT budget; plus the {ctx.slo} TTFT rule")
+    top = _arm_legend(fig, arms)
+    if not arms:
+        ST.insufficient(ax, f"no config meets any budget at q ≥ {ctx.q_min}")
+    ctx.title(fig, f"Cheapest config meeting a per-user speed SLO ({'per token' if 'mtok' in ycol else 'per request'})",
+              f"q ≥ {ctx.q_min:g} of counted requests; steps = cheapest qualifying config per arm")
+    ctx.save(fig, fname, B, rect=(0, 0.035, 1, top))
+
+
+def chart_phase(ctx: Ctx, PH: pd.DataFrame) -> None:
+    fig, ax = plt.subplots(figsize=(6.6, 3.9))
+    hz = sorted(PH["hazard"].unique()) if len(PH) else []
+    if not hz:
+        ST.insufficient(ax, "no hazard rows")
+    cats = {"on-demand": 0, "mixed": 1, "spot": 2, "none": 3}
+    cols = [FLEET_COLORS["on-demand"], FLEET_COLORS["mixed"], FLEET_COLORS["spot"], "#f4f4f4"]
+    tp = 1000.0 / SPEED_GRID  # ms, descending
+    edges = np.sqrt(tp[:-1] * tp[1:])
+    xe = np.concatenate([[tp[0] * (tp[0] / edges[0])], edges, [tp[-1] * (tp[-1] / edges[-1])]])
+    from matplotlib.colors import ListedColormap
+
+    Z = np.full((len(hz), len(SPEED_GRID)), 3)
+    for i, h in enumerate(hz):
+        s = PH[PH["hazard"] == h].set_index("speed")["winner"]
+        Z[i] = [cats.get(s.get(v, "none"), 3) for v in SPEED_GRID]
+    if hz:
+        ax.pcolormesh(xe, np.arange(len(hz) + 1), Z, cmap=ListedColormap(cols), vmin=-0.5, vmax=3.5)
+        for i in range(1, len(hz)):
+            ax.axhline(i, color="white", lw=2)
+        ax.set_yticks(np.arange(len(hz)) + 0.5)
+        ax.set_yticklabels(["no evictions" if h == 0 else f"{h:g}/day" for h in hz])
+        ax.set_xscale("log")
+        ax.set_xlim(xe.max(), xe.min())
+        from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter, NullLocator
+
+        ticks = [t for t in (500, 200, 100, 50, 20, 10, 5, 2) if xe.min() <= t <= xe.max()]
+        ax.xaxis.set_major_locator(FixedLocator(ticks))
+        ax.set_xticklabels([f"{t:g}" for t in ticks])
+        ax.xaxis.set_minor_locator(NullLocator())
+        ax.xaxis.set_minor_formatter(NullFormatter())
+        inv = lambda v: 1000.0 / np.maximum(np.asarray(v, float), 1e-9)  # noqa: E731
+        sec = ax.secondary_xaxis("top", functions=(inv, inv))
+        sec.xaxis.set_major_locator(FixedLocator([t for t in (2, 5, 10, 20, 50, 100, 200, 500)
+                                                  if xe.min() <= 1000 / t <= xe.max()]))
+        sec.xaxis.set_minor_locator(NullLocator())
+        sec.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+        sec.set_xlabel("Required per-user speed (tok/s)", fontsize=7.5, color=INK2)
+        sec.tick_params(labelsize=7, colors=INK2)
+    ax.grid(False)
+    ax.set_xlabel("TPOT budget (ms per token; stricter →)")
+    ax.set_ylabel("Eviction hazard (per instance-day)")
+    from matplotlib.patches import Patch
+
+    hs = [Patch(color=cols[v], label=k if k != "none" else "no config meets it") for k, v in cats.items()]
+    ax.legend(handles=hs, loc="upper center", bbox_to_anchor=(0.5, -0.28), ncol=4, frameon=False)
+    ctx.title(fig, "Which fleet type is cheapest per token",
+              f"cheapest config meeting {ctx.slo} TTFT + the TPOT budget at q ≥ {ctx.q_min:g}")
+    ctx.save(fig, "05_phase", PH)
+
+
+def chart_penalty(ctx: Ctx, PEN: pd.DataFrame) -> None:
+    fig, axes = plt.subplots(1, 2, figsize=(7.4, 3.6))
+    for ax, col, lab in ((axes[0], "pct_usd_per_mtok", "Δ $ per Mtok vs no evictions (%)"),
+                         (axes[1], "pct_tpot_p90", "Δ p90 TPOT vs no evictions (%)")):
+        if not len(PEN):
+            ST.insufficient(ax, "no matched eviction runs for the failure-free cost-envelope configs")
+            continue
+        for _, g in PEN.groupby(["candidate_key", "load"]):
+            g = g.sort_values("hazard")
+            ax.plot(np.r_[0, g["hazard"]], np.r_[0, g[col]], color=INK2, lw=0.6, alpha=0.35)
+        med = PEN.groupby("hazard")[col].median()
+        for h, v in med.items():
+            st = arm_style(f"spot-h{_hfmt(h)}")
+            ax.plot([h], [v], marker=st["marker"], color=st["color"], ms=6, zorder=4, ls="none")
+        ax.plot(np.r_[0, med.index], np.r_[0, med.to_numpy()], color=INK, lw=1.6, zorder=3)
+        ax.axhline(0, color=AXIS, lw=0.8)
+        ax.set_xlabel("Hazard (evictions per instance-day)")
+        ax.set_ylabel(lab)
+        ax.set_xlim(left=-0.5)
+    extra = [Line2D([], [], color=INK, lw=1.6, label="median over configs"),
+             Line2D([], [], color=INK2, lw=0.6, alpha=0.5, label="one cost-envelope config")]
+    axes[0].legend(handles=extra, loc="upper left", frameon=False)
+    ctx.title(fig, "Eviction penalty for the failure-free cost-frontier configs",
+              "same candidate and load, matched by hazard; markers = arm colours")
+    ctx.save(fig, "06_eviction_penalty", PEN)
+
+
+def _pick_anatomy(P: pd.DataFrame, headline: Optional[pd.Series], headline_h: float) -> Optional[pd.Series]:
+    """An eviction run to dissect, by preference: an isolated kill (`_isolated_kill`), ``full``
+    outputs, the headline config (candidate, then load), the hazard nearest the headline hazard,
+    most completed requests."""
+    c = P[(P["mode"] == "long_horizon") & (P["kills"].fillna(0) > 0)]
+    if not len(c):
+        return None
+    hc = headline["candidate_key"] if headline is not None else None
+    hl = headline["load"] if headline is not None else None
+    c = c.assign(_iso=c["iso_kill_t"].notna().astype(int), _full=(c["level"] == "full").astype(int),
+                 _head=c["candidate_key"].eq(hc).astype(int), _hl=(c["candidate_key"].eq(hc) & c["load"].eq(hl)).astype(int),
+                 _dh=-(c["hazard"] - headline_h).abs())
+    return c.sort_values(["_iso", "_full", "_head", "_hl", "_dh", "n_completed"], ascending=False).iloc[0]
+
+
+def chart_anatomy(ctx: Ctx, P: pd.DataFrame, headline: Optional[pd.Series], plans,
+                  headline_h: float = 9.8) -> Optional[dict]:
+    row = _pick_anatomy(P, headline, headline_h)
+    fig, axes = plt.subplots(4, 1, figsize=(6.6, 7.4), sharex=True)
+    if row is None:
+        for ax in axes:
+            ST.insufficient(ax, "no eviction run with a kill in the window")
+        ctx.title(fig, "Anatomy of one eviction")
+        ctx.save(fig, "07_eviction_anatomy")
+        return None
+    rd, pk = row["runs_dir"], row["planner_key"]
+    pa_ = plans or None
+    fl = O.load_timeseries(rd, "fleet", [pk], plan_dir=pa_)
+    ev = O.load_events(rd, [pk], kinds=["kill", "notice"], plan_dir=pa_)
+    w0, w1 = float(fl.loc[fl.in_window, "t_lo"].min()), float(fl.loc[fl.in_window, "t_hi"].max())
+    kills = ev[(ev["kind"] == "kill") & (ev["source"] == "action") & ev["t_s"].between(w0, w1)]
+    if not len(kills):
+        kills = ev[(ev["kind"] == "kill") & ev["t_s"].between(w0, w1)]
+    # the isolated kill (its interval) when there is one, else the first kill with a full context
+    # inside the window, else the first
+    tk = np.sort(kills["t_s"].astype(float).to_numpy())
+    iso = row.get("iso_kill_t")
+    good = tk[(tk >= iso) & (tk < iso + 60)] if iso is not None and np.isfinite(iso) else \
+        tk[(tk + ANATOMY_WINDOW[0] >= w0) & (tk + ANATOMY_WINDOW[1] <= w1)]
+    if not len(tk):
+        tk = np.array([float(iso)])
+    t0 = float(good[0] if len(good) else tk[0])
+    lo, hi = t0 + ANATOMY_WINDOW[0], t0 + ANATOMY_WINDOW[1]
+    f = fl[(fl["t_lo"] >= lo) & (fl["t_hi"] <= hi)].copy()
+    f["m"] = (f["t_lo"] - t0) / 60
+    dt = f["dt_s"].astype(float)
+    st = arm_style(row["arm"])
+    axes[0].plot(f["m"], f["committed_tokens"] / dt, color=st["color"], lw=1.2, drawstyle="steps-post")
+    axes[0].set_ylabel("Committed\ntok/s")
+    axes[0].set_ylim(bottom=0)
+    req = O.load_requests(rd, [pk], columns=["release_s", "counted", "status", "ttft_s", "tpot_s"], plan_dir=pa_)
+    r = req[(req["release_s"] >= lo) & (req["release_s"] < hi)].copy()
+    r["b"] = np.floor((r["release_s"] - t0) / 30) * 30 / 60
+    done = r[r["status"] == "completed"]
+    for ax, col, lab, scale in ((axes[1], "ttft_s", "TTFT (s)", 1.0), (axes[2], "tpot_s", "TPOT (ms)", 1000.0)):
+        q = done.groupby("b")[col].quantile([0.5, 0.9]).unstack()
+        if len(q):
+            ax.plot(q.index, q[0.5] * scale, color=INK, lw=1.2, drawstyle="steps-post", label="p50")
+            ax.plot(q.index, q[0.9] * scale, color=INK, lw=1.0, ls="--", drawstyle="steps-post", label="p90")
+        ax.set_ylabel(lab + "\nby release")
+        ax.set_ylim(bottom=0)
+        ax.legend(loc="upper left", frameon=False, ncol=2)
+    for c, lab, col in NIC_CLASSES:
+        if c in f:
+            axes[3].plot(f["m"], f[c].astype(float) / dt, color=col, lw=1.2, drawstyle="steps-post", label=lab)
+    axes[3].set_ylabel("NIC-busy s / s")
+    axes[3].set_ylim(bottom=0)
+    axes[3].legend(loc="upper left", frameon=False, ncol=3)
+    axes[3].set_xlabel("Minutes from the kill")
+    notices = ev[(ev["kind"] == "notice")]["t_s"].astype(float)
+    for ax in axes:
+        for t in kills["t_s"].astype(float):
+            if lo <= t < hi:
+                ax.axvline((t - t0) / 60, color=INK2, lw=0.8)
+        for t in notices:
+            if lo <= t < hi:
+                ax.axvline((t - t0) / 60, color=INK2, lw=0.8, ls=":")
+    axes[0].text(0.99, 0.95, "solid = kill, dotted = notice", transform=axes[0].transAxes, fontsize=6.5, ha="right",
+                 color=INK2, va="top")
+    ctx.title(fig, "Anatomy of one eviction",
+              f"{row['shape']} at {row['load']:g}× load, {arm_label(row['arm'])}; 10 s series, 30 s request bins")
+    f["t_rel_s"] = f["t_lo"] - t0
+    ctx.save(fig, "07_eviction_anatomy", f.drop(columns=["m"]))
+    return {"planner_key": pk, "shape": row["shape"], "arm": row["arm"], "load": float(row["load"]), "kill_t_s": t0}
+
+
+def chart_cost_breakdown(ctx: Ctx, envs: pd.DataFrame) -> pd.DataFrame:
+    arms = arm_order(envs["arm"].unique()) if len(envs) else []
+    rows = []
+    for a in arms:
+        e = envs[envs["arm"] == a].sort_values(X)
+        if len(e) > 6:
+            e = e.iloc[np.unique(np.linspace(0, len(e) - 1, 6).round().astype(int))]
+        for _, r in e.iterrows():
+            tok = r["committed_tokens"] / 1e6
+            d = {"arm": a, "shape": r["shape"], "load": r["load"], X: r[X], "usd_per_mtok": r["usd_per_mtok"]}
+            for p in COST_PARTS:
+                d[p] = r.get(f"cost_{p}_usd", 0.0) / tok if tok > 0 else np.nan
+            d["refunded"] = -r.get("cost_refunded_usd", 0.0) / tok if tok > 0 else np.nan
+            rows.append(d)
+    T = pd.DataFrame(rows)
+    fig, axes = plt.subplots(1, max(len(arms), 1), figsize=(max(6.6, 1.55 * len(arms) + 1.5), 4.2), sharey=True,
+                             squeeze=False)
+    axes = axes[0]
+    for ax, a in zip(axes, arms):
+        t = T[T["arm"] == a].reset_index(drop=True)
+        x = np.arange(len(t))
+        pos = np.zeros(len(t))
+        for p in COST_PARTS:
+            v = t[p].fillna(0).to_numpy()
+            if np.any(v > 0):
+                ax.bar(x, v, bottom=pos, color=PART_COLORS[p], width=0.72, edgecolor="white", linewidth=0.8, label=p)
+                pos += v
+        v = t["refunded"].fillna(0).to_numpy()
+        if np.any(v < 0):
+            ax.bar(x, v, color=PART_COLORS["refunded"], width=0.72, edgecolor="white", linewidth=0.8,
+                   label="refunded")
+        ax.set_xticks(x)
+        ax.set_xticklabels([f"{s:.0f}" for s in t[X]], fontsize=6.5)
+        ax.set_title(arm_label(a), fontsize=8, loc="left", color=INK)
+        ax.axhline(0, color=AXIS, lw=0.8)
+        ax.grid(axis="x", visible=False)
+    if not arms:
+        ST.insufficient(axes[0], "no envelope configs")
+    axes[0].set_ylabel("$ per million output tokens")
+    fig.supxlabel("Envelope configs by median per-user speed (tok/s)", fontsize=8, color=INK)
+    hs, ls_ = ST.unique_legend(axes)
+    order = [p for p in COST_PARTS + ("refunded",) if p in ls_]
+    fig.legend([hs[ls_.index(p)] for p in order], order, loc="upper right", bbox_to_anchor=(1.0, 0.95),
+               ncol=len(order), frameon=False, fontsize=7)
+    ctx.title(fig, "Cost breakdown of the cost-frontier configs", "bill categories per committed token, by arm")
+    fig.tight_layout(rect=(0, 0.02, 1, ctx.top(fig) - 0.06))
+    ctx.written += ST.save(fig, ctx.out, "08_cost_breakdown")
+    T.to_csv(ctx.out / "08_cost_breakdown.csv", index=False)
+    ctx.written.append("08_cost_breakdown.csv")
+    return T
+
+
+def pick_headline(C: pd.DataFrame, slo: str, q_min: float, h: float) -> Optional[pd.Series]:
+    """Cheapest ($/Mtok) spot config at hazard h meeting the SLO at q_min; else the cheapest at h;
+    else the cheapest spot-ff config."""
+    for arm in (f"spot-h{_hfmt(h)}", "spot-ff"):
+        c = C[(C["arm"] == arm) & np.isfinite(C["usd_per_mtok"].astype(float))]
+        if not len(c):
+            continue
+        ok = c[c.get(f"q_{slo}", pd.Series(np.nan, index=c.index)) >= q_min]
+        return (ok if len(ok) else c).sort_values("usd_per_mtok").iloc[0]
+    return None
+
+
+def chart_cdfs(ctx: Ctx, P: pd.DataFrame, head: Optional[pd.Series], plans) -> pd.DataFrame:
+    fig, axes = plt.subplots(1, 2, figsize=(7.4, 3.6))
+    rows = []
+    if head is None:
+        for ax in axes:
+            ST.insufficient(ax, "no headline config")
+        ctx.title(fig, "Latency CDFs, headline config")
+        ctx.save(fig, "09_latency_cdfs")
+        return pd.DataFrame()
+    sel = P[(P["candidate_key"] == head["candidate_key"]) & (P["load"] == head["load"]) &
+            P["arm"].str.startswith("spot")]
+    arms = arm_order(sel["arm"].unique())
+    for a in arms:
+        ks = sel[sel["arm"] == a]
+        req = pd.concat([O.load_requests(rd, list(g["planner_key"]), columns=["counted", "status", "ttft_s", "tpot_s"],
+                                         plan_dir=plans or None) for rd, g in ks.groupby("runs_dir")])
+        r = req[req["counted"].astype(bool)]
+        n = len(r)
+        st = arm_style(a)
+        for ax, col, scale in ((axes[0], "ttft_s", 1.0), (axes[1], "tpot_s", 1000.0)):
+            v = np.where(r["status"] == "completed", r[col].astype(float).fillna(np.nan), np.inf) * scale
+            v = v[~np.isnan(v)]
+            v.sort()
+            y = np.arange(1, len(v) + 1) / max(n, 1)
+            fin = np.isfinite(v)
+            ax.plot(v[fin], y[fin], color=st["color"], ls=st["ls"], lw=1.3, label=arm_label(a))
+            for qq in (0.5, 0.9, 0.99):
+                rows.append({"arm": a, "metric": col, "quantile": qq,
+                             "value": float(np.quantile(v, qq, method="lower")) / scale if len(v) else np.nan, "n_counted": n})
+    for ax, lab in ((axes[0], "TTFT (s)"), (axes[1], "TPOT (ms)")):
+        ax.set_xscale("log")
+        ST.plain_log(ax, "x")
+        ax.set_xlabel(lab)
+        ax.set_ylim(0, 1.01)
+        ax.set_ylabel("Fraction of counted requests")
+    axes[1].legend(loc="lower right", frameon=False)
+    ctx.title(fig, "Latency CDFs: no evictions vs evicted",
+              f"{head['shape']} at {head['load']:g}× load; unfinished requests = +∞; TTFT is compute-only")
+    T = pd.DataFrame(rows)
+    ctx.save(fig, "09_latency_cdfs", T)
+    return T
+
+
+def chart_shapes(ctx: Ctx, envs: pd.DataFrame, headline_h: float) -> pd.DataFrame:
+    cols = ["arm", "rank", X, "usd_per_mtok", "tok_s_per_gpu", "shape", "fleet", "load", "policy_label", "n_reps",
+            "candidate_key"] + [c for c in envs.columns if c.startswith(ROLES)]
+    S = envs.sort_values(["arm", X]).copy()
+    S["rank"] = S.groupby("arm").cumcount() + 1
+    S = S[[c for c in dict.fromkeys(cols) if c in S]]
+    show = [a for a in ("on-demand", f"spot-h{_hfmt(headline_h)}") if a in set(S["arm"])]
+    if len(show) < 2:
+        show = arm_order(S["arm"].unique())[:2]
+    n_key = max([int((S["arm"] == a).sum()) for a in show] + [1])
+    key_h = 0.15 * n_key + 0.2
+    fig = plt.figure(figsize=(7.8, 3.9 + key_h))
+    gs = fig.add_gridspec(2, max(len(show), 1), height_ratios=[3.3, key_h], hspace=0.32, wspace=0.12)
+    axes = [fig.add_subplot(gs[0, i]) for i in range(max(len(show), 1))]
+    for i in range(1, len(axes)):
+        axes[i].sharey(axes[0])
+        axes[i].tick_params(labelleft=False)
+    for j, (ax, a) in enumerate(zip(axes, show)):
+        e = S[S["arm"] == a]
+        st = arm_style(a)
+        ax.plot(e[X], e["usd_per_mtok"], color=st["color"], ls=st["ls"], marker=st["marker"], ms=4, lw=1.4)
+        keys = []
+        for i, (_, r) in enumerate(e.iterrows()):
+            ax.annotate(str(int(r["rank"])), (r[X], r["usd_per_mtok"]), xytext=(-7, 3) if i % 2 else (4, -9),
+                        textcoords="offset points", fontsize=6.5, color=INK)
+            pol = f", {r['policy_label']}" if a != "on-demand" and r.get("policy_label") else ""
+            keys.append(f"{int(r['rank']):>2}  {r['shape']} @{r['load']:g}× load{pol}  "
+                        f"({r[X]:.0f} tok/s, ${r['usd_per_mtok']:.3g}/Mtok)")
+        _log_axis(ax, "x")
+        _log_axis(ax, "y")
+        ax.set_title(arm_label(a), loc="left", fontsize=8)
+        ax.set_xlabel("Median per-user speed (tok/s)")
+        ax.margins(x=0.08, y=0.12)
+        kx = fig.add_subplot(gs[1, j])
+        kx.axis("off")
+        kx.text(0, 1, "\n".join(keys), va="top", ha="left", fontsize=5.9, color=INK, family="DejaVu Sans Mono",
+                transform=kx.transAxes, linespacing=1.25)
+    if not show:
+        ST.insufficient(axes[0], "no envelope")
+    axes[0].set_ylabel("$ per million output tokens")
+    ctx.title(fig, "Winning shapes along the cost frontier",
+              "numbered by speed; instance type, TP/PP, replicas, load, policy")
+    fig.subplots_adjust(left=0.08, right=0.98, bottom=0.03, top=ctx.top(fig) - 0.02)
+    ctx.written += ST.save(fig, ctx.out, "10_shapes")
+    S.to_csv(ctx.out / "10_shapes.csv", index=False)
+    ctx.written.append("10_shapes.csv")
+    return S
+
+
+# ------------------------------------------------------------------------------ driver
+def run(results_dir: Path, out: Path, slo: str = "interactive", q_min: float = 0.95,
+        headline_h: float = 9.8, progress: bool = True) -> dict:
+    """Load one model's results, write every chart and CSV into ``out``; returns findings."""
+    _style()
+    out.mkdir(parents=True, exist_ok=True)
+    P, Q = load_points(results_dir, slo, progress)
+    if not len(P):
+        raise SystemExit(f"{results_dir}: no ok frontier runs")
+    plans = discover(results_dir)[1]
+    model, prec = _model_of(Path(P["run_dir"].dropna().iloc[0]))
+    ctx = Ctx(model, prec, out, slo, q_min)
+    C = pool(P, slo)
+    QB = pool_budget(Q, P)
+    P.to_csv(out / "points_runs.csv", index=False)
+    C.to_csv(out / "points_pooled.csv", index=False)
+    QB.to_csv(out / "slo_budget_q.csv", index=False)
+    envs = {}
+    for name in CHARTS:
+        envs[name] = chart_frontier(ctx, C, name)
+    allenv = pd.concat([e.assign(chart=n) for n, e in envs.items()], ignore_index=True)
+    allenv.to_csv(out / "envelopes.csv", index=False)
+    BT = cheapest_by_budget(C, QB, q_min, "usd_per_mtok")
+    BR = cheapest_by_budget(C, QB, q_min, "usd_per_request")
+    arms = [a for a in C["arm"].unique() if a != "on-demand"]
+    XT, XR = crossovers(BT, "usd_per_mtok", arms) if len(BT) else pd.DataFrame(), \
+        crossovers(BR, "usd_per_request", arms) if len(BR) else pd.DataFrame()
+    chart_budget(ctx, BT, XT, "usd_per_mtok", "04a_slo_budget_cost_per_mtok", "$ per million output tokens")
+    chart_budget(ctx, BR, XR, "usd_per_request", "04b_slo_budget_cost_per_request", "$ per completed request")
+    pd.concat([XT, XR], ignore_index=True).to_csv(out / "crossovers.csv", index=False)
+    PH = phase_table(C, QB, q_min)
+    chart_phase(ctx, PH)
+    env_cost = envs["cost_per_mtok"]
+    PEN = penalty_table(C, env_cost[env_cost["arm"] == "spot-ff"])
+    chart_penalty(ctx, PEN)
+    head = pick_headline(C, slo, q_min, headline_h)
+    anat = chart_anatomy(ctx, P, head, plans, headline_h)
+    chart_cost_breakdown(ctx, env_cost)
+    CDF = chart_cdfs(ctx, P, head, plans)
+    SH = chart_shapes(ctx, env_cost, headline_h)
+    F = findings(C, env_cost, BT, XT, PH, PEN, SH, head, anat, CDF, slo, q_min)
+    F.update(model=model, precision=prec, n_runs=int(len(P)), n_configs=int(len(C)),
+             arms={a: int((C["arm"] == a).sum()) for a in arm_order(C["arm"].unique())})
+    (out / "findings.json").write_text(json.dumps(F, indent=1, sort_keys=True, default=_jsonable))
+    ctx.written.append("findings.json")
+    return F
+
+
+def _jsonable(v):
+    if isinstance(v, (np.integer,)):
+        return int(v)
+    if isinstance(v, (np.floating,)):
+        return None if np.isnan(v) else float(v)
+    if isinstance(v, np.bool_):
+        return bool(v)
+    return str(v)
+
+
+def findings(C, env_cost, BT, XT, PH, PEN, SH, head, anat, CDF, slo, q_min) -> dict:
+    F: dict = {"slo": slo, "q_min": q_min}
+    # best $/Mtok per arm (any speed) and the on-demand / spot ratio at matched cheapest
+    best = C[np.isfinite(C["usd_per_mtok"].astype(float))].groupby("arm")["usd_per_mtok"].min()
+    F["min_usd_per_mtok"] = best.to_dict()
+    if "on-demand" in best:
+        F["min_usd_per_mtok_rel_on_demand"] = (best / best["on-demand"]).to_dict()
+    tp = C.groupby("arm")["tok_s_per_gpu"].max()
+    F["max_tok_s_per_gpu"] = tp.to_dict()
+    F["crossovers"] = XT.to_dict("records") if len(XT) else []
+    if len(PH):
+        F["phase_winner_share"] = {f"{h:g}": g["winner"].value_counts(normalize=True).round(3).to_dict()
+                                   for h, g in PH.groupby("hazard")}
+    if len(PEN):
+        F["penalty_median"] = PEN.groupby("hazard")[["pct_usd_per_mtok", "pct_tpot_p90"]].median().to_dict("index")
+        F["penalty_range"] = PEN.groupby("hazard")["pct_usd_per_mtok"].agg(["min", "max"]).to_dict("index")
+        F["penalty_completion"] = PEN.groupby("hazard")[["ff_completion", "completion"]].mean().to_dict("index")
+        F["penalty_kills"] = PEN.groupby("hazard")["kills"].mean().to_dict()
+    if len(SH):
+        F["shapes"] = {a: g[["shape", "load", X, "usd_per_mtok"]].to_dict("records") for a, g in SH.groupby("arm")}
+    if head is not None:
+        F["headline"] = {"shape": head["shape"], "load": head["load"], "arm": head["arm"],
+                         "usd_per_mtok": head["usd_per_mtok"], X: head[X]}
+    if anat:
+        F["anatomy"] = anat
+    if len(CDF):
+        F["cdf_quantiles"] = CDF.to_dict("records")
+    if len(BT):
+        F["budget_speed_range"] = BT.groupby("arm")["speed"].agg(["min", "max"]).to_dict("index")
+    return F
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m analysis.frontier_charts", description=__doc__.split("\n")[0])
+    ap.add_argument("results_dirs", nargs="+", type=Path)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--slo", default="interactive")
+    ap.add_argument("--q-min", type=float, default=0.95)
+    ap.add_argument("--headline-hazard", type=float, default=9.8)
+    ap.add_argument("--quiet", action="store_true")
+    a = ap.parse_args(argv)
+    for rd in a.results_dirs:
+        out = a.out
+        if len(a.results_dirs) > 1:
+            out = a.out / (rd.name[len("frontier-"):] if rd.name.startswith("frontier-") else rd.name)
+        print(f"{rd} -> {out}", file=sys.stderr)
+        F = run(rd, out, a.slo, a.q_min, a.headline_hazard, progress=not a.quiet)
+        print(json.dumps({k: F[k] for k in ("model", "n_runs", "n_configs", "arms")}, default=_jsonable))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
