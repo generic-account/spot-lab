@@ -78,6 +78,10 @@ Other charts
   over counted requests: non-completed requests count as +inf, so a curve tops out at the
   completed share.
 * 10 winning shape along each arm's cost envelope: ``shapes.csv`` and an annotated chart.
+* 02b, 03b, 06b: refund-off variants of charts 2, 3 and 6. The provider model refunds an
+  instance's bill when the provider kills it within its first hour; refund off charges it
+  (``cost_usd + cost_refunded_usd`` over the same tokens and requests, `add_refund_off`), the
+  conservative, provider-agnostic case. ``refund_share`` (per run, pooled) = refunded / gross.
 * ``12_realised_losses.csv``: realised spot losses per instance-day of the fitted-hazard arms per
   (spot instance type(s), nominal hazard, replicate), from each run's ``realized_hazard``. Runs of
   one pool at one hazard and seed share an eviction history, so with few seeds the realised rate
@@ -151,7 +155,8 @@ _REPLAY_H: dict = {}  # replay arm -> realised hazard, set per invocation by set
 COST_PARTS = ("serving", "idle", "startup", "standby", "noticed", "transfer")
 METRICS = ("user_tok_s_p50", "user_tok_s_mean", "tok_s_per_gpu", "delivered_tok_s_per_gpu", "cost_usd",
            "usd_per_mtok", "usd_per_request", "ttft_p50_s", "ttft_p90_s", "tpot_p50_s", "tpot_p90_s",
-           "completion", "committed_tokens", "n_counted", "n_completed", "kills")
+           "completion", "committed_tokens", "n_counted", "n_completed", "kills",
+           "usd_per_mtok_norefund", "usd_per_request_norefund", "refund_share")
 REQ_COLS = ["counted", "status", "ttft_s", "tpot_s", "max_gap_s", "input_tokens", "delivered_tokens"]
 REQ_BATCH = 8
 # All-on-demand fleets never see an eviction, so the recovery policy is irrelevant; the planner's
@@ -623,7 +628,16 @@ CHARTS = {  # name: (y column, sense, y label, log y)
     "throughput": ("tok_s_per_gpu", "max", "Committed output tok/s per GPU", False),
     "cost_per_mtok": ("usd_per_mtok", "min", "$ per million output tokens", True),
     "cost_per_request": ("usd_per_request", "min", "$ per completed request", True),
+    # refund off: the bill without the provider's first-hour refund on provider kills
+    # (`add_refund_off`); failure-free arms are unchanged (no provider kills)
+    "cost_per_mtok_norefund": ("usd_per_mtok_norefund", "min", "$ per million output tokens, refund off", True),
+    "cost_per_request_norefund": ("usd_per_request_norefund", "min", "$ per completed request, refund off", True),
 }
+CHART_TITLES = {"throughput": "Throughput per GPU vs per-user speed",
+                "cost_per_mtok": "Cost per million output tokens vs per-user speed",
+                "cost_per_request": "Cost per request vs per-user speed",
+                "cost_per_mtok_norefund": "Cost per million output tokens vs per-user speed (refund off)",
+                "cost_per_request_norefund": "Cost per request vs per-user speed (refund off)"}
 X = "user_tok_s_p50"
 
 
@@ -730,6 +744,10 @@ def penalty_table(C: pd.DataFrame, env_ff: pd.DataFrame) -> pd.DataFrame:
                          "hazard": arm_hazard(s["arm"]), "arm": s["arm"],
                          "ff_usd_per_mtok": f["usd_per_mtok"], "usd_per_mtok": s["usd_per_mtok"],
                          "pct_usd_per_mtok": 100 * (s["usd_per_mtok"] / f["usd_per_mtok"] - 1),
+                         "usd_per_mtok_norefund": s.get("usd_per_mtok_norefund", np.nan),
+                         "pct_usd_per_mtok_norefund":
+                             100 * (s.get("usd_per_mtok_norefund", np.nan) / f["usd_per_mtok"] - 1),
+                         "refund_share": s.get("refund_share", np.nan),
                          "ff_tpot_p90_s": f["tpot_p90_s"], "tpot_p90_s": s["tpot_p90_s"],
                          "pct_tpot_p90": 100 * (s["tpot_p90_s"] / f["tpot_p90_s"] - 1),
                          "ff_completion": f["completion"], "completion": s["completion"], "kills": s.get("kills"),
@@ -847,15 +865,32 @@ def chart_frontier(ctx: Ctx, C: pd.DataFrame, name: str) -> pd.DataFrame:
     top = _arm_legend(fig, arms, [satl] if sat.any() else [])
     side = "upper" if sense == "max" else "lower"
     sub = f"{side} envelope per arm; faint = other configs; grey = saturated (survivor-biased speed)"
-    ctx.title(fig, {"throughput": "Throughput per GPU vs per-user speed",
-                    "cost_per_mtok": "Cost per million output tokens vs per-user speed",
-                    "cost_per_request": "Cost per request vs per-user speed"}[name], sub)
+    if name.endswith("_norefund"):
+        sub += "; bill without the first-hour refund on provider kills"
+    ctx.title(fig, CHART_TITLES[name], sub)
     ctx.save(fig, f"{_num(name)}_{name}", E[_env_cols(E, ycol)], rect=(0, 0, 1, top))
     return E
 
 
 def _num(name: str) -> str:
-    return {"throughput": "01", "cost_per_mtok": "02", "cost_per_request": "03"}[name]
+    return {"throughput": "01", "cost_per_mtok": "02", "cost_per_request": "03",
+            "cost_per_mtok_norefund": "02b", "cost_per_request_norefund": "03b"}[name]
+
+
+def add_refund_off(P: pd.DataFrame) -> pd.DataFrame:
+    """Per-run refund-off metrics: the provider model refunds an instance's bill when the provider
+    kills it in its first hour (``cost_refunded_usd``, a positive amount netted out of
+    ``cost_usd``). Billing does not change behaviour, so the refund-off bill is ``cost_usd +
+    cost_refunded_usd`` over the same tokens and requests. ``refund_share`` = refunded / that
+    gross bill."""
+    cost = P["cost_usd"].astype(float)
+    ref = P["cost_refunded_usd"].astype(float).fillna(0.0) if "cost_refunded_usd" in P else 0.0 * cost
+    gross = cost + ref
+    k = np.where(cost > 0, gross / cost.where(cost > 0), 1.0)
+    P["usd_per_mtok_norefund"] = P["usd_per_mtok"].astype(float) * k
+    P["usd_per_request_norefund"] = P["usd_per_request"].astype(float) * k
+    P["refund_share"] = np.where(gross > 0, ref / gross.where(gross > 0), 0.0)
+    return P
 
 
 def _env_cols(E: pd.DataFrame, ycol: str) -> List[str]:
@@ -970,9 +1005,12 @@ def _row_label(arm: str) -> str:
     return f"{arm_hazard(arm):g}/day"
 
 
-def chart_penalty(ctx: Ctx, PEN: pd.DataFrame) -> None:
+def chart_penalty(ctx: Ctx, PEN: pd.DataFrame, refund_off: bool = False) -> None:
+    """Chart 6 (``refund_off``: 6b, $/Mtok of the evicted run without the first-hour refund)."""
     fig, axes = plt.subplots(1, 2, figsize=(7.4, 3.6))
-    for ax, col, lab in ((axes[0], "pct_usd_per_mtok", "Δ $ per Mtok vs no evictions (%)"),
+    cc, cl = (("pct_usd_per_mtok_norefund", "Δ $ per Mtok, refund off (%)") if refund_off else
+              ("pct_usd_per_mtok", "Δ $ per Mtok vs no evictions (%)"))
+    for ax, col, lab in ((axes[0], cc, cl),
                          (axes[1], "pct_tpot_p90", "Δ p90 TPOT vs no evictions (%)")):
         if not len(PEN):
             ST.insufficient(ax, "no matched eviction runs for the failure-free cost-envelope configs")
@@ -995,9 +1033,10 @@ def chart_penalty(ctx: Ctx, PEN: pd.DataFrame) -> None:
     extra = [Line2D([], [], color=INK, lw=1.6, label="median (configs matched at every arm)"),
              Line2D([], [], color=INK2, lw=0.6, alpha=0.5, label="one cost-envelope config")]
     axes[0].legend(handles=extra, loc="lower left", frameon=False)
-    ctx.title(fig, "Eviction penalty for the failure-free cost-frontier configs",
-              "same candidate and load at each hazard; realized kills per run in the CSV; markers = arm colours")
-    ctx.save(fig, "06_eviction_penalty", PEN)
+    ctx.title(fig, "Eviction penalty for the failure-free cost-frontier configs" + (" (refund off)" if refund_off else ""),
+              "same candidate and load at each hazard; realized kills per run in the CSV; markers = arm colours"
+              + ("; evicted bill without the first-hour refund" if refund_off else ""))
+    ctx.save(fig, "06b_eviction_penalty_refund_off" if refund_off else "06_eviction_penalty", PEN)
 
 
 def _pick_anatomy(P: pd.DataFrame, headline: Optional[pd.Series], headline_h: float) -> Optional[pd.Series]:
@@ -1447,6 +1486,7 @@ def _run(results_dir: Path, out: Path, slo: str, q_min: float, headline_h: float
     rp = P["arm"].str.startswith("replay-")
     if rp.any():
         P.loc[rp, "hazard"] = [arm_hazard(a) for a in P.loc[rp, "arm"]]
+    add_refund_off(P)
     C = pool(P, slo)
     C["saturated"] = saturated(C, min_completion)
     P["saturated"] = saturated(P, min_completion)
@@ -1472,6 +1512,7 @@ def _run(results_dir: Path, out: Path, slo: str, q_min: float, headline_h: float
     env_cost = envs["cost_per_mtok"]
     PEN = penalty_table(C, env_cost[env_cost["arm"] == "spot-ff"])
     chart_penalty(ctx, PEN)
+    chart_penalty(ctx, PEN, refund_off=True)
     head = pick_headline(C, slo, q_min, headline_h)
     anat = chart_anatomy(ctx, P, head, plans, headline_h)
     chart_cost_breakdown(ctx, env_cost)
@@ -1529,6 +1570,18 @@ def findings(C, env_cost, BT, XT, PH, PEN, SH, head, anat, CDF, slo, q_min) -> d
     F["min_usd_per_mtok"] = best.to_dict()
     if "on-demand" in best:
         F["min_usd_per_mtok_rel_on_demand"] = (best / best["on-demand"]).to_dict()
+    if "usd_per_mtok_norefund" in C:
+        bn = C[np.isfinite(C["usd_per_mtok_norefund"].astype(float))].groupby("arm")["usd_per_mtok_norefund"].min()
+        F["min_usd_per_mtok_norefund"] = bn.to_dict()
+        if "on-demand" in bn:
+            F["min_usd_per_mtok_norefund_rel_on_demand"] = (bn / bn["on-demand"]).to_dict()
+    if "cost_refunded_usd" in C:  # refunded / gross bill per arm, over all its configs (sums)
+        g = C.assign(gross=C["cost_usd"].astype(float) + C["cost_refunded_usd"].astype(float).fillna(0))
+        sums = g.groupby("arm")[["cost_refunded_usd", "gross"]].sum()
+        F["refund_share_of_gross"] = (sums["cost_refunded_usd"] / sums["gross"]).to_dict()
+        ok = g[~g["saturated"].astype(bool)] if "saturated" in g else g
+        F["refund_share_median_unsaturated"] = ok.groupby("arm")["refund_share"].median().to_dict() \
+            if "refund_share" in ok else {}
     tp = C.groupby("arm")["tok_s_per_gpu"].max()
     F["max_tok_s_per_gpu"] = tp.to_dict()
     F["crossovers"] = XT.to_dict("records") if len(XT) else []
@@ -1536,7 +1589,9 @@ def findings(C, env_cost, BT, XT, PH, PEN, SH, head, anat, CDF, slo, q_min) -> d
         F["phase_winner_share"] = {a: g["winner"].value_counts(normalize=True).round(3).to_dict()
                                    for a, g in PH.groupby("row")}
     if len(PEN):
-        F["penalty_median"] = PEN.groupby("arm")[["pct_usd_per_mtok", "pct_tpot_p90"]].median().to_dict("index")
+        pc = [c for c in ("pct_usd_per_mtok", "pct_usd_per_mtok_norefund", "pct_tpot_p90", "refund_share") if c in PEN]
+        base = PEN[PEN["complete_match"]] if PEN["complete_match"].any() else PEN
+        F["penalty_median"] = base.groupby("arm")[pc].median().to_dict("index")
         F["penalty_range"] = PEN.groupby("arm")["pct_usd_per_mtok"].agg(["min", "max"]).to_dict("index")
         F["penalty_completion"] = PEN.groupby("arm")[["ff_completion", "completion"]].mean().to_dict("index")
         F["penalty_kills"] = PEN.groupby("arm")["kills"].mean().to_dict()

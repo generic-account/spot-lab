@@ -311,3 +311,12 @@ def test_discover_skips_pilot(tmp_path):
         assert FC.discover(tmp_path)[0] == [tmp_path / "pilot/p1/runs", tmp_path / "runs"]
     finally:
         FC.INCLUDE_PILOT[0] = False
+
+
+def test_refund_off():
+    P = pd.DataFrame({"cost_usd": [60.0, 0.0, 100.0], "cost_refunded_usd": [40.0, 0.0, 0.0],
+                      "usd_per_mtok": [6.0, np.nan, 10.0], "usd_per_request": [0.6, np.nan, 1.0]})
+    FC.add_refund_off(P)
+    assert np.allclose(P["usd_per_mtok_norefund"].iloc[[0, 2]], [10.0, 10.0])
+    assert np.isclose(P["usd_per_request_norefund"].iloc[0], 1.0)
+    assert np.allclose(P["refund_share"], [0.4, 0.0, 0.0])
