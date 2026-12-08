@@ -1143,11 +1143,11 @@ def chart_cost_breakdown(ctx: Ctx, envs: pd.DataFrame) -> pd.DataFrame:
     fig.supxlabel("Envelope configs by median per-user speed (tok/s)", fontsize=8, color=INK)
     hs, ls_ = ST.unique_legend(axes)
     order = [p for p in COST_PARTS + ("refunded",) if p in ls_]
-    if order:
-        fig.legend([hs[ls_.index(p)] for p in order], order, loc="upper right", bbox_to_anchor=(1.0, 0.95),
-                   ncol=len(order), frameon=False, fontsize=7)
     ctx.title(fig, "Cost breakdown of the cost-frontier configs",
               "bill categories as % of the gross bill; net $ per million output tokens above each bar")
+    if order:  # a row under the header (after title(), which sets the header height)
+        fig.legend([hs[ls_.index(p)] for p in order], order, loc="upper left",
+                   bbox_to_anchor=(0.005, ctx.top(fig) + 0.01), ncol=len(order), frameon=False, fontsize=7)
     fig.tight_layout(rect=(0, 0.02, 1, ctx.top(fig) - 0.06))
     ctx.written += ST.save(fig, ctx.out, "08_cost_breakdown")
     T.to_csv(ctx.out / "08_cost_breakdown.csv", index=False)
@@ -1155,11 +1155,14 @@ def chart_cost_breakdown(ctx: Ctx, envs: pd.DataFrame) -> pd.DataFrame:
     return T
 
 
-def pick_headline(C: pd.DataFrame, slo: str, q_min: float, h: float) -> Optional[pd.Series]:
+def pick_headline(C: pd.DataFrame, slo: str, q_min: float, h: float, evicted: bool = False) -> Optional[pd.Series]:
     """Cheapest ($/Mtok) spot config at hazard h meeting the SLO at q_min; else the cheapest at h;
-    else the cheapest spot-ff config."""
-    for arm in (f"spot-h{_hfmt(h)}", "spot-ff"):
+    else the cheapest spot-ff config. ``evicted``: only configs at h with a kill (mean kills > 0),
+    and no spot-ff fallback (None when no such config)."""
+    for arm in (f"spot-h{_hfmt(h)}",) + (() if evicted else ("spot-ff",)):
         c = C[(C["arm"] == arm) & np.isfinite(C["usd_per_mtok"].astype(float))]
+        if evicted and "kills" in c:
+            c = c[c["kills"].astype(float) > 0]
         if "saturated" in c and (~c["saturated"].astype(bool)).any():
             c = c[~c["saturated"].astype(bool)]
         if not len(c):
@@ -1169,7 +1172,7 @@ def pick_headline(C: pd.DataFrame, slo: str, q_min: float, h: float) -> Optional
     return None
 
 
-def chart_cdfs(ctx: Ctx, P: pd.DataFrame, head: Optional[pd.Series], plans) -> pd.DataFrame:
+def chart_cdfs(ctx: Ctx, P: pd.DataFrame, head: Optional[pd.Series], plans, why: str = "") -> pd.DataFrame:
     fig, axes = plt.subplots(1, 2, figsize=(7.4, 3.6))
     rows = []
     if head is None:
@@ -1208,7 +1211,7 @@ def chart_cdfs(ctx: Ctx, P: pd.DataFrame, head: Optional[pd.Series], plans) -> p
         ax.set_ylabel("Fraction of counted requests")
     axes[1].legend(loc="lower right", frameon=False)
     ctx.title(fig, "Latency CDFs: no evictions vs evicted",
-              f"{head['shape']} at {head['load']:g}× load; unfinished requests = +∞; TTFT is compute-only")
+              f"{head['shape']} at {head['load']:g}× load{why}; unfinished requests = +∞; TTFT is compute-only")
     T = pd.DataFrame(rows)
     ctx.save(fig, "09_latency_cdfs", T)
     return T
@@ -1218,6 +1221,11 @@ def chart_shapes(ctx: Ctx, envs: pd.DataFrame, headline_h: float) -> pd.DataFram
     cols = ["arm", "rank", X, "usd_per_mtok", "tok_s_per_gpu", "shape", "fleet", "load", "policy_label", "n_reps",
             "candidate_key"] + [c for c in envs.columns if c.startswith(ROLES)]
     S = envs.sort_values(["arm", X]).copy()
+    if "policy_label" in S and len(S):  # exact ties between recovery policies: one entry
+        k = ["arm", "shape", "load", X, "usd_per_mtok"]
+        n = S.groupby(k, dropna=False)["policy_label"].transform("nunique")
+        S["policy_label"] = np.where(n > 1, n.astype(str) + " policies tie", S["policy_label"])
+        S = S.drop_duplicates(k)
     S["rank"] = S.groupby("arm").cumcount() + 1
     S = S[[c for c in dict.fromkeys(cols) if c in S]]
     show = [a for a in ("on-demand", f"spot-h{_hfmt(headline_h)}") if a in set(S["arm"])]
@@ -1467,7 +1475,14 @@ def _run(results_dir: Path, out: Path, slo: str, q_min: float, headline_h: float
     head = pick_headline(C, slo, q_min, headline_h)
     anat = chart_anatomy(ctx, P, head, plans, headline_h)
     chart_cost_breakdown(ctx, env_cost)
-    CDF = chart_cdfs(ctx, P, head, plans)
+    # chart 9 shows an eviction's latency cost: when the headline config saw no kill at the
+    # headline hazard, use the cheapest SLO-meeting config there that did
+    head_cdf, why = head, ""
+    if head is not None and str(head.get("arm", "")).startswith("spot-h") and not float(head.get("kills") or 0) > 0:
+        alt = pick_headline(C, slo, q_min, headline_h, evicted=True)
+        if alt is not None:
+            head_cdf, why = alt, " (cheapest config with ≥ 1 kill; the cheapest overall saw none)"
+    CDF = chart_cdfs(ctx, P, head_cdf, plans, why)
     SH = chart_shapes(ctx, env_cost, headline_h)
     F = findings(C, env_cost, BT, XT, PH, PEN, SH, head, anat, CDF, slo, q_min)
     if realised:
