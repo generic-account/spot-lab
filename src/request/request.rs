@@ -83,6 +83,10 @@ pub struct Request {
     /// `None` until hand-off routing, and always `None` in aggregated mode.
     pub decode_cached_tokens: Option<u32>,
 
+    /// This request has entered a Decode worker directly. Retained on retry
+    /// until a normal hand-off lands so an earlier local commit survives loss.
+    pub(crate) decode_fallback: bool,
+
     /// SPOTLAB: PP package 4 (docs/design/pp.md §6.3, vLLM 0.32 NIXL). Set
     /// while the request is on a NIXL prefill worker: the output tokens the
     /// client held when it entered. The prefill-side call runs with a
@@ -294,6 +298,7 @@ impl Request {
             num_output_tokens: 0,
             num_cached_tokens: 0,
             decode_cached_tokens: None,
+            decode_fallback: false,
             pd_base: None,
             lookup: None,
             prompt_block_hashes: Vec::new(),

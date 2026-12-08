@@ -155,6 +155,8 @@ fn build_driver_with(
     setup: Option<RunSetup>,
 ) -> Result<(Driver, BuildInfo), String> {
     cfg.require_pp_connector(&cfg.candidate.roles()?)?;
+    let pp_prefill_notice_guard_s = cfg.pp_prefill_notice_guard_s()?;
+    let pp_decode_fallback = cfg.pp_decode_fallback()?;
     let seed = rep_seed(cfg.seed_base, cfg.rep);
     let mut warnings = Vec::new();
     // ---- provider (+ experiment notice override)
@@ -241,7 +243,7 @@ fn build_driver_with(
             .map_err(|e| format!("role {role}: {e}"))?;
         // SPOTLAB: patch 16 (spec). `[roles.<role>.spec]`, labeled in the manifest.
         let spec_role = role_spec(cfg, role)?;
-        engines.push(json!({
+        let mut engine_info = json!({
             "role": role.to_string(), "hardware": re.hardware, "il_hardware": hardware.name,
             "gpus_per_node": hardware.gpus_per_node(), "memory_capacity": hardware.memory_capacity,
             "kv_blocks": re.kv_blocks, "spec": re.spec, "block_size": b_kv,
@@ -252,7 +254,11 @@ fn build_driver_with(
                 }),
                 "draft_checkpoint": s.draft_checkpoint, "drafter_kv": s.drafter_kv,
             })),
-        }));
+        });
+        if let Some(memory) = re.memory_metadata()? {
+            engine_info["memory"] = memory;
+        }
+        engines.push(engine_info);
         let mut cluster = ClusterSpec {
             hardware,
             parallel: ParallelConfig {
@@ -262,7 +268,7 @@ fn build_driver_with(
             },
             num_workers: rc.replicas,
             replicas_per_node: Some(p.rpi),
-            memory: Default::default(),
+            memory: re.memory.clone(),
             step_cost: Default::default(),
             pricer: pricers.get(&role).cloned(),
         };
@@ -552,9 +558,9 @@ fn build_driver_with(
         }
     }
     let mut engine = Engine::new(topology);
-    // SPOTLAB: PP package 4. Layer ownership of each P/D PP pool: KV hand-offs
-    // are split into one leg per stage (NIXL).
+    // Both connectors use the configured layer ownership for P/D KV hand-offs.
     if roles.len() > 1 {
+        engine.set_handoff_connector(cfg.engine.handoff_connector());
         for (k, layers) in pp_stage_layers.iter().enumerate() {
             if let Some(layers) = layers {
                 engine.set_pool_kv_layers(k, layers.clone())?;
@@ -714,19 +720,15 @@ fn build_driver_with(
         ec_ages,
         rec_flow_cap: flow_cap,
         probe_s,
+        pp_prefill_notice_guard_s,
+        pp_prefill_notice_guard_only_if_all_at_risk: cfg.policy.pp_prefill_notice_guard_only_if_all_at_risk,
+        pp_decode_fallback,
         avail_out,
     };
-    // SPOTLAB: PP package 4. A PP prefill role hands off over NIXL (layer-sliced
-    // legs, the decoder's recomputed row sets the first token); labeled only then,
-    // so other runs' manifests are unchanged.
-    let connector = engine.handoff_connector();
-    if connector == inference_lab::simulation::HandoffConnector::Nixl {
-        handoff.info["connector"] = json!(connector.name());
-        handoff.info["kv_layers"] = json!(pp_stage_layers);
-        // Review r3: only with shrink variants, so other manifests are unchanged.
-        if pp_variant_layers.iter().any(|v| !v.is_empty()) {
-            handoff.info["kv_layer_variants"] = json!(pp_variant_layers);
-        }
+    handoff.info["connector"] = json!(engine.handoff_connector().name());
+    handoff.info["kv_layers"] = json!(pp_stage_layers);
+    if pp_variant_layers.iter().any(|v| !v.is_empty()) {
+        handoff.info["kv_layer_variants"] = json!(pp_variant_layers);
     }
     let info = BuildInfo {
         rep_seed: seed,

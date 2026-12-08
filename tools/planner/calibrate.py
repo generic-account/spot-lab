@@ -22,6 +22,7 @@ from typing import Callable, Optional
 import tomli_w
 
 from . import plan as P
+from .plan.common import router_overrides
 
 
 def binary_run_fn(bin_path: Path, work: Path, cwd: Optional[Path] = None) -> Callable[[dict, int], dict]:
@@ -78,6 +79,9 @@ def calibrate(spec_path: Path, opts: P.Options, run_fn: Callable[[dict, int], di
         if sat:
             out = {"schema": "spotlab.calibration.v1", "reference_candidate": ref, "utilization": u, "X_ref_tok_s": X,
                    "E_tok_per_session": E, "lambda_s": u * X / E, "iterations": iters}
+            routers = router_overrides(spec)
+            if routers:
+                out["router_overrides"] = routers
             Path(opts.out).mkdir(parents=True, exist_ok=True)
             (Path(opts.out) / "calibration.json").write_text(json.dumps(out, indent=1) + "\n")
             return out

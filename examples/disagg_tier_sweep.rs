@@ -160,7 +160,7 @@ fn run_one(cfg: &RunConfig, sessions: &[SessionSpec]) -> RunResult {
             &RouterConfig::PrefixAffinity {
                 max_load_ratio: Some(1.5),
             },
-            &RouterConfig::KvAwareDecode { load_weight: 64.0 },
+            &RouterConfig::KvAwareDecode { load_weight: 1.0 },
         );
 
     let workload = WorkloadConfig {

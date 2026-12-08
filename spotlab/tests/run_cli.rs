@@ -1041,22 +1041,28 @@ fn spotlab_run(cfg: &Path, out: &Path) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_spotlab-run")).arg(cfg).arg(out).output().unwrap()
 }
 
-/// PP prefill → PP1 decode runs over NIXL (layer-sliced legs, one per prefill stage) and the
-/// manifest labels the connector; every request completes.
+/// Both connectors keep the PP prefill's layer split and report the connector actually used.
 #[test]
-fn cli_runs_pp2_prefill_to_pp1_decode_over_nixl() {
-    let dir = tmp("pd-pp2-nixl");
-    let cfg = pp2_pd_config(&dir, |_| {});
-    let out = dir.join("out");
-    let output = spotlab_run(&cfg, &out);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let m = json(&out.join("manifest.json"));
-    let h = &m["components"]["handoff"];
-    assert_eq!(h["connector"], "nixl", "{m:#}");
-    assert_eq!(h["kv_layers"], serde_json::json!([[16, 16], null]));
-    let s = json(&out.join("summary.json"));
-    assert_eq!(s["n_counted"], 60);
-    let _ = std::fs::remove_dir_all(&dir);
+fn cli_runs_pp2_prefill_to_pp1_decode_with_each_connector() {
+    for connector in ["nixl", "first_token_with_kv"] {
+        let dir = tmp(&format!("pd-pp2-{connector}"));
+        let cfg = pp2_pd_config(&dir, |v| {
+            if connector != "nixl" {
+                v["engine"].as_table_mut().unwrap().insert("handoff_connector".into(), connector.into());
+            }
+        });
+        let out = dir.join("out");
+        let output = spotlab_run(&cfg, &out);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let m = json(&out.join("manifest.json"));
+        let h = &m["components"]["handoff"];
+        assert_eq!(h["connector"], connector, "{m:#}");
+        assert_eq!(h["kv_layers"], serde_json::json!([[16, 16], null]));
+        let s = json(&out.join("summary.json"));
+        assert_eq!(s["n_counted"], 60);
+        assert_eq!(s["completed_units"], 60);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// A PP prefill needs the NICs (`handoff_protocol = "off"` is rejected); a configured PP decode

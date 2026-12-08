@@ -15,7 +15,7 @@ from .. import search3 as S3
 from ..feasibility import Context
 from ..ids import canonical_json, id_of, identity_batch, matched_fleet_key, rep_seed, snapshot_inputs, split_of
 from ..legacy_pricing import read_provider, rebill_eligible
-from .common import MODES, Options, PlanError, load_spec, options_dict, spec_hash
+from .common import MODES, Options, PlanError, load_spec, options_dict, router_overrides, spec_hash
 from .candidates import Candidate, build_context, enumerate_candidates, shape_table
 from .reduction import apply_reduction, dedup_on_demand, ff_rebill_groups
 from .cells import Cell, burstiness_B, expand_cells, mark_headline, refund_horizon_s, resolve_t_end, robustness_cells
@@ -98,7 +98,9 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
     spec = load_spec(spec_path, opts.root)
     cal = Path(opts.out) / "calibration.json"
     if opts.calibrated_rate is None and cal.exists():
-        opts.calibrated_rate = json.loads(cal.read_text())["lambda_s"]
+        calibration = json.loads(cal.read_text())
+        if calibration.get("router_overrides", {}) == router_overrides(spec):
+            opts.calibrated_rate = calibration["lambda_s"]
     if opts.stage not in ("main", "shapes", "frontier"):
         raise PlanError(f"stage {opts.stage!r}: 'shapes' | 'main' | 'frontier'")
     frontier = None
