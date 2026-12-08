@@ -1481,7 +1481,7 @@ def _run(results_dir: Path, out: Path, slo: str, q_min: float, headline_h: float
     if head is not None and str(head.get("arm", "")).startswith("spot-h") and not float(head.get("kills") or 0) > 0:
         alt = pick_headline(C, slo, q_min, headline_h, evicted=True)
         if alt is not None:
-            head_cdf, why = alt, " (cheapest config with ≥ 1 kill; the cheapest overall saw none)"
+            head_cdf, why = alt, " (cheapest with a kill)"
     CDF = chart_cdfs(ctx, P, head_cdf, plans, why)
     SH = chart_shapes(ctx, env_cost, headline_h)
     F = findings(C, env_cost, BT, XT, PH, PEN, SH, head, anat, CDF, slo, q_min)
