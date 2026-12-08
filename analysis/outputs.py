@@ -67,6 +67,7 @@ import io
 import json
 import math
 import warnings
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -190,11 +191,40 @@ def _sibling_key(planner_key: str, sib_candidate: str) -> str:
     return f"{planner_key}+rebill:{sib_candidate}"
 
 
+_CATALOG_CACHE: Optional[dict] = None
+
+
+@contextmanager
+def cached_catalog():
+    """Within the block, each (runs dir, plan dir) is catalogued once and reused by every loader
+    call (`runs_table`, `load_requests`, `load_timeseries`, ...). For batch readers of a stable
+    runs dir; outside the block every call re-reads the run dirs, as before."""
+    global _CATALOG_CACHE
+    prev = _CATALOG_CACHE
+    if prev is None:
+        _CATALOG_CACHE = {}
+    try:
+        yield
+    finally:
+        _CATALOG_CACHE = prev
+
+
 def _catalog(runs_dir, plan_dir=None) -> Tuple[List[_Run], set, Dict[str, List[_Run]]]:
     """(real runs, every planner key of the index incl. siblings, planner_key -> units with data).
-    The level is always read from each run's outputs.json (never from the index or a cache:
-    backfill-outputs rewrites outputs.json and leaves index.jsonl alone)."""
+    The level is always read from each run's outputs.json (never from the index or a persistent
+    cache: backfill-outputs rewrites outputs.json and leaves index.jsonl alone); `cached_catalog`
+    memoises it for the duration of one batch read only."""
     runs_dir = Path(runs_dir).resolve()
+    if _CATALOG_CACHE is not None:
+        pk = [plan_dir] if isinstance(plan_dir, (str, Path)) else list(plan_dir or [])
+        ck = (str(runs_dir), tuple(str(Path(x).resolve()) for x in pk))
+        if ck not in _CATALOG_CACHE:
+            _CATALOG_CACHE[ck] = _catalog_uncached(runs_dir, plan_dir)
+        return _CATALOG_CACHE[ck]
+    return _catalog_uncached(runs_dir, plan_dir)
+
+
+def _catalog_uncached(runs_dir: Path, plan_dir=None) -> Tuple[List[_Run], set, Dict[str, List[_Run]]]:
     real: Dict[str, _Run] = {}
     known: set = set()
     by_key: Dict[str, List[_Run]] = {}
@@ -996,7 +1026,8 @@ def slo_attainment(req: pd.DataFrame, L: str, by=None, counted_only: bool = True
     r = req[req["counted"].astype(bool)] if counted_only else req
     keys = [r[k] if isinstance(k, str) else k.loc[r.index] for k in by]
     m = r[f"slo_fail_{L}"]
-    cat = m.map(lambda x: "unknown" if pd.isna(x) else S.slo_category(int(x))).rename("cat")
+    lut = {v: S.slo_category(int(v)) for v in pd.unique(m.dropna())}  # few codes, many rows
+    cat = m.map(lut).fillna("unknown").rename("cat")
     g = cat.groupby(keys, observed=True, dropna=False)
     out = g.value_counts().unstack(fill_value=0)
     for c in S.SLO_FAIL_CATEGORIES:

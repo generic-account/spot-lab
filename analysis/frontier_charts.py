@@ -4,6 +4,7 @@ CLI::
 
     python -m analysis.frontier_charts RESULTS_DIR [RESULTS_DIR ...] --out FIG_DIR
         [--slo interactive] [--q-min 0.95] [--headline-hazard 9.8]
+        [--compare-fitted FIG_DIR_OR_points_pooled.csv] [--fitted-h AZ=h ...]
 
 ``RESULTS_DIR`` holds one model's frontier sweep: any number of runs dirs (a dir with
 ``index.jsonl``; shards are merged, a planner key keeps its first ok run) and the plan dir(s)
@@ -19,6 +20,13 @@ Arms (one fixed colour each, on every chart)
 * ``spot-ff``: fleets with any spot capacity (spot fraction > 0 in some role), failure-free.
 * ``spot-h<h>``: the same fleets in the ``long_horizon`` runs at hazard ``h`` evictions per
   instance-day (``[frontier].hazards``; fitted ``regime_compound_k2`` process).
+* ``replay-<az>``: the same fleets in ``long_horizon`` runs that replay a raw eviction trace
+  (``[frontier].trace_arms``; ``axis_frontier.trace_arm``, ``skypilot-`` prefix dropped). Its
+  hazard is the *realised* one in the costed window: Σ provider notices / Σ spot instance-days
+  exposed (running until noticed or ended), over the arm's runs, from each run's
+  ``instances.jsonl`` (`window_exposure`). It takes the colour of the fitted arm
+  of the same AZ (``TRACE_FITTED_H``, overridable with ``--fitted-h``) with a hollow marker and a
+  dotted line; other replay arms take slots 6-8.
 
 A *config* is (candidate, arrival-rate multiplier, arm). Fleet type: ``on-demand`` (spot
 fraction 0), ``spot`` (every role all-spot), ``mixed`` (otherwise).
@@ -70,6 +78,16 @@ Other charts
   over counted requests: non-completed requests count as +inf, so a curve tops out at the
   completed share.
 * 10 winning shape along each arm's cost envelope: ``shapes.csv`` and an annotated chart.
+* 11 trace replay vs fitted hazards (only when replay arms exist): per config, the change of
+  ``usd_per_mtok`` (%), ``tok_s_per_gpu`` (%) and ``q_<slo>`` (points) versus the same
+  candidate and load without evictions *of the same sweep* (replicate means), against hazard.
+  Replay arms sit at their realised hazard, joined by a dotted connector to the fitted hazard of
+  their AZ; fitted-arm pairs come from ``--compare-fitted`` (another run's ``points_pooled.csv``,
+  paired within that sweep), else from this sweep's ``spot-h`` arms if any. Pairs whose
+  failure-free config commits no output are dropped (counted in the caption); pairs whose
+  failure-free config completes < ``--min-completion`` are *overloaded*, drawn grey and kept
+  out of the medians: there an eviction's drain sheds queued work and can raise throughput, an
+  overload artefact, not a benefit.
 
 Saturated configs (completion < ``--min-completion``) keep their rows in every CSV with
 ``saturated = True``; charts 1-3 draw them grey and hollow and no envelope (hence charts 6, 8,
@@ -118,6 +136,11 @@ CONC = "axis_frontier.concurrency"
 ROLES = ("aggregated", "prefill", "decode")
 SPEED_GRID = np.round(np.geomspace(2.0, 500.0, 49), 3)  # required per-user tok/s (TPOT budget = 1/s)
 HEADLINE_HAZARDS = (2.3, 9.8, 19.0)
+TRACE = "axis_frontier.trace_arm"
+# Fitted per-instance-day hazard of each replayed trace's AZ (the regime fits of data/env that
+# HEADLINE_HAZARDS come from); --fitted-h overrides or extends it.
+TRACE_FITTED_H = {"us-east-1f": 19.0, "us-east-2a": 2.3, "us-west-2c": 9.8}
+_REPLAY_H: dict = {}  # replay arm -> realised hazard, set per invocation by set_replay_hazards
 COST_PARTS = ("serving", "idle", "startup", "standby", "noticed", "transfer")
 METRICS = ("user_tok_s_p50", "user_tok_s_mean", "tok_s_per_gpu", "delivered_tok_s_per_gpu", "cost_usd",
            "usd_per_mtok", "usd_per_request", "ttft_p50_s", "ttft_p90_s", "tpot_p50_s", "tpot_p90_s",
@@ -144,14 +167,73 @@ PART_COLORS = dict(zip(COST_PARTS + ("refunded",), SLOTS[:7]))
 
 
 # ------------------------------------------------------------------------------ arms
-def arm_key(fleet: str, mode: str, hazard) -> Optional[str]:
-    """``on-demand`` / ``spot-ff`` / ``spot-h<h>`` (None for runs outside the frontier arms:
-    on-demand fleets in eviction runs duplicate the failure-free curve)."""
+def arm_key(fleet: str, mode: str, hazard, trace=None) -> Optional[str]:
+    """``on-demand`` / ``spot-ff`` / ``spot-h<h>`` / ``replay-<az>`` (None for runs outside the
+    frontier arms: on-demand fleets in eviction runs duplicate the failure-free curve)."""
     if mode == "failure_free":
         return "on-demand" if fleet == "on-demand" else "spot-ff"
-    if mode == "long_horizon" and fleet != "on-demand" and hazard is not None and np.isfinite(hazard):
+    if mode != "long_horizon" or fleet == "on-demand":
+        return None
+    if isinstance(trace, str) and trace:
+        return f"replay-{trace.removeprefix('skypilot-')}"
+    if hazard is not None and np.isfinite(hazard):
         return f"spot-h{_hfmt(hazard)}"
     return None
+
+
+def is_eviction_arm(arm) -> bool:
+    return isinstance(arm, str) and arm.startswith(("spot-h", "replay-"))
+
+
+def replay_az(arm: str) -> str:
+    return arm[len("replay-"):]
+
+
+def window_exposure(run_dir, lo: float, hi: float) -> Tuple[float, int]:
+    """(spot instance-days exposed, provider notices) within [lo, hi) from ``instances.jsonl``:
+    an instance is exposed from running (else launched) until noticed or ended; a notice counts
+    when the provider initiated it inside the window."""
+    f = Path(run_dir) / "instances.jsonl"
+    if not f.is_file():
+        return math.nan, 0
+    days, notices = 0.0, 0
+    for line in f.read_text().splitlines():
+        i = json.loads(line)
+        if i.get("market") != "spot":
+            continue
+        start = i.get("running_s") if i.get("running_s") is not None else i.get("launched_s")
+        if start is None:
+            continue
+        ends = [x for x in (i.get("noticed_s"), i.get("ended_s")) if x is not None]
+        end = min(ends) if ends else hi
+        days += max(0.0, min(end, hi) - max(start, lo)) / 86400.0
+        n = i.get("noticed_s")
+        if i.get("initiator") == "provider" and n is not None and lo <= n < hi:
+            notices += 1
+    return days, notices
+
+
+def set_replay_hazards(P: pd.DataFrame) -> dict:
+    """Realised hazard per replay arm, in the costed window: Σ provider notices / Σ spot
+    instance-days exposed, over the arm's runs (`window_exposure`). Adds the per-run
+    ``spot_days_window`` / ``spot_notices_window`` columns to ``P`` (replay rows)."""
+    _REPLAY_H.clear()
+    if "arm" not in P:
+        return {}
+    rp = P["arm"].astype(str).str.startswith("replay-")
+    if not rp.any():
+        return {}
+    days, nots = [], []
+    for _, r in P[rp].iterrows():
+        d, n = window_exposure(r.get("run_dir") or "", float(r.get("t_warm_s", 0.0)), float(r.get("t_end_s", math.inf)))
+        days.append(d)
+        nots.append(n)
+    P.loc[rp, "spot_days_window"] = days
+    P.loc[rp, "spot_notices_window"] = nots
+    for a, g in P[rp].groupby("arm"):
+        e = g["spot_days_window"].astype(float)
+        _REPLAY_H[a] = float(g["spot_notices_window"].sum() / e.sum()) if e.sum() > 0 else math.nan
+    return dict(_REPLAY_H)
 
 
 def _hfmt(h: float) -> str:
@@ -159,13 +241,24 @@ def _hfmt(h: float) -> str:
 
 
 def arm_hazard(arm: str) -> float:
-    return float(arm[6:]) if arm.startswith("spot-h") else 0.0
+    """Fitted hazard of a ``spot-h`` arm, realised hazard of a ``replay`` arm, 0 otherwise."""
+    if arm.startswith("spot-h"):
+        return float(arm[6:])
+    if arm.startswith("replay-"):
+        return _REPLAY_H.get(arm, math.nan)
+    return 0.0
+
+
+def _replay_rank(arm: str) -> tuple:
+    f = TRACE_FITTED_H.get(replay_az(arm))
+    return (f if f is not None else math.inf, arm)
 
 
 def arm_order(arms: Iterable[str]) -> List[str]:
     arms = set(arms)
     return [a for a in ("on-demand", "spot-ff") if a in arms] + sorted(
-        (a for a in arms if a.startswith("spot-h")), key=arm_hazard)
+        (a for a in arms if a.startswith("spot-h")), key=arm_hazard) + sorted(
+        (a for a in arms if a.startswith("replay-")), key=_replay_rank)
 
 
 def arm_label(arm: str) -> str:
@@ -173,12 +266,27 @@ def arm_label(arm: str) -> str:
         return "On-demand"
     if arm == "spot-ff":
         return "Spot, no evictions"
+    if arm.startswith("replay-"):
+        h = arm_hazard(arm)
+        return f"Replay {replay_az(arm)}" + (f" ({h:.2g}/day)" if np.isfinite(h) else "")
     return f"Spot, h = {_hfmt(arm_hazard(arm))}/day"
 
 
 def arm_style(arm: str) -> dict:
     """Fixed colour / marker / dash per arm, independent of which arms a chart shows: slots 1-5
-    for on-demand, spot-ff and the three trace-fitted hazards; other hazards take slots 6-8."""
+    for on-demand, spot-ff and the three trace-fitted hazards; other hazards take slots 6-8. A
+    replay arm takes its AZ's fitted-hazard colour, hollow marker, dotted line (``mfc`` = marker
+    face colour; plot calls pass it)."""
+    if arm.startswith("replay-"):
+        f = TRACE_FITTED_H.get(replay_az(arm))
+        hits = [j for j, x in enumerate(HEADLINE_HAZARDS) if f is not None and abs(x - f) < 1e-9]
+        if hits:
+            i = 2 + hits[0]
+        else:
+            others = sorted(a for a in _REPLAY_H if not any(
+                abs((TRACE_FITTED_H.get(replay_az(a)) or -1) - x) < 1e-9 for x in HEADLINE_HAZARDS))
+            i = 5 + ((others.index(arm) if arm in others else 0) % 3)
+        return {"color": SLOTS[i], "marker": ARM_MARKERS[i], "ls": ":", "mfc": "white"}
     if arm == "on-demand":
         i = 0
     elif arm == "spot-ff":
@@ -188,7 +296,7 @@ def arm_style(arm: str) -> dict:
         hits = [j for j, x in enumerate(HEADLINE_HAZARDS) if abs(x - h) < 1e-9]
         extra = [j for j, x in enumerate(_EXTRA_HAZARDS) if abs(x - h) < 1e-9]
         i = 2 + hits[0] if hits else 5 + (extra[0] % 3 if extra else 0)
-    return {"color": SLOTS[i], "marker": ARM_MARKERS[i], "ls": ARM_DASH[i]}
+    return {"color": SLOTS[i], "marker": ARM_MARKERS[i], "ls": ARM_DASH[i], "mfc": SLOTS[i]}
 
 
 _EXTRA_HAZARDS: List[float] = []
@@ -295,7 +403,7 @@ def _runs(results_dir: Path) -> Tuple[pd.DataFrame, List[Path], List[Path]]:
     if len(rt) < n0:
         _warn(f"{n0 - len(rt)} of {n0} index rows skipped (status not ok, or no data)")
     rt = rt.drop_duplicates("planner_key", keep="first").reset_index(drop=True)
-    for c in (HAZ, LOAD, CONC):
+    for c in (HAZ, LOAD, CONC, TRACE):
         if c not in rt:
             rt[c] = np.nan
     if rt[LOAD].isna().all() and rt[CONC].notna().any():
@@ -303,7 +411,7 @@ def _runs(results_dir: Path) -> Tuple[pd.DataFrame, List[Path], List[Path]]:
     rt["load"] = pd.to_numeric(rt[LOAD], errors="coerce")
     rt["hazard"] = pd.to_numeric(rt[HAZ], errors="coerce")
     rt["fleet"] = [fleet_type(_role_vals(r, "spot_fraction")) for _, r in rt.iterrows()]
-    rt["arm"] = [arm_key(f, m, h) for f, m, h in zip(rt["fleet"], rt["mode"], rt["hazard"])]
+    rt["arm"] = [arm_key(f, m, h, t) for f, m, h, t in zip(rt["fleet"], rt["mode"], rt["hazard"], rt[TRACE])]
     drop = rt["arm"].isna()
     od_lh = drop & (rt["fleet"] == "on-demand") & (rt["mode"] == "long_horizon")
     if (drop & ~od_lh).any():
@@ -364,6 +472,11 @@ def load_points(results_dir: Path, slo_name: str = "interactive", progress: bool
     """Per-run frontier rows (runs_table columns + `frontier_points` metrics + cost parts +
     ``q_<slo>`` + ``kills``) and the per-run SLO-budget attainment ``q`` (long: planner_key,
     speed, q)."""
+    with O.cached_catalog():  # one catalogue per runs dir, not one per batch
+        return _load_points(results_dir, slo_name, progress)
+
+
+def _load_points(results_dir: Path, slo_name: str, progress: bool) -> Tuple[pd.DataFrame, pd.DataFrame]:
     rt, runs_dirs, plans = _runs(Path(results_dir))
     pts, qs = [], []
     q_cache: dict = {}
@@ -414,7 +527,8 @@ def load_points(results_dir: Path, slo_name: str = "interactive", progress: bool
     P = pd.concat(pts, ignore_index=True) if pts else pd.DataFrame(columns=["planner_key"])
     P = P.drop(columns=[c for c in ("run_id",) if c in P])
     keep = ["planner_key", "source_run_id", "run_dir", "runs_dir", "candidate_key", "mode", "rep", "arm", "fleet",
-            "hazard", "load", "shape", "policy_label", "gpus", "level"] + \
+            "hazard", "load", "shape", "policy_label", "gpus", "level", TRACE, "t_warm_s", "t_end_s",
+            "realized_hazard"] + \
         [c for c in rt.columns if c.startswith(ROLES) or c in ("policy", "replace_at", "variant")]
     P = rt[list(dict.fromkeys(c for c in keep if c in rt))].merge(P.drop(columns=["gpus"], errors="ignore"),
                                                                   on="planner_key", how="inner")
@@ -541,18 +655,18 @@ def phase_table(C: pd.DataFrame, QB: pd.DataFrame, q_min: float, ycol: str = "us
     ok = QB[QB["q"] >= q_min].merge(C[CONFIG + [ycol, "fleet", "shape"]], on=CONFIG)
     ok = ok[np.isfinite(ok[ycol].astype(float))]
     rows = []
-    hazards = sorted({arm_hazard(a) for a in C["arm"].unique() if a != "on-demand"})
-    for h in hazards:
-        arms = ["on-demand", "spot-ff" if h == 0 else f"spot-h{_hfmt(h)}"]
-        sub = ok[ok["arm"].isin(arms)]
+    for row in arm_order(a for a in C["arm"].unique() if a != "on-demand"):
+        h = arm_hazard(row)
+        sub = ok[ok["arm"].isin(["on-demand", row])]
         for s in SPEED_GRID:
             c = sub[sub["speed"] == s]
             if not len(c):
-                rows.append({"hazard": h, "speed": s, "winner": "none", ycol: np.nan, "shape": None, "arm": None})
+                rows.append({"row": row, "hazard": h, "speed": s, "winner": "none", ycol: np.nan, "shape": None,
+                             "arm": None})
                 continue
             b = c.loc[c[ycol].idxmin()]
-            rows.append({"hazard": h, "speed": s, "winner": b["fleet"], ycol: b[ycol], "shape": b["shape"],
-                         "arm": b["arm"]})
+            rows.append({"row": row, "hazard": h, "speed": s, "winner": b["fleet"], ycol: b[ycol],
+                         "shape": b["shape"], "arm": b["arm"]})
     return pd.DataFrame(rows)
 
 
@@ -560,7 +674,7 @@ def penalty_table(C: pd.DataFrame, env_ff: pd.DataFrame) -> pd.DataFrame:
     """% change of $/Mtok and p90 TPOT at each hazard vs the matched failure-free config, for
     the configs of the spot-ff cost envelope."""
     rows = []
-    sh = C[C["arm"].str.startswith("spot-h")]
+    sh = C[C["arm"].map(is_eviction_arm)]
     for _, f in env_ff.iterrows():
         m = sh[(sh["candidate_key"] == f["candidate_key"]) & (sh["load"] == f["load"])]
         for _, s in m.iterrows():
@@ -575,7 +689,7 @@ def penalty_table(C: pd.DataFrame, env_ff: pd.DataFrame) -> pd.DataFrame:
     T = pd.DataFrame(rows)
     if len(T):
         nh = sh["arm"].nunique()
-        T["complete_match"] = T.groupby(["candidate_key", "load"])["hazard"].transform("nunique") == nh
+        T["complete_match"] = T.groupby(["candidate_key", "load"])["arm"].transform("nunique") == nh
     return T
 
 
@@ -627,7 +741,7 @@ def _arm_legend(fig, arms: Sequence[str], extra: Sequence = ()) -> float:
     if not arms:
         return 1 - 0.55 / h
     hs = [Line2D([], [], color=arm_style(a)["color"], marker=arm_style(a)["marker"], ls=arm_style(a)["ls"],
-                 lw=1.4, ms=4.5, label=arm_label(a)) for a in arms] + list(extra)
+                 mfc=arm_style(a)["mfc"], lw=1.4, ms=4.5, label=arm_label(a)) for a in arms] + list(extra)
     ncol = min(len(hs), 3)
     rows = math.ceil(len(hs) / ncol)
     fig.legend(handles=hs, loc="upper left", bbox_to_anchor=(0.005, 1 - 0.46 / h), ncol=ncol, frameon=False,
@@ -655,7 +769,8 @@ def chart_frontier(ctx: Ctx, C: pd.DataFrame, name: str) -> pd.DataFrame:
         # on-demand is drawn as a wide underlay: without evictions it often coincides with spot
         # (the same runs, re-billed), and must stay visible beneath it
         od = a == "on-demand"
-        ax.plot(e[X], e[ycol], color=st["color"], ls=st["ls"], marker=st["marker"], ms=5.5 if od else 4,
+        ax.plot(e[X], e[ycol], color=st["color"], ls=st["ls"], marker=st["marker"], mfc=st["mfc"],
+                ms=5.5 if od else 4,
                 lw=3.2 if od else 1.5, alpha=0.55 if od else 1.0, zorder=2 if od else 3,
                 markeredgecolor="white", markeredgewidth=0.6)
         multi = e["n_reps"] > 1
@@ -740,7 +855,7 @@ def chart_budget(ctx: Ctx, B: pd.DataFrame, X_: pd.DataFrame, ycol: str, fname: 
 
 def chart_phase(ctx: Ctx, PH: pd.DataFrame) -> None:
     fig, ax = plt.subplots(figsize=(6.6, 3.9))
-    hz = sorted(PH["hazard"].unique()) if len(PH) else []
+    hz = arm_order(PH["row"].unique()) if len(PH) else []
     if not hz:
         ST.insufficient(ax, "no hazard rows")
     cats = {"on-demand": 0, "mixed": 1, "spot": 2, "none": 3}
@@ -752,14 +867,14 @@ def chart_phase(ctx: Ctx, PH: pd.DataFrame) -> None:
 
     Z = np.full((len(hz), len(SPEED_GRID)), 3)
     for i, h in enumerate(hz):
-        s = PH[PH["hazard"] == h].set_index("speed")["winner"]
+        s = PH[PH["row"] == h].set_index("speed")["winner"]
         Z[i] = [cats.get(s.get(v, "none"), 3) for v in SPEED_GRID]
     if hz:
         ax.pcolormesh(xe, np.arange(len(hz) + 1), Z, cmap=ListedColormap(cols), vmin=-0.5, vmax=3.5)
         for i in range(1, len(hz)):
             ax.axhline(i, color="white", lw=2)
         ax.set_yticks(np.arange(len(hz)) + 0.5)
-        ax.set_yticklabels(["no evictions" if h == 0 else f"{h:g}/day" for h in hz])
+        ax.set_yticklabels([_row_label(a) for a in hz])
         ax.set_xscale("log")
         ax.set_xlim(xe.max(), xe.min())
         from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter, NullLocator
@@ -779,7 +894,8 @@ def chart_phase(ctx: Ctx, PH: pd.DataFrame) -> None:
         sec.tick_params(labelsize=7, colors=INK2)
     ax.grid(False)
     ax.set_xlabel("TPOT budget (ms per token; stricter →)")
-    ax.set_ylabel("Eviction hazard (per instance-day)")
+    ax.set_ylabel("Eviction hazard (per instance-day)" if not any(a.startswith("replay-") for a in hz)
+                  else "Eviction arm (per instance-day)")
     from matplotlib.patches import Patch
 
     hs = [Patch(color=cols[v], label=k if k != "none" else "no config meets it") for k, v in cats.items()]
@@ -789,6 +905,15 @@ def chart_phase(ctx: Ctx, PH: pd.DataFrame) -> None:
     ctx.save(fig, "05_phase", PH)
 
 
+def _row_label(arm: str) -> str:
+    if arm == "spot-ff":
+        return "no evictions"
+    if arm.startswith("replay-"):
+        h = arm_hazard(arm)
+        return f"replay {replay_az(arm)}" + (f" ({h:.2g}/day)" if np.isfinite(h) else "")
+    return f"{arm_hazard(arm):g}/day"
+
+
 def chart_penalty(ctx: Ctx, PEN: pd.DataFrame) -> None:
     fig, axes = plt.subplots(1, 2, figsize=(7.4, 3.6))
     for ax, col, lab in ((axes[0], "pct_usd_per_mtok", "Δ $ per Mtok vs no evictions (%)"),
@@ -796,19 +921,22 @@ def chart_penalty(ctx: Ctx, PEN: pd.DataFrame) -> None:
         if not len(PEN):
             ST.insufficient(ax, "no matched eviction runs for the failure-free cost-envelope configs")
             continue
-        for _, g in PEN.groupby(["candidate_key", "load"]):
+        for _, g in PEN[PEN["arm"].str.startswith("spot-h")].groupby(["candidate_key", "load"]):
             g = g.sort_values("hazard")
             ax.plot(np.r_[0, g["hazard"]], np.r_[0, g[col]], color=INK2, lw=0.6, alpha=0.35)
-        med = (PEN[PEN["complete_match"]] if PEN["complete_match"].any() else PEN).groupby("hazard")[col].median()
-        for h, v in med.items():
-            st = arm_style(f"spot-h{_hfmt(h)}")
-            ax.plot([h], [v], marker=st["marker"], color=st["color"], ms=6, zorder=4, ls="none")
-        ax.plot(np.r_[0, med.index], np.r_[0, med.to_numpy()], color=INK, lw=1.6, zorder=3)
+        base = PEN[PEN["complete_match"]] if PEN["complete_match"].any() else PEN
+        med = base.groupby("arm").agg(hazard=("hazard", "first"), v=(col, "median"))
+        for a, r in med.iterrows():
+            st = arm_style(a)
+            ax.plot([r["hazard"]], [r["v"]], marker=st["marker"], color=st["color"], mfc=st["mfc"], ms=6,
+                    zorder=4, ls="none")
+        fit = med[[a.startswith("spot-h") for a in med.index]].sort_values("hazard")
+        ax.plot(np.r_[0, fit["hazard"]], np.r_[0, fit["v"].to_numpy()], color=INK, lw=1.6, zorder=3)
         ax.axhline(0, color=AXIS, lw=0.8)
         ax.set_xlabel("Hazard (evictions per instance-day)")
         ax.set_ylabel(lab)
         ax.set_xlim(left=-0.5)
-    extra = [Line2D([], [], color=INK, lw=1.6, label="median (configs matched at every hazard)"),
+    extra = [Line2D([], [], color=INK, lw=1.6, label="median (configs matched at every arm)"),
              Line2D([], [], color=INK2, lw=0.6, alpha=0.5, label="one cost-envelope config")]
     axes[0].legend(handles=extra, loc="upper left", frameon=False)
     ctx.title(fig, "Eviction penalty for the failure-free cost-frontier configs",
@@ -959,8 +1087,9 @@ def chart_cost_breakdown(ctx: Ctx, envs: pd.DataFrame) -> pd.DataFrame:
     fig.supxlabel("Envelope configs by median per-user speed (tok/s)", fontsize=8, color=INK)
     hs, ls_ = ST.unique_legend(axes)
     order = [p for p in COST_PARTS + ("refunded",) if p in ls_]
-    fig.legend([hs[ls_.index(p)] for p in order], order, loc="upper right", bbox_to_anchor=(1.0, 0.95),
-               ncol=len(order), frameon=False, fontsize=7)
+    if order:
+        fig.legend([hs[ls_.index(p)] for p in order], order, loc="upper right", bbox_to_anchor=(1.0, 0.95),
+                   ncol=len(order), frameon=False, fontsize=7)
     ctx.title(fig, "Cost breakdown of the cost-frontier configs",
               "bill categories as % of the gross bill; net $ per million output tokens above each bar")
     fig.tight_layout(rect=(0, 0.02, 1, ctx.top(fig) - 0.06))
@@ -1062,7 +1191,8 @@ def chart_shapes(ctx: Ctx, envs: pd.DataFrame, headline_h: float) -> pd.DataFram
     for j, (ax, a) in enumerate(zip(axes, show)):
         e = S[S["arm"] == a]
         st = arm_style(a)
-        ax.plot(e[X], e["usd_per_mtok"], color=st["color"], ls=st["ls"], marker=st["marker"], ms=4, lw=1.4)
+        ax.plot(e[X], e["usd_per_mtok"], color=st["color"], ls=st["ls"], marker=st["marker"], mfc=st["mfc"], ms=4,
+                lw=1.4)
         for i, (_, r) in enumerate(e.iterrows()):
             ax.annotate(str(int(r["rank"])), (r[X], r["usd_per_mtok"]), xytext=(-7, 3) if i % 2 else (4, -9),
                         textcoords="offset points", fontsize=6.5, color=INK)
@@ -1088,10 +1218,138 @@ def chart_shapes(ctx: Ctx, envs: pd.DataFrame, headline_h: float) -> pd.DataFram
     return S
 
 
+def _read_pooled(path: Path) -> pd.DataFrame:
+    """A previous run's ``points_pooled.csv`` (or the fig dir holding it)."""
+    path = Path(path)
+    f = path / "points_pooled.csv" if path.is_dir() else path
+    if not f.is_file():
+        raise SystemExit(f"--compare-fitted: {f} not found (run frontier_charts on the fitted sweep first)")
+    return pd.read_csv(f)
+
+
+def replay_pairs(C: pd.DataFrame, slo: str, min_completion: float, source: str) -> pd.DataFrame:
+    """Each eviction-arm config against the same candidate and load in ``spot-ff`` of the same
+    frame: Δ $/Mtok %, Δ tok/s/GPU %, Δ q points; ``status`` = ``zero-output`` (failure-free
+    commits nothing: no ratio), ``overloaded`` (failure-free completes < min_completion), else
+    ``healthy``."""
+    qc = f"q_{slo}"
+    ff = C[C["arm"] == "spot-ff"]
+    ev = C[C["arm"].map(is_eviction_arm)]
+    cols = ["candidate_key", "load", "usd_per_mtok", "tok_s_per_gpu", "completion"] + ([qc] if qc in C else [])
+    m = ev.merge(ff[cols], on=["candidate_key", "load"], suffixes=("", "_ff"))
+    if not len(m):
+        return pd.DataFrame(columns=["source", "arm", "hazard", "status"] + [c for c, _ in REPLAY_METRICS])
+    tok_ff = m["tok_s_per_gpu_ff"].astype(float)
+    out = pd.DataFrame({
+        "source": source, "arm": m["arm"], "hazard": m["hazard"].astype(float), "candidate_key": m["candidate_key"],
+        "load": m["load"], "shape": m.get("shape"), "n_reps": m.get("n_reps"),
+        "ff_usd_per_mtok": m["usd_per_mtok_ff"], "usd_per_mtok": m["usd_per_mtok"],
+        "pct_usd_per_mtok": 100 * (m["usd_per_mtok"] / m["usd_per_mtok_ff"] - 1),
+        "ff_tok_s_per_gpu": tok_ff, "tok_s_per_gpu": m["tok_s_per_gpu"],
+        "pct_tok_s_per_gpu": 100 * (m["tok_s_per_gpu"] / tok_ff.where(tok_ff > 0) - 1),
+        "ff_completion": m["completion_ff"], "completion": m["completion"],
+        "d_q_pts": 100 * (m[qc] - m[f"{qc}_ff"]) if qc in C else np.nan,
+    })
+    zero = ~(tok_ff > 0)
+    over = ~zero & ~(m["completion_ff"].astype(float) >= min_completion)
+    out["status"] = np.where(zero, "zero-output", np.where(over, "overloaded", "healthy"))
+    return out
+
+
+REPLAY_METRICS = (("pct_usd_per_mtok", "Δ $ per Mtok (%)"), ("pct_tok_s_per_gpu", "Δ tok/s per GPU (%)"),
+                  ("d_q_pts", "Δ SLO attainment (points)"))
+
+
+def chart_replay(ctx: Ctx, C: pd.DataFrame, fitted: Optional[pd.DataFrame], slo: str,
+                 min_completion: float) -> dict:
+    """Chart 11: replay arms (at realised hazard) vs fitted-hazard arms, each paired with the
+    failure-free config of its own sweep."""
+    own = C if fitted is None else C[~C["arm"].str.startswith("spot-h")]
+    T = replay_pairs(own, slo, min_completion, "this sweep")
+    if fitted is not None:
+        fa = fitted["arm"].astype(str)
+        T = pd.concat([T, replay_pairs(fitted[(fa == "spot-ff") | fa.str.startswith("spot-h")], slo,
+                                       min_completion, "compare-fitted")], ignore_index=True)
+    arms = arm_order(T["arm"].dropna().unique()) if len(T) else []
+    fig, axes = plt.subplots(1, 3, figsize=(9.6, 4.3))
+    hz = [float(h) for h in T["hazard"] if np.isfinite(float(h)) and float(h) > 0] if len(T) else []
+    hz += [TRACE_FITTED_H[replay_az(a)] for a in arms if a.startswith("replay-") and replay_az(a) in TRACE_FITTED_H]
+    lo, hi = (min(hz) / 1.6, max(hz) * 1.6) if hz else (0.3, 30.0)
+    meds = []
+    for ax, (col, lab) in zip(axes, REPLAY_METRICS):
+        ax.axhline(0, color=AXIS, lw=0.8, zorder=1)
+        bad = T[T["status"] == "overloaded"]
+        ax.scatter(bad["hazard"], bad[col], s=9, facecolors="none", edgecolors=MUTED, lw=0.5, zorder=1)
+        for a in arms:
+            g = T[(T["arm"] == a) & (T["status"] == "healthy")]
+            v = g[col].astype(float)
+            v = v[np.isfinite(v)]
+            if not len(v):
+                continue
+            st = arm_style(a)
+            h = float(g["hazard"].iloc[0])
+            ax.scatter(np.full(len(v), h), v, s=8, color=st["color"], alpha=0.18, lw=0, zorder=2)
+            q1, md, q3 = np.percentile(v, [25, 50, 75])
+            ax.plot([h, h], [q1, q3], color=st["color"], lw=1.6, zorder=3)
+            ax.plot([h], [md], marker=st["marker"], color=st["color"], mfc=st["mfc"], mew=1.3, ms=6.5, ls="none",
+                    zorder=4)
+            if a.startswith("replay-") and replay_az(a) in TRACE_FITTED_H:
+                f = TRACE_FITTED_H[replay_az(a)]
+                ax.plot([h, f], [md, md], color=st["color"], ls=":", lw=1.0, zorder=3)
+                ax.plot([f], [md], marker="|", color=st["color"], ms=7, ls="none", zorder=3)
+            meds.append({"arm": a, "source": g["source"].iloc[0], "hazard": h, "metric": col, "median": md,
+                         "q25": q1, "q75": q3, "n": int(len(v))})
+        ax.set_xscale("log")
+        ST.plain_log(ax, "x")
+        ax.set_xlim(lo, hi)
+        ax.set_xlabel("Evictions per instance-day")
+        ax.set_title(lab, loc="left", fontsize=8)
+    extra = [Line2D([], [], color=INK2, ls=":", marker="|", lw=1.0, label="realised → fitted h of the same AZ"),
+             Line2D([], [], color=MUTED, marker="o", mfc="none", ls="none", ms=4,
+                    label=f"overloaded (no-eviction completes < {min_completion:.0%}); not in medians")]
+    top = _arm_legend(fig, arms, extra)
+    st_ = T["status"] if len(T) else pd.Series(dtype=str)
+    n_zero = int((st_ == "zero-output").sum())
+    n_over = int((st_ == "overloaded").sum())
+    gain = int(((st_ == "overloaded") & (T["pct_tok_s_per_gpu"] > 0)).sum()) if len(T) else 0
+    rel = []
+    for a in arms:
+        if a.startswith("replay-"):
+            f = TRACE_FITTED_H.get(replay_az(a))
+            h = arm_hazard(a)
+            rel.append(f"{replay_az(a)} {h:.2g}/day" + (f" vs fitted {f:g} ({h / f:.2f}×)" if f else ""))
+    has_fit = any(a.startswith("spot-h") for a in arms)
+    src = ("fitted arms from --compare-fitted, paired within that sweep" if fitted is not None else
+           "fitted arms from this sweep" if has_fit else "no fitted-hazard arms supplied (--compare-fitted)")
+    cap = ("Realised hazard: " + "; ".join(rel) + ". " if rel else "") + \
+        (f"{n_zero} zero-output pairs dropped; {n_over} overloaded pairs ({gain} gain throughput: "
+         f"the drain sheds queued work). {src}.")
+    fig.text(0.01, 0.012, "\n".join(textwrap.wrap(cap, 165)), fontsize=6.6, color=INK2, ha="left", va="bottom")
+    ctx.title(fig, "Trace replay vs fitted hazards: change vs no evictions",
+              f"same candidate and load, replicate means; median and IQR over healthy configs; {slo} SLO")
+    ctx.save(fig, "11_replay_vs_fitted", T, rect=(0, 0.075, 1, top))
+    M = pd.DataFrame(meds)
+    M.to_csv(ctx.out / "11_replay_vs_fitted_medians.csv", index=False)
+    ctx.written.append("11_replay_vs_fitted_medians.csv")
+    return {"realised_h": {a: arm_hazard(a) for a in arms if a.startswith("replay-")},
+            "fitted_h": {a: TRACE_FITTED_H.get(replay_az(a)) for a in arms if a.startswith("replay-")},
+            "n_zero_output": n_zero, "n_overloaded": n_over, "n_overloaded_gain": gain,
+            "medians": M.to_dict("records")}
+
+
 # ------------------------------------------------------------------------------ driver
 def run(results_dir: Path, out: Path, slo: str = "interactive", q_min: float = 0.95,
-        headline_h: float = 9.8, progress: bool = True, min_completion: float = 0.95) -> dict:
-    """Load one model's results, write every chart and CSV into ``out``; returns findings."""
+        headline_h: float = 9.8, progress: bool = True, min_completion: float = 0.95,
+        compare_fitted: Optional[Path] = None) -> dict:
+    """Load one model's results, write every chart and CSV into ``out``; returns findings.
+    ``compare_fitted``: a fig dir (or its ``points_pooled.csv``) of a fitted-hazard sweep for
+    chart 11."""
+    with O.cached_catalog():
+        return _run(results_dir, out, slo, q_min, headline_h, progress, min_completion, compare_fitted)
+
+
+def _run(results_dir: Path, out: Path, slo: str, q_min: float, headline_h: float, progress: bool,
+         min_completion: float, compare_fitted: Optional[Path]) -> dict:
     _style()
     out.mkdir(parents=True, exist_ok=True)
     P, Q = load_points(results_dir, slo, progress)
@@ -1101,6 +1359,10 @@ def run(results_dir: Path, out: Path, slo: str = "interactive", q_min: float = 0
     model, prec = _model_of(Path(P["run_dir"].dropna().iloc[0]))
     ctx = Ctx(model, prec, out, slo, q_min, min_completion)
     set_hazards(P["hazard"].dropna().unique())
+    realised = set_replay_hazards(P)
+    rp = P["arm"].str.startswith("replay-")
+    if rp.any():
+        P.loc[rp, "hazard"] = [arm_hazard(a) for a in P.loc[rp, "arm"]]
     C = pool(P, slo)
     C["saturated"] = saturated(C, min_completion)
     P["saturated"] = saturated(P, min_completion)
@@ -1132,6 +1394,9 @@ def run(results_dir: Path, out: Path, slo: str = "interactive", q_min: float = 0
     CDF = chart_cdfs(ctx, P, head, plans)
     SH = chart_shapes(ctx, env_cost, headline_h)
     F = findings(C, env_cost, BT, XT, PH, PEN, SH, head, anat, CDF, slo, q_min)
+    if realised:
+        fitted = _read_pooled(compare_fitted) if compare_fitted else None
+        F["replay"] = chart_replay(ctx, C, fitted, slo, min_completion)
     F.update(model=model, precision=prec, n_runs=int(len(P)), n_configs=int(len(C)),
              arms={a: int((C["arm"] == a).sum()) for a in arm_order(C["arm"].unique())})
     F["min_completion"] = min_completion
@@ -1173,13 +1438,13 @@ def findings(C, env_cost, BT, XT, PH, PEN, SH, head, anat, CDF, slo, q_min) -> d
     F["max_tok_s_per_gpu"] = tp.to_dict()
     F["crossovers"] = XT.to_dict("records") if len(XT) else []
     if len(PH):
-        F["phase_winner_share"] = {f"{h:g}": g["winner"].value_counts(normalize=True).round(3).to_dict()
-                                   for h, g in PH.groupby("hazard")}
+        F["phase_winner_share"] = {a: g["winner"].value_counts(normalize=True).round(3).to_dict()
+                                   for a, g in PH.groupby("row")}
     if len(PEN):
-        F["penalty_median"] = PEN.groupby("hazard")[["pct_usd_per_mtok", "pct_tpot_p90"]].median().to_dict("index")
-        F["penalty_range"] = PEN.groupby("hazard")["pct_usd_per_mtok"].agg(["min", "max"]).to_dict("index")
-        F["penalty_completion"] = PEN.groupby("hazard")[["ff_completion", "completion"]].mean().to_dict("index")
-        F["penalty_kills"] = PEN.groupby("hazard")["kills"].mean().to_dict()
+        F["penalty_median"] = PEN.groupby("arm")[["pct_usd_per_mtok", "pct_tpot_p90"]].median().to_dict("index")
+        F["penalty_range"] = PEN.groupby("arm")["pct_usd_per_mtok"].agg(["min", "max"]).to_dict("index")
+        F["penalty_completion"] = PEN.groupby("arm")[["ff_completion", "completion"]].mean().to_dict("index")
+        F["penalty_kills"] = PEN.groupby("arm")["kills"].mean().to_dict()
     if len(SH):
         F["shapes"] = {a: g[["shape", "load", X, "usd_per_mtok"]].to_dict("records") for a, g in SH.groupby("arm")}
     if head is not None:
@@ -1203,14 +1468,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--headline-hazard", type=float, default=9.8)
     ap.add_argument("--min-completion", type=float, default=0.95,
                     help="envelope configs must complete this share of counted requests (default 0.95)")
+    ap.add_argument("--compare-fitted", type=Path, default=None,
+                    help="chart 11: fig dir (or points_pooled.csv) of the fitted-hazard sweep to compare replay arms with")
+    ap.add_argument("--fitted-h", action="append", default=[], metavar="AZ=H",
+                    help="fitted hazard of a replayed trace's AZ (adds to / overrides TRACE_FITTED_H)")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
+    for kv in a.fitted_h:
+        az, _, h = kv.partition("=")
+        TRACE_FITTED_H[az.removeprefix("skypilot-")] = float(h)
     for rd in a.results_dirs:
         out = a.out
         if len(a.results_dirs) > 1:
             out = a.out / (rd.name[len("frontier-"):] if rd.name.startswith("frontier-") else rd.name)
         print(f"{rd} -> {out}", file=sys.stderr)
-        F = run(rd, out, a.slo, a.q_min, a.headline_hazard, progress=not a.quiet, min_completion=a.min_completion)
+        F = run(rd, out, a.slo, a.q_min, a.headline_hazard, progress=not a.quiet, min_completion=a.min_completion,
+                compare_fitted=a.compare_fitted)
         print(json.dumps({k: F[k] for k in ("model", "n_runs", "n_configs", "arms")}, default=_jsonable))
     return 0
 

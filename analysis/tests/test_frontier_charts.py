@@ -201,3 +201,80 @@ def test_coordinator_fixes(loaded, results, tmp_path):
     assert set(sat.arm) == {"spot-h9.8", "spot-h19"} and len(sat) == 8
     env = pd.read_csv(out / "envelopes.csv")
     assert not env.arm.isin(["spot-h9.8", "spot-h19"]).any() and not env.saturated.any()
+
+
+def test_replay_arm_helpers(tmp_path):
+    assert FC.arm_key("spot", "long_horizon", np.nan, "skypilot-us-west-2c") == "replay-us-west-2c"
+    assert FC.arm_key("on-demand", "long_horizon", np.nan, "skypilot-us-west-2c") is None
+    assert FC.arm_key("spot", "failure_free", np.nan, "skypilot-us-west-2c") == "spot-ff"
+    assert FC.arm_order(["replay-us-east-1f", "spot-h9.8", "replay-us-east-2a", "on-demand"]) == \
+        ["on-demand", "spot-h9.8", "replay-us-east-2a", "replay-us-east-1f"]  # replay by fitted h of the AZ
+    st, fit = FC.arm_style("replay-us-west-2c"), FC.arm_style("spot-h9.8")
+    assert st["color"] == fit["color"] and st["mfc"] == "white" and fit["mfc"] == fit["color"]
+    # exposure: running from before the window until the notice; only provider notices in the window count
+    f = tmp_path / "instances.jsonl"
+    rows = [{"market": "spot", "running_s": -10.0, "noticed_s": 300.0, "ended_s": 420.0, "initiator": "provider"},
+            {"market": "spot", "launched_s": 50.0, "running_s": None, "noticed_s": None, "ended_s": None},
+            {"market": "spot", "running_s": 0.0, "noticed_s": 900.0, "initiator": "provider"},  # notice after hi
+            {"market": "on_demand", "running_s": 0.0}]
+    f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    days, n = FC.window_exposure(tmp_path, 100.0, 600.0)
+    assert n == 1 and days == pytest.approx((200 + 500 + 500) / 86400)
+
+
+def test_replay_pairs_status():
+    C = pd.DataFrame({
+        "arm": ["spot-ff", "replay-x", "spot-ff", "replay-x", "spot-ff", "replay-x"],
+        "candidate_key": ["a", "a", "b", "b", "c", "c"], "load": 1.0, "hazard": [0, 2, 0, 2, 0, 2],
+        "usd_per_mtok": [10.0, 11.0, 10.0, 9.0, np.nan, np.nan], "tok_s_per_gpu": [5.0, 4.0, 5.0, 6.0, 0.0, 0.0],
+        "completion": [1.0, 0.9, 0.5, 0.6, 0.0, 0.0], "q_interactive": [0.9, 0.8, 0.2, 0.2, 0.0, 0.0]})
+    T = FC.replay_pairs(C, "interactive", 0.95, "x").set_index("candidate_key")
+    assert list(T.status) == ["healthy", "overloaded", "zero-output"]
+    assert T.loc["a", "pct_usd_per_mtok"] == pytest.approx(10.0)
+    assert T.loc["a", "pct_tok_s_per_gpu"] == pytest.approx(-20.0)
+    assert T.loc["a", "d_q_pts"] == pytest.approx(-10.0)
+    assert T.loc["b", "pct_tok_s_per_gpu"] == pytest.approx(20.0)  # the overload artefact: flagged, not hidden
+    assert np.isnan(T.loc["c", "pct_tok_s_per_gpu"])
+
+
+def test_replay_end_to_end(results, tmp_path):
+    rr = F.make(tmp_path / "rr", replay=True)
+    fit_out = tmp_path / "fit"
+    FC.main([str(results), "--out", str(fit_out), "--quiet"])
+    out = tmp_path / "rep"
+    assert FC.main([str(rr), "--out", str(out), "--quiet", "--compare-fitted", str(fit_out)]) == 0
+    for f in ("11_replay_vs_fitted.png", "11_replay_vs_fitted.pdf", "11_replay_vs_fitted.csv",
+              "11_replay_vs_fitted_medians.csv"):
+        assert (out / f).is_file(), f
+    Fd = json.loads((out / "findings.json").read_text())
+    assert Fd["replay"]["realised_h"]["replay-us-west-2c"] == pytest.approx(F.REPLAY_REALISED_H)
+    assert Fd["replay"]["fitted_h"]["replay-us-west-2c"] == 9.8
+    T = pd.read_csv(out / "11_replay_vs_fitted.csv")
+    assert set(T.source) == {"this sweep", "compare-fitted"}
+    assert set(T.loc[T.source == "compare-fitted", "arm"]) == {"spot-h2.3", "spot-h9.8", "spot-h19"}
+    rp = T[T.arm == "replay-us-west-2c"]
+    assert (rp.status == "healthy").all() and len(rp) == 4
+    # replay behaves like h = 4: 4 % of requests unfinished, same bill → about +4.2 % $/Mtok
+    assert rp.pct_usd_per_mtok.median() == pytest.approx(100 * (1 / 0.96 - 1), abs=0.6)
+    assert np.allclose(rp.hazard, F.REPLAY_REALISED_H)
+    # the replay arm is a row of the phase chart and a point of the penalty chart
+    assert "replay-us-west-2c" in set(pd.read_csv(out / "05_phase.csv")["row"])
+    assert "replay-us-west-2c" in set(pd.read_csv(out / "06_eviction_penalty.csv")["arm"])
+
+
+def test_cached_catalog(results, monkeypatch):
+    calls = []
+    real = O._catalog_uncached
+    monkeypatch.setattr(O, "_catalog_uncached", lambda *a, **k: calls.append(1) or real(*a, **k))
+    runs = results / "runs"
+    O.load_requests(runs, ["pk001"], columns=["counted"])
+    O.load_requests(runs, ["pk002"], columns=["counted"])
+    assert len(calls) == 2  # outside the block every call re-reads the run dirs
+    with O.cached_catalog():
+        O.load_requests(runs, ["pk001"], columns=["counted"])
+        O.load_requests(runs, ["pk002"], columns=["counted"])
+        with O.cached_catalog():  # nested blocks share the outer cache
+            O.load_timeseries(runs, "fleet", ["pk003"])
+    assert len(calls) == 3
+    O.load_requests(runs, ["pk001"], columns=["counted"])
+    assert len(calls) == 4

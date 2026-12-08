@@ -7,6 +7,11 @@ Shapes: ``A`` = g6e.12xlarge TP1 ×4 (4 GPUs), ``B`` = p5.48xlarge TP8 ×1 (8 GP
 B config at load 2.0 has two failure-free replicates. Window [600, 2400) s, 10 s intervals.
 Long-horizon runs at h ≥ 9.8 have one kill at t = 1200 (notice at 1080), followed by 60 s of
 weight-load NIC traffic.
+
+``make(root, replay=True)`` adds a trace-replay arm (``REPLAY_ARM``) for both spot shapes: it
+behaves like hazard ``REPLAY_BEHAVE_H`` (no kill) and each run's ``instances.jsonl`` holds one
+spot instance running from before the window and provider-noticed at ``NOTICE_T``, so the
+realised hazard is closed-form: ``REPLAY_REALISED_H``.
 """
 from __future__ import annotations
 
@@ -27,6 +32,8 @@ LOADS = (0.5, 2.0)
 HAZARDS = (2.3, 9.8, 19.0)
 SPOT_DISCOUNT = 0.4
 KILL_T, NOTICE_T = 1200.0, 1080.0
+REPLAY_ARM, REPLAY_BEHAVE_H = "skypilot-us-west-2c", 4.0
+REPLAY_REALISED_H = 86400.0 / (NOTICE_T - W0)  # one notice per (NOTICE_T - W0) s of exposure
 
 
 def gpus(shape: str) -> int:
@@ -71,7 +78,7 @@ def _table(name: str, cols: dict, n: int) -> pa.Table:
                                       nullable=f.nullable) for f in sch]))
 
 
-def write_run(d: Path, shape: str, spot: bool, load: float, hazard: float, rep: int) -> None:
+def write_run(d: Path, shape: str, spot: bool, load: float, hazard: float, rep: int, noticed: bool = False) -> None:
     d.mkdir(parents=True)
     n, nin = n_requests(load), n_incomplete(load, hazard)
     rng = np.random.default_rng(int(load * 10) + rep * 7 + int(hazard * 10) + (shape == "B") * 100)
@@ -113,7 +120,10 @@ def write_run(d: Path, shape: str, spot: bool, load: float, hazard: float, rep: 
     act = {"t_s": [NOTICE_T, KILL_T][:nk], "kind": ["notice", "kill"][:nk], "instance": [0, 0][:nk]}
     pq.write_table(_table("actions", act, nk), d / "actions.parquet")
     (d / "instance_events.jsonl").write_text("")
-    (d / "instances.jsonl").write_text("")
+    inst = [{"id": 0, "market": "spot" if spot else "on_demand", "launched_s": -3601.0, "running_s": -3601.0,
+             "noticed_s": NOTICE_T if noticed else None, "ended_s": NOTICE_T + 120 if noticed else None,
+             "initiator": "provider" if noticed else None}]
+    (d / "instances.jsonl").write_text("".join(json.dumps(x) + "\n" for x in inst))
     files = {f: {"rows": 0, "bytes": 0, "schema": s} for f, s in
              (("requests.parquet", "requests.v3"), ("ts_fleet.parquet", "ts_fleet.v1"),
               ("ts_role.parquet", "ts_role.v1"), ("actions.parquet", "actions.v1"))}
@@ -142,7 +152,7 @@ def cand_key(shape: str, spot: bool) -> str:
     return f"cand{shape}{'s' if spot else 'o'}"
 
 
-def make(root: Path) -> Path:
+def make(root: Path, replay: bool = False) -> Path:
     """Write the fixture under ``root/runs`` (``root`` is the results dir); returns ``root``."""
     runs = root / "runs"
     runs.mkdir(parents=True)
@@ -150,15 +160,19 @@ def make(root: Path) -> Path:
     i = 0
     for shape in SHAPES:
         for load in LOADS:
-            arms = [(False, 0.0, 0), (True, 0.0, 0)] + [(True, h, 0) for h in HAZARDS]
+            arms = [(False, 0.0, 0, None), (True, 0.0, 0, None)] + [(True, h, 0, None) for h in HAZARDS]
             if shape == "B" and load == 2.0:
-                arms.append((True, 0.0, 1))
-            for spot, h, rep in arms:
+                arms.append((True, 0.0, 1, None))
+            if replay:
+                arms.append((True, REPLAY_BEHAVE_H, 0, REPLAY_ARM))
+            for spot, h, rep, trace in arms:
                 i += 1
                 pk = f"pk{i:03d}"
-                write_run(runs / pk, shape, spot, load, h, rep)
+                write_run(runs / pk, shape, spot, load, h, rep, noticed=trace is not None)
                 axes = {"frontier.arrival_rate_multiplier": load}
-                if h:
+                if trace:
+                    axes["frontier.trace_arm"] = trace
+                elif h:
                     axes["environment.h_per_instance_day"] = h
                 meta = {"candidate_key": cand_key(shape, spot), "mode": "long_horizon" if h else "failure_free",
                         "rep": rep, "split": "selection", "experiment": "frontier-synth", "planner_key": pk,
