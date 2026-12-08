@@ -255,6 +255,9 @@ def decisions(P: pd.DataFrame, QB: pd.DataFrame, C: pd.DataFrame, effect: str, f
     rows = []
     for load, cl in C2.groupby("load"):
         B = FC.cheapest_by_budget(cl, QB2[QB2["load"] == load], q_min, ycol)
+        if "policy_label" in cl and len(B):  # same shape under another policy or fleet is a different decision
+            pl = cl.drop_duplicates("candidate_key").set_index("candidate_key")["policy_label"]
+            B = B.assign(shape=[f"{s}, {pl.get(k, '')}" for s, k in zip(B["shape"], B["candidate_key"])])
         full = B[B["arm"] == af].set_index("speed")
         base = B[B["arm"] == ab].set_index("speed")
         qf = QB2[(QB2["arm"] == af) & (QB2["load"] == load)].set_index(["candidate_key", "speed"])["q"]
