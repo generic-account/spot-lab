@@ -149,6 +149,7 @@ TRACE = "axis_frontier.trace_arm"
 # Fitted per-instance-day hazard of each replayed trace's AZ (the regime fits of data/env that
 # HEADLINE_HAZARDS come from); --fitted-h overrides or extends it.
 TRACE_FITTED_H = {"us-east-1f": 19.0, "us-east-2a": 2.3, "us-west-2c": 9.8}
+DIR_MATCH = [""]  # discover(): regex on sub-directory paths ("" keeps all)
 INCLUDE_PILOT = [False]  # discover(): also read pilot* sub-directories
 _HDR_PAD = [0.0]  # inches of note lines under the last chart's subtitle (set by Ctx.title)
 _REPLAY_H: dict = {}  # replay arm -> realised hazard, set per invocation by set_replay_hazards
@@ -370,7 +371,8 @@ def fleet_type(spot_fracs: Sequence[float]) -> str:
 def discover(results_dir: Path) -> Tuple[List[Path], List[Path]]:
     """(runs dirs, plan dirs) under ``results_dir`` (depth ≤ 3; run dirs are not descended).
     Sub-directories named ``pilot*`` (pilot sweeps on other plans, loads or seeds) are skipped
-    unless ``INCLUDE_PILOT`` (``--include-pilot``)."""
+    unless ``INCLUDE_PILOT`` (``--include-pilot``). ``DIR_MATCH`` (``--match``): keep only dirs whose
+    path relative to ``results_dir`` matches that regex (e.g. one arm of a multi-plan sweep)."""
     runs, plans = [], []
     root = Path(results_dir)
     for d, subs, files in os.walk(root):
@@ -384,6 +386,10 @@ def discover(results_dir: Path) -> Tuple[List[Path], List[Path]]:
             subs[:] = []
         else:
             subs[:] = sorted(s for s in subs if s != "workloads" and (INCLUDE_PILOT[0] or not s.startswith("pilot")))
+    if DIR_MATCH[0]:
+        rx = re.compile(DIR_MATCH[0])
+        keep = lambda d: bool(rx.search(d.relative_to(root).as_posix()))  # noqa: E731
+        runs, plans = [d for d in runs if keep(d)], [d for d in plans if keep(d)]
     return sorted(runs), sorted(plans)
 
 
@@ -1624,11 +1630,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="fitted hazard of a replayed trace's AZ (adds to / overrides TRACE_FITTED_H)")
     ap.add_argument("--caveat", default="",
                     help="note stamped on every chart (e.g. 'seed 1 only; seeds 2-3 pending')")
+    ap.add_argument("--match", default="",
+                    help="only runs/plan dirs whose path under the results dir matches this regex (e.g. '-pd$')")
     ap.add_argument("--include-pilot", action="store_true",
                     help="also read pilot* sub-directories of a results dir (skipped by default)")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
     INCLUDE_PILOT[0] = a.include_pilot
+    DIR_MATCH[0] = a.match
     for kv in a.fitted_h:
         az, _, h = kv.partition("=")
         TRACE_FITTED_H[az.removeprefix("skypilot-")] = float(h)

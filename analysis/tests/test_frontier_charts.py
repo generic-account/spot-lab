@@ -320,3 +320,15 @@ def test_refund_off():
     assert np.allclose(P["usd_per_mtok_norefund"].iloc[[0, 2]], [10.0, 10.0])
     assert np.isclose(P["usd_per_request_norefund"].iloc[0], 1.0)
     assert np.allclose(P["refund_share"], [0.4, 0.0, 0.0])
+
+
+def test_discover_match(tmp_path):
+    for d in ("runs-agg", "runs-pd", "runs-full-pd", "plan-agg", "plan-pd"):
+        (tmp_path / d).mkdir()
+        (tmp_path / d / ("plan.jsonl" if d.startswith("plan") else "index.jsonl")).write_text("")
+    FC.DIR_MATCH[0] = "-pd$"
+    try:
+        assert FC.discover(tmp_path) == ([tmp_path / "runs-full-pd", tmp_path / "runs-pd"], [tmp_path / "plan-pd"])
+    finally:
+        FC.DIR_MATCH[0] = ""
+    assert len(FC.discover(tmp_path)[0]) == 3
