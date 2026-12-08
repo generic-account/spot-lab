@@ -238,6 +238,11 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
 
     has_spot_candidates = any(c.spot_fleet() for c in space)
 
+    def ff_only_cell(cell) -> bool:
+        """A frontier cell without an eviction process is the failure-free arm only (the base
+        cell of a plan whose eviction arms are all trace replays)."""
+        return frontier is not None and (cell.environment.get("process") or {}).get("name", "none") == "none"
+
     def pricing_horizon(cell):
         w = spec["windows"]
         workload = cell.workload if cell.workload is not None else spec["workload"]
@@ -276,6 +281,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
             scaled_p90 = cell.availability_p90_s * cell.environment["unavailable"]["scale"]
             if h_rec < scaled_p90:
                 warnings.append(f"event_conditioned cell {cell.key}: h_rec_s {h_rec:g} < scaled availability p90 {scaled_p90:g}")
+        ff_only = ff_only_cell(cell)
         for cand in feasible:
             in_scope = cand.scope != "headline" or bool(cell.headline)
             ff_here = in_scope or frontier is not None
@@ -289,8 +295,9 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
                 for rep in reps:
                     cfg = run_config(spec, cand, cell, "failure_free", rep, universe, opts, cell.t_end_s)
                     m = base_meta(cand, cell, "failure_free", rep)
-                    m.update(cell=ff_cell, paired_cell=cell.key if failure_modes else "",
-                             axes={k: v for k, v in cell.axes.items() if not k.startswith("environment.")
+                    m.update(cell=ff_cell, paired_cell=cell.key if failure_modes and not ff_only else "",
+                             axes={k: v for k, v in cell.axes.items()
+                                   if (not k.startswith("environment.") and k != "frontier.trace_arm")
                                    or k in ("environment.discount", "environment.pricing")})
                     if rep_of_cell:
                         siblings = ff_sibs[cand.key]
@@ -306,10 +313,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
             # Spot-free candidates cannot be hit: their failure-mode runs equal the failure-free
             # runs of the paired cell (same t_end and seeds); the estimators substitute those.
             spot_free = cand.spot_fleet() == 0
-            # A frontier base cell without an eviction process (trace arms, no hazards) is the
-            # failure-free arm only.
-            no_process = frontier is not None and (cell.environment.get("process") or {}).get("name", "none") == "none"
-            if "long_horizon" in modes and not cell.first_order_only and not spot_free and not no_process:
+            if "long_horizon" in modes and not cell.first_order_only and not spot_free and not ff_only:
                 for rep in reps:
                     cfg = run_config(spec, cand, cell, "long_horizon", rep, universe, opts, cell.t_end_s)
                     m = base_meta(cand, cell, "long_horizon", rep)
@@ -418,7 +422,8 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
         "n_unsupported": sum(1 for l in lines if l["status"] == "unsupported"),
         "cells": [{"key": c.key, "axes": c.axes, "alt": c.alt, "t_end_s": c.t_end_s,
                    "expected_losses": c.expected_losses, "regime_cycles": c.regime_cycles, "B": c.burstiness_B,
-                   "first_order_only": c.first_order_only, "ff_cell": c.ff_key(c.t_end_s), "ec_cell": c.ec_key,
+                   "first_order_only": c.first_order_only, "failure_free_only": ff_only_cell(c),
+                   "ff_cell": c.ff_key(c.t_end_s), "ec_cell": c.ec_key,
                    "ec_base_cell": c.ec_base_key,
                    "h_per_instance_day": c.environment.get("h_per_instance_day"),
                    "fit": (c.environment.get("process") or {}).get("fit"),

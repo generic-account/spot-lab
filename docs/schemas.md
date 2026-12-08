@@ -102,6 +102,7 @@ Test vectors (`U(n)` integer, `"s"` string):
 | Launch / availability | `keyed_uniform(seed, ["launch", pool, key_ns, U(slot), U(attempt)])` |
 | Hash namespace | §1.4 |
 | Splice offset | `keyed_uniform(rep_seed, ["splice", U(copy)])` |
+| Frontier trace-replay window (planner) | `keyed_uniform(rep_seed, ["frontier_trace_offset", arm_name])` × (trace duration − t_end_s − refund horizon) = the run's `t_offset_s` (docs/design/frontier.md) |
 | Session choice | `key_hash(rep_seed, ["session_pick", U(draw)])` |
 | Session inter-start gap | `keyed_uniform(rep_seed, ["session_gap", U(draw)])` |
 | Session choice, `fixed_concurrency` | `key_hash(rep_seed, ["fc_session_pick", U(slot k), U(i)])`: client slot k's i-th session (§5) |

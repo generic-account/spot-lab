@@ -60,32 +60,49 @@ of the fitted process. It checks the fitted-model curves against real traces:
 [frontier]
 trace_arms = [
   { name = "skypilot-us-west-2c",
-    process = { name = "trace", file = "data/env/skypilot_us-west-2c_R1_indep.jsonl",
-                semantics = "R1", binning = "indep" } },   # optional offset_s = "random" | seconds
+    process = { name = "trace", file = "data/env/skypilot_us-west-2c_R2_indep.jsonl",
+                semantics = "R2", binning = "indep" } },   # optional offset_s = "random" | seconds
 ]
 ```
 
-- **Cells.** Each arm adds one cell per distinct failure-free section. The cell keeps the base
-  cell's lifecycle, network, provider and scalar environment keys (`victim`, `availability`,
-  `notice`, `discount`). It drops the fitted-process keys (`h_per_instance_day`, `shape`, `rho`,
-  …), and drops `unavailable` when that reads `from_fit`. The arm adds `long_horizon` runs for
-  spot candidates only, paired with the base cell's failure-free runs (`meta.ff_cell`); it adds
-  no failure-free runs. Plan lines carry `meta.axes["frontier.trace_arm"]`. Arms and
-  `hazards` can be combined. With arms and no hazards, the base cell is failure-free only.
-- **Pools.** The sidecar's single `pool_map` source, or the one key of `process.pool_map`, is
-  mapped to each candidate's spot pool. A candidate with more than one spot pool (for example,
-  prefill and decode on different spot types) is refused, because one trace replays into
-  exactly one simulated pool.
+- **Cells.** Each arm adds one cell per distinct base environment: the base cell's lifecycle,
+  network, provider and scalar environment keys (`victim`, `availability`, `notice`,
+  `discount`, …), without the fitted-process keys (`h_per_instance_day`, `shape`, `rho`,
+  `rho_region`, …) and without `unavailable` when that reads `from_fit`. Base cells that differ
+  only in fitted-process keys share one replay cell, which takes a headline base cell's scope
+  when there is one. The arm adds `long_horizon` runs for spot candidates only, paired with the
+  base cell's failure-free runs (`meta.ff_cell`), and no new failure-free runs. The cell key
+  covers the arm's name, source pool and `offset_s`. Plan lines carry
+  `meta.axes["frontier.trace_arm"]`; failure-free lines do not. Arms and `hazards` can be
+  combined. With arms and no hazards, the base cell is the failure-free arm only: it plans no
+  failure-mode runs, and `plan.json` marks it `failure_free_only`.
+- **Pools.** The sidecar's single `pool_map` source, or the one key of `process.pool_map` (which
+  must be a sidecar source), is mapped to each candidate's spot pool in the planner's zone. A
+  candidate with more than one spot pool (for example, prefill and decode on different spot
+  types) is refused, because one trace replays into exactly one simulated pool. Multi-zone
+  placement is not supported.
 - **Windows.** Each run replays trace time `[t_offset_s, …)` shifted to start at 0 (the
   existing `t_offset_s` of the trace process). With `offset_s = "random"` (the default),
-  `t_offset_s = keyed_uniform(rep_seed, ["frontier_trace_offset", name]) × (duration_s − t_end_s)`.
-  Every replicate sees a different window that covers the whole measurement window. All
-  candidates and loads of one replicate see the same window, so comparisons across them use
-  common random numbers. A numeric `offset_s` fixes one window for every replicate. Windows are
-  not stitched: events past the trace end are absent from the run tail. The planner refuses a
-  random window when `duration_s ≤ t_end_s`.
+  `t_offset_s = keyed_uniform(rep_seed, ["frontier_trace_offset", name]) × (duration_s − span)`,
+  where span = `t_end_s` + the provider's refund horizon. Every replicate sees a different
+  window that covers the measurement window and the refund tail. All candidates and loads of one
+  replicate see the same window, so comparisons across them use common random numbers. A
+  numeric `offset_s` fixes one window for every replicate. Windows are not stitched, and the
+  planner refuses a window that does not fit inside the trace. Windows of different replicates
+  can overlap in a finite trace, so treat the replicates as draws from one trace, not as
+  independent traces.
+- **Semantics.** Choose the conversion per question. R1 (`count` 1) loses one instance per
+  source-node loss whatever the fleet size, so the per-instance hazard falls as 1/N. R2
+  (`fraction` 1/m_target) keeps it about constant in N, like the fitted process with
+  `victim = "fraction"`. Converted kill-time traces are shifted by the sidecar's `time_shift_s`.
+  A notice lead other than that moves the kills (schemas §2.1). The default conversion files
+  carry no unavailability, so zero-node periods of the source replay as calm, available time
+  (data/env/README.md).
 - **Inputs.** The planner copies the trace and its sidecar into `<plan>/traces/`, named by their
-  content digest, so the plan carries its inputs to workers as it does `workloads/`.
+  content digest, so a relocated plan carries its inputs as it does `workloads/`. Keep
+  `traces/` with the plan. To plan on a burst worker, the source file must exist there: the
+  converted traces are not in the `spotlab-inputs` dataset, so ship them in the untracked
+  `burst_plans/` and point the spec's `file` at that copy.
 - **Window occupancy.** Real traces are bursty, so many random windows contain no event. Such a
   run equals its failure-free pair. Choose the replicate count from the trace's window
   occupancy before the sweep. For the SkyPilot 4-node traces with a 3 h run, the share of
@@ -123,7 +140,7 @@ For a headroom spec, precede the frontier plan with `plan --stage shapes` and
 `--sizing frontier-plan/sizing.json`. Use the same calibrated input and AISim timing arguments on
 each stage. For a calibrated execution, pass `--timing-dir` and `--systems` as in the search-v3
 runbook. The burst wrappers accept these planner arguments unchanged. Collect and stage the
-complete plan for workers, including `workloads/` and `sizing.json` when present.
+complete plan for workers, including `workloads/`, `traces/` and `sizing.json` when present.
 
 Frontier execution defaults to `--outputs standard`, which provides per-request latency and
 fleet time series. `full` can collect richer diagnostics. `minimal` omits the request data needed

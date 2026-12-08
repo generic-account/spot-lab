@@ -107,7 +107,7 @@ def with_spot_free(df: pd.DataFrame) -> pd.DataFrame:
         for col in [c for c in g.columns if c in ("meta_regime_cycles", "meta_expected_losses", "meta_axes", "meta_B",
                                                    "meta_headline_cell", "meta_robustness_alt", "meta_ec_cell",
                                                    "meta_first_order_only")
-                    or c.startswith("axis_environment.")]:
+                    or c.startswith(("axis_environment.", "axis_frontier."))]:
             rows[col] = g[col].iloc[0]
         rows["provider_losses"] = 0.0
         rows["spot_free_substitute"] = True

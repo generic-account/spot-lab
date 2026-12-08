@@ -172,7 +172,8 @@ class PlanIndex:
         for c in doc.get("cells") or []:
             cells[c["key"]] = {"ff_cell": c.get("ff_cell"), "alt": c.get("alt") or "",
                                "headline": bool(c.get("headline")) or lh_head.get(c["key"], False) or bool(c.get("alt")),
-                               "hazard": c.get("h_per_instance_day"), "first_order_only": bool(c.get("first_order_only"))}
+                               "hazard": c.get("h_per_instance_day"), "first_order_only": bool(c.get("first_order_only")),
+                               "failure_free_only": bool(c.get("failure_free_only"))}
         out = cls(plan_dir, planned.reset_index(drop=True), cells, event_arms=event_arms)
         cp = plan_dir / "candidates.parquet"
         if cp.is_file():
@@ -203,7 +204,8 @@ class PlanIndex:
         return (self.cells.get(cell) or {}).get("ff_cell")
 
     def failure_cells(self) -> List[str]:
-        return sorted(k for k, v in self.cells.items() if not v.get("first_order_only"))
+        return sorted(k for k, v in self.cells.items()
+                      if not v.get("first_order_only") and not v.get("failure_free_only"))
 
     def in_scope(self, cand: str, cell: str) -> bool:
         return self.scope.get(cand, "all") != "headline" or bool((self.cells.get(cell) or {}).get("headline"))
@@ -265,7 +267,9 @@ class PlanIndex:
             env = cfg.get("environment") or {}
             proc = env.get("process") or {}
             files = proc.get("files") or []
-            f0 = files[0].get("file") if files and isinstance(files[0], dict) else None
+            f0 = proc.get("file") or (files[0].get("file") if files and isinstance(files[0], dict) else None)
+            if isinstance(f0, dict):  # run.v3 InputRef
+                f0 = f0.get("path")
             h = env.get("h_per_instance_day")
             cache[toml] = {"process_name": proc.get("name"), "trace_file": Path(f0).stem if f0 else None,
                            "h_declared": float(h) if h is not None else (0.0 if proc.get("name") == "none" else None)}
@@ -378,7 +382,12 @@ def complete_per_rep(df: pd.DataFrame, mode: str, cell: str, cands: Iterable[str
     ident = {}
     if plan is None:
         native = base[~sub.reindex(base.index, fill_value=False)]
+        # A trace replay maps the trace pool to each candidate's own spot pool, so its env_id is
+        # per candidate; the draw identity is the trace file and the seed (which keys the window).
+        replay = "process_name" in native.columns and bool((native["process_name"] == "trace").any())
         for col in ("env_id", "trace_file"):
+            if col == "env_id" and replay:
+                continue
             if col in native.columns:
                 ident[col] = native.groupby("rep")[col].agg(_modal).to_dict()
         obs_seed = native.groupby("rep")["rep_seed"].agg(_modal).to_dict() if "rep_seed" in native.columns else {}

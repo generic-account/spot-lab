@@ -624,7 +624,7 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
     cfg["environment"].pop("pricing", None)
     if cell.trace is not None and not ff:
         spot_pools = [f"{t}|{opts.zone}|spot" for t in cand.spot_types()]
-        cfg["environment"]["process"] = cell.trace.run_process(spot_pools, rep_seed(cfg["seed_base"], rep), t_end)
+        cfg["environment"]["process"] = cell.trace.run_process(spot_pools, rep_seed(cfg["seed_base"], rep))
     if cell.resolved_pricing is not None:
         cfg["pricing"] = cell.resolved_pricing
         if rep in cell.price_starts:

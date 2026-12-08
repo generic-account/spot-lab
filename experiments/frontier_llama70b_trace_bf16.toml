@@ -6,12 +6,16 @@
 # "Trace-replay arms"); all candidates and loads of one replicate share that window.
 #
 # Pre-declared choices:
-# - Conversion R1 / indep (the converted files' default): one instance lost per trace node loss.
-#   Per-instance hazard therefore falls as 1/N with fleet size; R2 (fraction 1/4) is the other
-#   bracket end and is not run here.
-# - No unavailability windows (the default files; data/env/README.md protocol section).
-# - Traces are the default conversion files in data/env; the planner copies them into
-#   <plan>/traces/ so workers need no dataset change.
+# - Conversion R2 / indep: each source node loss hits each exposed instance with probability
+#   1/4 (m_target = 4), so the per-instance hazard is about constant in fleet size, like the
+#   fitted arm's victim = "fraction". R1 (count 1: hazard falls as 1/N) is the other bracket end.
+# - No unavailability windows (the default files; data/env/README.md protocol section): the
+#   source's zero-node periods replay as calm time.
+# - notice lead 120 s = the files' time_shift_s, so kills land at the trace's kill times.
+# - Seeds: chosen from trace window occupancy (not from run outcomes) and the compute budget;
+#   the run README records the count.
+# - On burst workers the trace files are not in the dataset: plan from a copy of this spec
+#   whose `file` paths point at a copy of the traces in burst_plans/ (docs/design/frontier.md).
 schema = "experiment.v3"
 name = "frontier-llama70b-trace-bf16"
 model = "llama-3.1-70b"
@@ -40,9 +44,9 @@ composition = { op = "splice", copies = "auto", random_offset = true, ns_mode = 
 arrival_rate_multipliers = [0.5, 1.0, 2.0]
 sec_per_sim_hour = 15                  # replaced by the pilot measurement in the run README
 trace_arms = [
-  { name = "skypilot-us-east-1f", process = { name = "trace", file = "data/env/skypilot_us-east-1f_R1_indep.jsonl", semantics = "R1", binning = "indep" } },
-  { name = "skypilot-us-east-2a", process = { name = "trace", file = "data/env/skypilot_us-east-2a_R1_indep.jsonl", semantics = "R1", binning = "indep" } },
-  { name = "skypilot-us-west-2c", process = { name = "trace", file = "data/env/skypilot_us-west-2c_R1_indep.jsonl", semantics = "R1", binning = "indep" } },
+  { name = "skypilot-us-east-1f", process = { name = "trace", file = "data/env/skypilot_us-east-1f_R2_indep.jsonl", semantics = "R2", binning = "indep" } },
+  { name = "skypilot-us-east-2a", process = { name = "trace", file = "data/env/skypilot_us-east-2a_R2_indep.jsonl", semantics = "R2", binning = "indep" } },
+  { name = "skypilot-us-west-2c", process = { name = "trace", file = "data/env/skypilot_us-west-2c_R2_indep.jsonl", semantics = "R2", binning = "indep" } },
 ]
 
 [windows]

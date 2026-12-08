@@ -90,6 +90,8 @@ class Cell:
         s = self.sections(False)
         if self.load is not None:
             s["frontier"] = self.load
+        if self.trace is not None:
+            s["trace_arm"] = self.trace.identity()
         return id_of(s)
 
     def ff_key(self, t_end: float) -> str:

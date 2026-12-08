@@ -223,7 +223,23 @@ def test_trace_arm_replays_random_windows(experiment, tmp_path):
         assert cfg["workload"] == base["workload"]
     # One window per replicate, shared by all candidates and loads; replicates differ.
     assert all(len(v) == 1 for v in offsets.values()) and len(set().union(*offsets.values())) == 3
+    assert max(set().union(*offsets.values())) <= 86400.0 - 120 - 3600  # t_end + the AWS refund tail
+    assert all("frontier.trace_arm" not in r["meta"]["axes"] and r["meta"]["paired_cell"] == "" for r, _ in ff)
+    cells = {c["key"]: c for c in plan["cells"]}
+    assert sorted(c["failure_free_only"] for c in cells.values()) == [False, False, False, True, True, True]
+    from analysis.coverage import PlanIndex
+    index = PlanIndex.load(opts.out)
+    assert set(index.failure_cells()) == {r["meta"]["cell"] for r, _ in replay}
+    assert index.planned_inputs(replay[0][0]["toml"])["trace_file"] == Path(
+        replay[0][1]["environment"]["process"]["file"]).stem
     assert P.plan(write(), opts) == plan
+
+    # Two arms on one file differ only in name and window: distinct cells and runs.
+    spec["frontier"]["trace_arms"].append(dict(spec["frontier"]["trace_arms"][0], name="az2"))
+    two = P.plan(write(), opts)
+    assert len({c["key"] for c in two["cells"]}) == len(two["cells"]) == 9
+    assert two["n_runs_by_mode"]["long_horizon"] == 2 * len(replay)
+    spec["frontier"]["trace_arms"].pop()
 
     spec["frontier"]["trace_arms"][0]["offset_s"] = 25
     P.plan(write(), opts)
@@ -256,11 +272,21 @@ def test_trace_arm_with_fitted_hazards(experiment, tmp_path):
     ([{"name": "a b", "process": {"name": "trace", "file": "X"}}], "identifier"),
     ([{"name": "a", "process": {"name": "trace", "file": "X"}, "offset_s": -1}], "offset_s"),
     ([{"name": "a", "process": {"name": "trace", "file": "X"}}], "duration"),
+    ([{"name": "a", "process": {"name": "trace", "file": "X", "pool_map": {"typo": "x"}}}], "not a pool_map source"),
 ])
 def test_invalid_trace_arm(experiment, tmp_path, arms, match):
     spec, opts, write = experiment
     spec["search"]["aggregated"]["spot_fraction"] = [1.0]
-    short = str(_trace(tmp_path, duration_s=60.0))  # shorter than t_end_s = 120
+    short = str(_trace(tmp_path, duration_s=3000.0))  # shorter than t_end_s + the refund horizon
     spec["frontier"]["trace_arms"] = [dict(a, process=dict(a["process"], file=short)) for a in arms]
     with pytest.raises(P.PlanError, match=match):
+        P.plan(write(), opts)
+
+
+def test_trace_arm_fixed_offset_must_fit(experiment, tmp_path):
+    spec, opts, write = experiment
+    spec["search"]["aggregated"]["spot_fraction"] = [1.0]
+    arm = {"name": "a", "process": {"name": "trace", "file": str(_trace(tmp_path))}, "offset_s": 86400 - 3000}
+    spec["frontier"]["trace_arms"] = [arm]
+    with pytest.raises(P.PlanError, match="exceeds the trace duration"):
         P.plan(write(), opts)
