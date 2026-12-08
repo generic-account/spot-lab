@@ -20,6 +20,7 @@ numeric `t_end_s`, shared across all arms and loads.
 | `session_arrival_rate_multipliers` | Session form, sampled sessions or replay | Multiply the sampled session start rate, or divide replay's recorded session start offsets and duration by the multiplier. Turn dependencies, recorded intra-session timing and think times are preserved. |
 | `concurrency` | Session form | Positive integers specifying how many active session slots the source should maintain. A completed or abandoned session frees its slot for another draw while admissions are open. The planner emits `[workload].fixed_concurrency = N` with `composition.op = "sessions"`. |
 | `hazards` | Either | Optional positive eviction rates per instance-day. Default is an empty list. |
+| `trace_arms` | Either | Optional raw eviction-trace replay arms (below). Default is an empty list. |
 | `sec_per_sim_hour` | Either | Positive planning coefficient, default 15 simulator CPU seconds per simulated hour. |
 
 The applicable multiplier grid defaults to `[0.5, 1.0, 2.0]`. If the spec lists
@@ -49,6 +50,49 @@ failure-free results across hazards. Multiple hazards can share one baseline per
 identical config. Standard long-horizon diagnostics report expected losses and regime cycles.
 At a short horizon or low hazard, a point may see few losses. Choose the horizon and replicates
 before the sweep and report realized losses alongside the shifted curves.
+
+### Trace-replay arms
+
+A trace arm replays a converted pool-events trace (`env.pool_events.v2`, schemas §2.1) in place
+of the fitted process. It checks the fitted-model curves against real traces:
+
+```toml
+[frontier]
+trace_arms = [
+  { name = "skypilot-us-west-2c",
+    process = { name = "trace", file = "data/env/skypilot_us-west-2c_R1_indep.jsonl",
+                semantics = "R1", binning = "indep" } },   # optional offset_s = "random" | seconds
+]
+```
+
+- **Cells.** Each arm adds one cell per distinct failure-free section. The cell keeps the base
+  cell's lifecycle, network, provider and scalar environment keys (`victim`, `availability`,
+  `notice`, `discount`). It drops the fitted-process keys (`h_per_instance_day`, `shape`, `rho`,
+  …), and drops `unavailable` when that reads `from_fit`. The arm adds `long_horizon` runs for
+  spot candidates only, paired with the base cell's failure-free runs (`meta.ff_cell`); it adds
+  no failure-free runs. Plan lines carry `meta.axes["frontier.trace_arm"]`. Arms and
+  `hazards` can be combined. With arms and no hazards, the base cell is failure-free only.
+- **Pools.** The sidecar's single `pool_map` source, or the one key of `process.pool_map`, is
+  mapped to each candidate's spot pool. A candidate with more than one spot pool (for example,
+  prefill and decode on different spot types) is refused, because one trace replays into
+  exactly one simulated pool.
+- **Windows.** Each run replays trace time `[t_offset_s, …)` shifted to start at 0 (the
+  existing `t_offset_s` of the trace process). With `offset_s = "random"` (the default),
+  `t_offset_s = keyed_uniform(rep_seed, ["frontier_trace_offset", name]) × (duration_s − t_end_s)`.
+  Every replicate sees a different window that covers the whole measurement window. All
+  candidates and loads of one replicate see the same window, so comparisons across them use
+  common random numbers. A numeric `offset_s` fixes one window for every replicate. Windows are
+  not stitched: events past the trace end are absent from the run tail. The planner refuses a
+  random window when `duration_s ≤ t_end_s`.
+- **Inputs.** The planner copies the trace and its sidecar into `<plan>/traces/`, named by their
+  content digest, so the plan carries its inputs to workers as it does `workloads/`.
+- **Window occupancy.** Real traces are bursty, so many random windows contain no event. Such a
+  run equals its failure-free pair. Choose the replicate count from the trace's window
+  occupancy before the sweep. For the SkyPilot 4-node traces with a 3 h run, the share of
+  windows with at least one event in the costed 2 h is about 0.35 (us-east-1f), 0.17
+  (us-east-2a) and 0.40 (us-west-2c). Count realised evictions from the run outputs: the
+  manifest's `events_replayed` counts every event from the offset to the trace end, not only
+  those inside the run.
 
 With explicit replica grids the stage needs no sizing. For headroom fleets, run the v3
 `size` command once at the spec's unscaled workload, then pass its checked `sizing.json` to the

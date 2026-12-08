@@ -176,6 +176,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
     if frontier is not None:
         if not all_cells:
             raise PlanError("[frontier] needs at least one environment/lifecycle/network cell")
+        all_cells = frontier.add_trace_cells(all_cells, opts)
         all_cells = frontier.expand(all_cells, spec["workload"], opts, warnings)
     if v3:  # statically feasible shapes, before sizing and any reduction (search-v3 §3.5)
         universe = shape_universe(shapes, opts.zone)
@@ -305,7 +306,10 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
             # Spot-free candidates cannot be hit: their failure-mode runs equal the failure-free
             # runs of the paired cell (same t_end and seeds); the estimators substitute those.
             spot_free = cand.spot_fleet() == 0
-            if "long_horizon" in modes and not cell.first_order_only and not spot_free:
+            # A frontier base cell without an eviction process (trace arms, no hazards) is the
+            # failure-free arm only.
+            no_process = frontier is not None and (cell.environment.get("process") or {}).get("name", "none") == "none"
+            if "long_horizon" in modes and not cell.first_order_only and not spot_free and not no_process:
                 for rep in reps:
                     cfg = run_config(spec, cand, cell, "long_horizon", rep, universe, opts, cell.t_end_s)
                     m = base_meta(cand, cell, "long_horizon", rep)
@@ -440,6 +444,8 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
         sim_hours = sum(l["horizon_s"] for l in lines if l["status"] == "planned") / 3600
         summary.update(stage="frontier", outputs="standard",
                        frontier={"points": [p.meta() for p in frontier.points], "hazards": frontier.hazards,
+                                 "trace_arms": [{"name": a.name, "offset_s": a.offset_s, "process": a.process}
+                                                for a in frontier.trace_arms],
                                  "sec_per_sim_hour": frontier.sec_per_sim_hour,
                                  "estimated_cpu_hours": sim_hours * frontier.sec_per_sim_hour / 3600})
     (out / "plan.json").write_text(json.dumps(summary, indent=1, sort_keys=True) + "\n")

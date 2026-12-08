@@ -176,3 +176,91 @@ def test_concurrency_fits_u32(experiment):
         P.plan(write(), opts)
     spec["frontier"] = {"concurrency": [U32_MAX]}
     assert [p.value for p in Frontier.read(spec).points] == [U32_MAX]
+
+
+def _trace(tmp_path, duration_s=86400.0, source="skypilot:gpu|zz"):
+    path = tmp_path / "trace_R1_indep.jsonl"
+    rows = [{"event_id": i, "t_s": t, "pool": source, "severity": {"kind": "count", "value": 1},
+             "unavailable_s": None, "shock_id": None} for i, t in enumerate([100.0, 50000.0])]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    meta = {"schema": "env.pool_events.v2", "conversion": {"semantics": "R1", "binning": "indep", "m_target": 4},
+            "pool_map": {source: "gpu|zz|spot"}, "duration_s": duration_s}
+    (tmp_path / "trace_R1_indep.meta.json").write_text(json.dumps(meta))
+    return path
+
+
+def test_trace_arm_replays_random_windows(experiment, tmp_path):
+    spec, opts, write = experiment
+    spec["search"]["aggregated"]["spot_fraction"] = [0.0, 1.0]
+    spec["runs"].update(n_selection=3, n_heldout=0)
+    P.plan(write(), opts)
+    ff_keys = {r["planner_key"] for r in R.load_plan(opts.out)}
+    trace = _trace(tmp_path)
+    spec["frontier"]["trace_arms"] = [{"name": "az", "process": {"name": "trace", "file": str(trace),
+                                                                 "semantics": "R1", "binning": "indep"}}]
+    plan = P.plan(write(), opts)
+    rows = configs(opts)
+    ff = [(r, c) for r, c in rows if r["mode"] == "failure_free"]
+    replay = [(r, c) for r, c in rows if r["mode"] == "long_horizon"]
+    assert {r["planner_key"] for r, _ in ff} == ff_keys  # the arm adds no failure-free runs
+    spot = {r["meta"]["candidate_key"] for r, _ in replay}
+    assert replay and spot < {r["meta"]["candidate_key"] for r, _ in ff}  # spot candidates only
+    assert len(replay) == sum(r["meta"]["candidate_key"] in spot for r, _ in ff)
+    assert plan["frontier"]["trace_arms"][0]["name"] == "az"
+    offsets = {}
+    for row, cfg in replay:
+        proc = cfg["environment"]["process"]
+        assert row["meta"]["axes"]["frontier.trace_arm"] == "az"
+        assert proc["name"] == "trace" and proc["semantics"] == "R1"
+        assert Path(proc["file"]).parent == opts.out.resolve() / "traces"
+        assert Path(proc["file"]).read_bytes() == trace.read_bytes()
+        (src, pool), = proc["pool_map"].items()
+        assert src == "skypilot:gpu|zz" and pool.endswith("|spot") and pool in cfg["pool_universe"]
+        assert 0 <= proc["t_offset_s"] <= 86400.0 - cfg["windows"]["t_end_s"]
+        offsets.setdefault(row["rep"], set()).add(proc["t_offset_s"])
+        base = next(c for r, c in ff if r["meta"]["candidate_key"] == row["meta"]["candidate_key"]
+                    and r["rep"] == row["rep"] and r["meta"]["cell"] == row["meta"]["ff_cell"])
+        assert cfg["workload"] == base["workload"]
+    # One window per replicate, shared by all candidates and loads; replicates differ.
+    assert all(len(v) == 1 for v in offsets.values()) and len(set().union(*offsets.values())) == 3
+    assert P.plan(write(), opts) == plan
+
+    spec["frontier"]["trace_arms"][0]["offset_s"] = 25
+    P.plan(write(), opts)
+    assert {c["environment"]["process"]["t_offset_s"]
+            for r, c in configs(opts) if r["mode"] == "long_horizon"} == {25.0}
+
+
+def test_trace_arm_with_fitted_hazards(experiment, tmp_path):
+    spec, opts, write = experiment
+    spec["search"]["aggregated"]["spot_fraction"] = [0.0, 1.0]
+    spec["environment"]["process"] = {"name": "regime_compound_k2", "fit": "data/env/fit_pooled.json"}
+    spec["frontier"].update(hazards=[3, 10], trace_arms=[
+        {"name": "a", "process": {"name": "trace", "file": str(_trace(tmp_path))}}])
+    P.plan(write(), opts)
+    by_process = {}
+    for row, cfg in configs(opts):
+        if row["mode"] != "long_horizon":
+            continue
+        env = cfg["environment"]
+        by_process.setdefault(env["process"]["name"], []).append(row)
+        if env["process"]["name"] == "trace":
+            assert "h_per_instance_day" not in env and row["meta"]["axes"]["frontier.trace_arm"] == "a"
+    assert by_process["trace"] and len(by_process["trace"]) * 2 == len(by_process["regime_compound_k2"])
+
+
+@pytest.mark.parametrize("arms, match", [
+    ([{"name": "a", "process": {"name": "trace", "file": "X", "t_offset_s": 5}}], "unsupported keys"),
+    ([{"name": "a", "process": {"name": "regime_compound_k2", "file": "X"}}], "name = 'trace'"),
+    ([{"name": "a", "process": {"name": "trace", "file": "X"}}] * 2, "unique"),
+    ([{"name": "a b", "process": {"name": "trace", "file": "X"}}], "identifier"),
+    ([{"name": "a", "process": {"name": "trace", "file": "X"}, "offset_s": -1}], "offset_s"),
+    ([{"name": "a", "process": {"name": "trace", "file": "X"}}], "duration"),
+])
+def test_invalid_trace_arm(experiment, tmp_path, arms, match):
+    spec, opts, write = experiment
+    spec["search"]["aggregated"]["spot_fraction"] = [1.0]
+    short = str(_trace(tmp_path, duration_s=60.0))  # shorter than t_end_s = 120
+    spec["frontier"]["trace_arms"] = [dict(a, process=dict(a["process"], file=short)) for a in arms]
+    with pytest.raises(P.PlanError, match=match):
+        P.plan(write(), opts)

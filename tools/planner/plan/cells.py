@@ -49,6 +49,9 @@ class Cell:
     availability_p90_s: Optional[float] = None
     resolved_pricing: Optional[dict] = None
     price_starts: dict = field(default_factory=dict)
+    # Frontier trace-replay arm (frontier.TraceArm): run_config sets each failure run's pool_map
+    # and replay offset from it.
+    trace: Optional[object] = None
 
     def env_section(self) -> dict:
         """run.v2 [environment] for failure runs (process + all scalar axes)."""

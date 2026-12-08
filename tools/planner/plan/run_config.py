@@ -16,7 +16,7 @@ from .. import catalog as C
 from .. import defaults as DF
 from .. import search3 as S3
 from .. import speculation as SP
-from ..ids import content_id, id_of, input_locations, input_path, split_of
+from ..ids import content_id, id_of, input_locations, input_path, rep_seed, split_of
 from ..layout import RoleLayout
 from .common import NARROWER_LAYOUT_POLICIES, Options, PlanError, _as_list, resolve
 from .candidates import Candidate
@@ -622,6 +622,9 @@ def run_config(spec: dict, cand: Candidate, cell: Cell, mode: str, rep: int, poo
         "runs": {"artifacts": dict(spec["runs"].get("artifacts") or {})},
     }
     cfg["environment"].pop("pricing", None)
+    if cell.trace is not None and not ff:
+        spot_pools = [f"{t}|{opts.zone}|spot" for t in cand.spot_types()]
+        cfg["environment"]["process"] = cell.trace.run_process(spot_pools, rep_seed(cfg["seed_base"], rep), t_end)
     if cell.resolved_pricing is not None:
         cfg["pricing"] = cell.resolved_pricing
         if rep in cell.price_starts:
