@@ -131,8 +131,11 @@ class Frontier:
                         warnings.append(f"frontier {point.axis}={point.value:g}: replay ends before t_end_s; "
                                         "the arrival stream may be idle late in the window")
             for cell in cells:
-                result.append(replace(cell, load=point.meta(), workload=w,
-                                      axes={**cell.axes, f"frontier.{point.axis}": point.value}))
+                expanded = replace(cell, load=point.meta(), workload=w,
+                                   axes={**cell.axes, f"frontier.{point.axis}": point.value})
+                if cell.headline and cell.headline == cell.key:
+                    expanded.headline = expanded.key  # a headline cell names itself, per load point
+                result.append(expanded)
         return result
 
 

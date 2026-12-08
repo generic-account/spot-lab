@@ -1,5 +1,5 @@
 # Rich load frontier (aggregated arm) for the F1/F2 v3 model and Mooncake workload: 8 load points,
-# 3 fitted hazards, 4 recovery policies (extras at the headline hazard only), replicated seeds.
+# 3 fitted hazards, 4 recovery policies (extras at the headline hazard only), 3 seeds.
 # The P/D arm is the sibling spec frontier_llama70b_rich_pd_bf16.toml (the planner keeps the
 # aggregated and prefill/decode forms in separate specs, search-v3 §3.7).
 # See docs/design/frontier.md for planner and worker commands.
@@ -73,7 +73,8 @@ replicas = [1, 2, 4, 8]
 spot_fraction = [0.0, 0.5, 1.0]       # 0.0 = all-on-demand line (failure-free only, one policy)
 standby = [0, 1]                      # standby only with OPF on spot actives (planner drops the rest)
 policy = ["drain", "replay", "migrate_all", "overprovision_fallback"]
-replace_at = ["notice"]               # drain / replay / migrate_all: boot the replacement at the notice
+replace_at = ["notice"]               # every policy, OPF included, boots its replacement at the notice
+od_fallback = [true]                  # OPF's default fallback, declared so OPF also takes replace_at (else kill)
 
 [search.aggregated.tp]                # per-instance-type TP lists (search-v3 §3.4): divisors of the GPU count
 default = [1, 2, 4, 8]
@@ -103,7 +104,7 @@ discount = [0.6]
 
 [runs]
 seed_base = 20261201
-n_selection = 1
+n_selection = 3                       # 3 seeds at every load (fits the 10 h Colab budget)
 n_heldout = 0
 
 [robustness]

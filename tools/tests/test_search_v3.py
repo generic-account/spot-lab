@@ -19,6 +19,7 @@ from tools.coverage.records import SCHEMA, coverage_entry
 from tools.paths import data_root, main_checkout
 from tools.planner import catalog as C
 from tools.planner import plan as P
+from tools.planner import runner as R
 from tools.planner import search3 as S3
 from tools.planner import sizing as SZ
 from tools.planner.feasibility import Context, RoleChoice, RoleResult, check_role, check_shape, vllm_batch_defaults
@@ -1359,3 +1360,36 @@ def test_round3_sizing_retry_uses_required_slos_and_finite_summary(tmp_path, mon
     after = SZ.runner_run_fn(tmp_path / "plan", runs, tmp_path / "bin", retry_errors=True)(probes)
     assert executed == ["k"] and after["k"]["summary"] == good
     assert SZ.summary_problem(before["k"]["summary"], slos) is not None
+
+
+def test_explicit_replicas_realize_spot_fractions(tmp_path):
+    """0.5 of a one-instance fleet is all-spot: planned once, labeled 1.0 (headroom rule)."""
+    for replicas, expected in ((1, {0.0, 1.0}), (2, {0.0, 0.5, 1.0})):
+        roles = AGG_REPLICAS.format(types='["p5.48xlarge"]', tp="tp = [8]", replicas=replicas).replace(
+            "spot_fraction = [0.0, 1.0]", "spot_fraction = [0.0, 0.5, 1.0]")
+        p = spec(tmp_path, roles=roles, name=f"r{replicas}.toml", modes='["failure_free"]')
+        P.plan(p, opts(tmp_path / f"r{replicas}"))
+        c = pd.read_parquet(tmp_path / f"r{replicas}" / "candidates.parquet")
+        assert set(c["aggregated_spot_fraction"]) == expected
+        assert len(c) == len(expected) * 2  # x policies, no duplicate fleets
+        assert c["candidate_key"].is_unique
+
+
+def test_frontier_policy_scope_and_headline_cell_per_load(tmp_path):
+    """Scoped-out policies run their eviction arms at the headline hazard only, every load keeps its
+    failure-free baseline, and meta.headline_cell names the load point's own cell."""
+    roles = AGG_REPLICAS.format(types='["p5.48xlarge"]', tp="tp = [8]", replicas=2)
+    p = spec(tmp_path, roles=roles, search_extra='policy_scope = { fix_policies = ["drain"], except = "headline" }')
+    p.write_text(p.read_text() + "\n[frontier]\narrival_rate_multipliers = [0.5, 1.0]\nhazards = [3, 10]\n")
+    P.plan(p, opts(tmp_path / "plan", stage="frontier"))
+    c = pd.read_parquet(tmp_path / "plan" / "candidates.parquet").set_index("candidate_key")
+    lines = R.load_plan(tmp_path / "plan")
+    lh = [l for l in lines if l["mode"] == "long_horizon"]
+    pairs = {(c.loc[l["meta"]["candidate_key"], "policy"], l["meta"]["axes"]["environment.h_per_instance_day"])
+             for l in lh}
+    assert pairs == {("drain", 3.0), ("drain", 10.0), ("replay", 10.0)}
+    for l in lh:
+        h = l["meta"]["axes"]["environment.h_per_instance_day"]
+        assert (l["meta"]["headline_cell"] == l["meta"]["cell"]) == (h == 10.0)
+    ff_loads = {l["meta"]["axes"]["frontier.arrival_rate_multiplier"] for l in lines if l["mode"] == "failure_free"}
+    assert ff_loads == {0.5, 1.0}

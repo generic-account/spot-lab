@@ -372,6 +372,15 @@ def shape_table(spec: dict, ctx: Context) -> Tuple[List[S3.Shape], List[str]]:
     return shapes, S3.apply_dominance(shapes, spec, ctx.types)
 
 
+def _realized_spot_fraction(sh: S3.Shape, replicas: int, sf: float) -> float:
+    """An explicit-replica role's declared spot fraction as realized in whole instances (the
+    headroom branch's rule): 0.5 of a one-instance role is all-spot, so it is labeled 1.0 and
+    planned once. Infeasible shapes, and fleets with no whole instance, keep the declared value."""
+    layout = getattr(sh.result, "layout", None) if sh.result.ok else None
+    n = layout.instances_for_replicas(int(replicas)) if layout is not None else 0
+    return S3.spot_fraction_of(layout.spot_instances(n, float(sf)), n) if n > 0 else float(sf)
+
+
 def _v3_role_choice(sh: S3.Shape, replicas: int, sf: float, standby: int) -> RoleChoice:
     r = sh.rc
     return RoleChoice(r.role, r.instance_type, r.tp, r.ep, r.pp, int(replicas), float(sf), int(standby),
@@ -484,12 +493,18 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
     if not headroom:
         if roles == ["aggregated"]:
             s = search["aggregated"]
+            seen = set()
             for sh in by_role["aggregated"]:
                 for rep, sf, sb in itertools.product(S3.as_list(s["replicas"]), S3.as_list(s.get("spot_fraction", [0.0])),
                                                      S3.as_list(s.get("standby", [0]))):
+                    sf = _realized_spot_fraction(sh, rep, sf)
+                    if (sh.key, rep, sf, sb) in seen:  # e.g. 0.5 of one instance == 1.0
+                        continue
+                    seen.add((sh.key, rep, sf, sb))
                     make({"aggregated": _v3_role_choice(sh, rep, sf, sb)}, {"aggregated": sh}, None, "all", {})
         else:
             coupling = search.get("spot_fraction_coupling", "same")
+            seen = set()
             for ratio in (S3.as_list(search.get("pd_ratio", [])) or [None]):
                 for p, d in itertools.product(by_role["prefill"], by_role["decode"]):
                     if not S3.pair_allowed(spec, p, d):
@@ -502,6 +517,11 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
                         # same declared fraction, as in the headroom branch below.
                         if coupling == "same" and sfp != sfd:
                             continue
+                        sfp, sfd = _realized_spot_fraction(p, rp, sfp), _realized_spot_fraction(d, rd, sfd)
+                        ident = (ratio, p.key, d.key, rp, sfp, sbp, rd, sfd, sbd)
+                        if ident in seen:
+                            continue
+                        seen.add(ident)
                         pc, dc = _v3_role_choice(p, rp, sfp, sbp), _v3_role_choice(d, rd, sfd, sbd)
                         if ratio is not None and not _pd_ok(pc, dc, ratio):
                             continue

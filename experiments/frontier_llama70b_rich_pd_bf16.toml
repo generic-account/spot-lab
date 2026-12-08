@@ -71,10 +71,11 @@ pd_pairs = [
   { prefill = { instance_type = "p5en.48xlarge", tp = 4 }, decode = { instance_type = "p5en.48xlarge", tp = 4 } },
   { prefill = { instance_type = "p5.48xlarge", tp = 4 },   decode = { instance_type = "p5en.48xlarge", tp = 4 } },
 ]
-pd_ratio = ["2:1", "1:1", "1:2"]       # prefill:decode replicas
+pd_ratio = ["4:1", "2:1", "1:1"]       # prefill:decode replicas (prefill-heavy trace; TP4:TP8 4:1 = 2:1 in GPUs)
 spot_fraction_coupling = "same"
 policy = ["drain", "replay", "migrate_all", "overprovision_fallback"]   # per candidate (both roles)
-replace_at = ["notice"]               # drain / replay / migrate_all: boot the replacement at the notice
+replace_at = ["notice"]               # every policy, OPF included, boots its replacement at the notice
+od_fallback = [true]                  # OPF's default fallback, declared so OPF also takes replace_at (else kill)
 
 [search.prefill]
 instance_types = ["p5.48xlarge", "p5en.48xlarge"]
@@ -115,7 +116,7 @@ discount = [0.6]
 
 [runs]
 seed_base = 20261201
-n_selection = 1
+n_selection = 3                       # 3 seeds at every load (fits the 10 h Colab budget)
 n_heldout = 0
 
 [robustness]
