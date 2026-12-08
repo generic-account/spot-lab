@@ -1168,14 +1168,16 @@ impl Engine {
         let mut kept = Vec::with_capacity(self.events.len());
         for e in std::mem::take(&mut self.events).into_vec() {
             match e.kind {
-                EventKind::Arrival(r) if taken.is_none() && r.request_id == id => taken = Some(*r),
+                EventKind::Arrival(r, target) if taken.is_none() && r.request_id == id => {
+                    taken = Some((*r, target));
+                }
                 kind => kept.push(super::TimedEvent { kind, ..e }),
             }
         }
         self.events = kept.into();
-        if let Some(req) = taken {
-            let entry = self.topology.entry_pool();
-            self.fail(req, entry, None, FailureReason::Evicted);
+        if let Some((req, target)) = taken {
+            let pool = target.map_or_else(|| self.entry_pool(), |_| self.decode_pool().unwrap());
+            self.fail(req, pool, None, FailureReason::Evicted);
             self.push_first(EventKind::Report);
             return Ok(CancelOutcome::Removed(CancelLocation::Arrival));
         }

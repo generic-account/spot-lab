@@ -21,6 +21,9 @@
 //! [decode_router]                           # disaggregated: the decode pool
 //! policy = "kv_aware_decode"                # (defaults to [router])
 //! load_weight = 64.0
+//!
+//! [router]
+//! policy = "spotweave"                      # native time and KV-path estimates
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -61,6 +64,11 @@ pub enum RouterConfig {
         #[serde(default = "default_decode_load_weight")]
         load_weight: f64,
     },
+    /// Rank feasible paths by a score in seconds, including compute backlog,
+    /// usable prefixes and source-specific KV transfers. Decode load scales
+    /// the current pass time from the worker's timing model.
+    #[serde(rename = "spotweave")]
+    SpotWeave {},
 }
 
 fn default_load_weight() -> f64 {
@@ -88,6 +96,7 @@ impl RouterConfig {
             RouterConfig::PrefixAffinity { .. } => "prefix_affinity",
             RouterConfig::KvAware { .. } => "kv_aware",
             RouterConfig::KvAwareDecode { .. } => "kv_aware_decode",
+            RouterConfig::SpotWeave {} => "spotweave",
         }
     }
 }
@@ -116,6 +125,8 @@ mod tests {
         assert_eq!(kv, RouterConfig::KvAware { load_weight: 1.0 });
         let kd: RouterConfig = toml::from_str("policy = \"kv_aware_decode\"").unwrap();
         assert_eq!(kd, RouterConfig::KvAwareDecode { load_weight: 64.0 });
+        let sw: RouterConfig = toml::from_str("policy = \"spotweave\"").unwrap();
+        assert_eq!(sw, RouterConfig::SpotWeave {});
     }
 
     #[test]

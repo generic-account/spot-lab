@@ -90,6 +90,25 @@ impl WorkerSignal {
     }
 }
 
+/// Time and admission estimates for a target at this routing decision.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkerEstimate {
+    /// Routing score in seconds. The decode contribution uses the current
+    /// pass price scaled by the observed queue and in-flight hand-offs.
+    pub seconds: f64,
+    /// The target has room under the capacity estimate for its role.
+    pub fits: bool,
+}
+
+impl WorkerEstimate {
+    pub(crate) fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .fits
+            .cmp(&self.fits)
+            .then_with(|| self.seconds.total_cmp(&other.seconds))
+    }
+}
+
 /// Picks a replica for each request. Every method but [`Router::route`]
 /// has a default that ignores the call, so a stateless policy implements
 /// `route` alone.
@@ -114,6 +133,24 @@ pub trait Router: Send {
     /// draining) — per rank of each under DP-attention — and is never
     /// empty.
     fn route(&mut self, req: &Request, workers: &[WorkerSignal], now_s: f64) -> WorkerId;
+
+    /// Request per-worker time and admission estimates from the engine.
+    /// Off by default to avoid pricing alternatives ordinary routers ignore.
+    fn wants_timing_estimates(&self) -> bool {
+        false
+    }
+
+    /// Choose with estimates aligned to `workers`. The default preserves
+    /// the routing policy of clients that only implement `route`.
+    fn route_with_estimates(
+        &mut self,
+        req: &Request,
+        workers: &[WorkerSignal],
+        _estimates: &[WorkerEstimate],
+        now_s: f64,
+    ) -> WorkerId {
+        self.route(req, workers, now_s)
+    }
 
     /// A replica joined the pool and takes new work from now on: `worker`
     /// names it, and its `ranks` routing targets are `worker.0 ..
@@ -173,6 +210,7 @@ pub fn build_router(cfg: &RouterConfig) -> Box<dyn Router> {
         RouterConfig::KvAwareDecode { load_weight } => Box::new(KvAwareDecode {
             load_weight: *load_weight,
         }),
+        RouterConfig::SpotWeave {} => Box::new(SpotWeave),
     }
 }
 
@@ -379,6 +417,41 @@ impl Router for KvAwareDecode {
             best.map(|(i, _)| i)
         };
         workers[pick(true).or_else(|| pick(false)).unwrap_or(0)].worker
+    }
+}
+
+/// SpotWeave selects the fastest estimated path among targets with room.
+#[derive(Debug)]
+pub struct SpotWeave;
+
+impl Router for SpotWeave {
+    fn prefix_signal(&self) -> PrefixSignal {
+        PrefixSignal::Resident
+    }
+
+    fn wants_timing_estimates(&self) -> bool {
+        true
+    }
+
+    fn route(&mut self, req: &Request, workers: &[WorkerSignal], now_s: f64) -> WorkerId {
+        KvAware { load_weight: 1.0 }.route(req, workers, now_s)
+    }
+
+    fn route_with_estimates(
+        &mut self,
+        req: &Request,
+        workers: &[WorkerSignal],
+        estimates: &[WorkerEstimate],
+        now_s: f64,
+    ) -> WorkerId {
+        workers
+            .iter()
+            .zip(estimates)
+            .filter(|(_, estimate)| estimate.seconds.is_finite())
+            .min_by(|(a, ac), (b, bc)| {
+                ac.compare(bc).then_with(|| a.worker.cmp(&b.worker))
+            })
+            .map_or_else(|| self.route(req, workers, now_s), |(w, _)| w.worker)
     }
 }
 

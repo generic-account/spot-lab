@@ -93,7 +93,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// How many instances of a store or junction the topology has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -122,7 +122,7 @@ pub enum StoreKind {
 }
 
 /// When a block's KV is written to the first tier below HBM.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "policy", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WritePolicy {
     /// At eviction from HBM: a block that no tier holds is written out
@@ -159,7 +159,7 @@ impl Default for WritePolicy {
 
 /// Whether an HBM prefix hit re-stamps the tier copies of those blocks as
 /// recently used.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HitRefresh {
     /// The first tier below HBM ages with HBM: a hit on a resident prefix
@@ -182,7 +182,7 @@ impl HitRefresh {
 }
 
 /// Where a prefix promoted from a lower tier is left on the way up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromoteFill {
     /// The promoted ranges are inserted into every tier above the source as
@@ -219,7 +219,7 @@ impl PromoteFill {
 
 /// What a request does while an external-tier hit is being staged into the
 /// first local tier.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "policy", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StoragePrefetchPolicy {
     /// Wait until the storage-to-host prefetch has completed.
@@ -250,7 +250,7 @@ impl StoragePrefetchPolicy {
 
 /// Whether the first prefill pass is pipelined with the final host-to-device
 /// KV load.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoadOverlap {
     /// HiCache's layer-wise load-back: the step lasts for the slower of its
@@ -271,7 +271,7 @@ impl LoadOverlap {
 }
 
 /// When a tier forwards a block to the tier below it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackupPolicy {
     /// Only when the tier evicts it (a store → store transfer of what would
@@ -306,7 +306,7 @@ impl WritePolicy {
 
 /// Which block a store recycles first when full, and whether it drops
 /// blocks that have gone untouched.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "policy", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EvictionPolicy {
     /// Least recently inserted.
@@ -340,7 +340,7 @@ impl EvictionPolicy {
 }
 
 /// Which free HBM block a worker recycles first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "policy", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HbmEviction {
     /// Least recently freed (the free queue's order).
@@ -367,7 +367,7 @@ impl HbmEviction {
 }
 
 /// Where a re-entry's cached prefix comes from when a tier holds it.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "policy", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SourcePolicy {
     /// Always promote from the tier (a prefix-cache hit is a hit).
@@ -395,7 +395,7 @@ impl SourcePolicy {
 
 /// Whether a worker pulls a demoted prefix back before its announced
 /// re-entry.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "policy", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PrefetchPolicy {
     /// Never; a re-entry promotes on arrival.
@@ -450,7 +450,7 @@ impl MemoryPreset {
 }
 
 /// The movement policies a deployment runs, every choice made.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct MemoryPolicies {
     pub source: SourcePolicy,
     pub hbm_eviction: HbmEviction,

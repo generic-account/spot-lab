@@ -438,6 +438,23 @@ impl Scheduler {
         recompute <= fetch
     }
 
+    /// Forecast the usable prefix and additional fetch time for routing.
+    /// A prefix in flight is not credited before it lands because the
+    /// promotion can finish after this candidate's prefill would start.
+    pub(crate) fn prefill_routing_prefix(&self, request: &Request) -> (u32, f64) {
+        let lookup = self.kv_cache_manager.peek_prefix_cache(request);
+        if lookup.needs_promotion()
+            && !lookup.needs_join()
+            && !self.recompute_instead(request, &lookup, lookup.hbm_tokens)
+        {
+            let fetch = self.kv_cache_manager.estimate_fetch(&lookup);
+            if fetch.is_finite() {
+                return (self.usable_cached_tokens(request, lookup.total_cached_tokens), fetch);
+            }
+        }
+        (self.usable_cached_tokens(request, lookup.hbm_tokens), 0.0)
+    }
+
     fn park_on_storage_stage(
         &mut self,
         mut request: Request,
@@ -1441,6 +1458,9 @@ impl Scheduler {
                     Self::length_stop(&self.config, r);
                     out.committed_tokens.push((Arc::clone(&e.request_id), produced));
                     if e.prefill {
+                        if r.decode_fallback && r.pd_base.is_none() {
+                            r.prefill_done_time = Some(now);
+                        }
                         out.prefilled.push(Arc::clone(&e.request_id));
                     }
                     if asynch {
@@ -2066,6 +2086,33 @@ impl Scheduler {
         self.waiting.len() + self.pending_transfers.len() + self.pending_storage.len()
     }
 
+    pub(crate) fn has_decode_fallback_work(&self) -> bool {
+        self.running
+            .iter()
+            .chain(&self.waiting)
+            .chain(&self.pending_transfers)
+            .chain(&self.pending_storage)
+            .any(|request| request.decode_fallback)
+    }
+
+    /// Reserve each request's full serving context without using the trace's
+    /// realized output length.
+    pub(crate) fn decode_fallback_capacity(&self, appears_empty: bool) -> Option<(u32, usize)> {
+        let max_len = self.config.max_model_len?;
+        let context = max_len
+            .saturating_sub(1)
+            .saturating_add(self.spec_nextn)
+            .saturating_add(self.spec_lookahead);
+        let blocks = self.kv_cache_manager.blocks_for_context(context).max(1);
+        let available = if appears_empty {
+            self.kv_cache_manager.total_blocks()
+        } else {
+            self.kv_cache_manager.num_free_blocks()
+        };
+        let slots = (available / blocks).min(self.max_num_seqs() as usize);
+        (slots != 0).then_some((max_len, slots))
+    }
+
     /// Prompt tokens still to be prefilled on this worker: every queued or
     /// parked request's remaining prefill plus the unfinished part of every
     /// in-progress prefill. The prefill work ahead of a new arrival, for
@@ -2467,6 +2514,13 @@ impl Scheduler {
             self.kv_cache_manager.free_request(&mut old);
         }
         true
+    }
+
+    /// Already-held content blocks of an inbound hand-off.
+    pub(crate) fn handoff_pin_blocks(&self, request_id: &str) -> usize {
+        self.handoff_pins
+            .get(request_id)
+            .map_or(0, |pin| pin.kv_blocks.len())
     }
 
     /// SPOTLAB: PP package 4 (review r3). The waiting head cannot fit, and

@@ -10,7 +10,7 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use super::spec::{DepthSample, DraftPlan, PlanCosts, SpecPlanner};
 use crate::compute::ComputeEngine;
 use crate::config::{
-    AcceptanceModel, ClusterSpec, DisaggTopology, GammaPolicy, HandoffBytes, ModelSpec,
+    AcceptanceModel, ClusterSpec, DisaggTopology, GammaPolicy, ModelSpec,
     RouterConfig, SchedulerConfig, SourcePolicy, SpeculativeConfig,
 };
 use crate::kv_cache::{
@@ -19,7 +19,7 @@ use crate::kv_cache::{
 };
 use crate::request::{Request, SessionStep};
 pub use crate::router::WorkerId;
-use crate::router::{build_router, PrefixSignal, Router, RouterStats, WorkerSignal};
+use crate::router::{build_router, PrefixSignal, Router, RouterStats, WorkerEstimate, WorkerSignal};
 use crate::scheduler::scheduler::Held;
 use crate::scheduler::{RecomputeFn, Scheduler, StepPlan};
 
@@ -37,6 +37,7 @@ pub(crate) use pipe::StartIntent;
 use pipe::BatchPipe;
 // SPOTLAB: PP package 4 (docs/design/pp.md §6.3).
 mod pd;
+mod spotweave;
 pub use pd::HandoffConnector;
 pub use migration::{
     MigrationAbortReason, MigrationConfig, MigrationEvent, MigrationEventKind, MigrationMode,
@@ -147,6 +148,13 @@ struct DeadInbox {
 }
 
 impl Worker {
+    fn has_decode_fallback_work(&self) -> bool {
+        match &self.dead {
+            Some(inbox) => inbox.requests.iter().any(|request| request.decode_fallback),
+            None => self.scheduler.has_decode_fallback_work(),
+        }
+    }
+
     /// `graph` is the topology's KV memory graph and `global_id` this
     /// worker's id in it. The manager attaches to the graph when the worker
     /// has tiers there. A DP-attention rank gets `1 / ranks` of the
@@ -482,15 +490,9 @@ impl WorkerPool {
         self.routing_radix = routing_radix;
     }
 
-    /// Ask the router where `req` goes at `now`: the slot of the chosen
-    /// worker, or `None` when no worker takes new work. Builds one signal
-    /// per routable worker; the per-worker prefix estimate is only computed
-    /// for routers that ask. Tells the router where the request went.
-    fn pick(&mut self, req: &Request, now: f64) -> Result<Option<usize>, String> {
-        if self.routable.is_empty() {
-            return Ok(None);
-        }
-        let prefix = self.router.prefix_signal();
+    /// One signal per routable worker with the prefix detail requested by
+    /// the router or by its downstream path estimate.
+    fn routing_signals(&self, req: &Request, prefix: PrefixSignal) -> Vec<WorkerSignal> {
         let hashes = &req.prompt_block_hashes;
         let routable = &self.routable;
         let slots = &self.slots;
@@ -526,7 +528,7 @@ impl WorkerPool {
             }),
         };
         let (groups, group_of) = (&self.groups, &self.group_of);
-        let signals: Vec<WorkerSignal> = routable
+        routable
             .iter()
             .enumerate()
             .map(|(i, &s)| {
@@ -578,16 +580,30 @@ impl WorkerPool {
                     ),
                 }
             })
-            .collect();
-        let chosen = self.router.route(req, &signals, now);
+            .collect()
+    }
+
+    /// Record and notify the router's placement on the selected worker.
+    fn pick(
+        &mut self,
+        req: &Request,
+        signals: &[WorkerSignal],
+        estimates: Option<&[WorkerEstimate]>,
+        now: f64,
+    ) -> Result<Option<usize>, String> {
+        let chosen = match estimates {
+            Some(estimates) => self.router.route_with_estimates(req, signals, estimates, now),
+            None => self.router.route(req, signals, now),
+        };
         let Some(i) = signals.iter().position(|s| s.worker == chosen) else {
             return Err(format!(
                 "router chose {chosen} for {}, which is not among the workers it was offered",
                 req.request_id
             ));
         };
-        let slot = self.routable[i];
-        self.router_stats.record(&signals, i, slot);
+        let slot = self.routable.iter().copied().find(|&slot| self.worker(slot).id() == chosen)
+            .ok_or_else(|| format!("router chose worker {chosen} after it stopped taking work"))?;
+        self.router_stats.record(signals, i, slot);
         self.router.on_routed(req, chosen, now);
         Ok(Some(slot))
     }
@@ -1006,7 +1022,7 @@ impl Topology {
 
 #[derive(Debug)]
 enum EventKind {
-    Arrival(Box<Request>),
+    Arrival(Box<Request>, Option<WorkerId>),
     /// `Timeline::Pass`: batch `seq` of the replica led by `worker` retires.
     BatchRetire {
         pool: PoolId,
@@ -1747,7 +1763,63 @@ impl Engine {
     /// against the intended emission moment.
     pub fn submit(&mut self, req: Request) {
         let when = req.arrival_time.max(self.current_time);
-        self.push(when, EventKind::Arrival(Box::new(req)));
+        self.push(when, EventKind::Arrival(Box::new(req), None));
+    }
+
+    /// An idle Decode worker that can accept a burst of complete requests
+    /// when the Prefill pool cannot take arrivals. Returns its prompt limit
+    /// (exclusive) and the number of sequences that fit at full model context.
+    pub fn decode_fallback_capacity(&self) -> Option<(WorkerId, u32, usize)> {
+        if self.pool_has_active(self.entry_pool()) || self.handoff_connector() != HandoffConnector::Nixl {
+            return None;
+        }
+        let pool = &self.topology.pools[self.decode_pool()?];
+        let borrowed = pool.routable.iter().filter(|&&slot| pool.worker(slot).has_decode_fallback_work()).count();
+        if pool.routable.len() > 1 && borrowed + 1 >= pool.routable.len() {
+            return None;
+        }
+        pool.routable.iter().find_map(|&slot| {
+            let worker = pool.worker(slot);
+            let sched = &worker.scheduler;
+            let solo = pool.members_of(slot).len() == 1;
+            let idle_pass = worker.pipe.as_ref().is_some_and(|p| !p.is_stages() && p.in_flight() == 0);
+            if !solo || !idle_pass || sched.seqs_held() != 0 || sched.num_waiting() != 0
+                || worker.dead.as_ref().is_some_and(|inbox| !inbox.requests.is_empty())
+                || self.parked.values().any(|(_, target)| *target == slot)
+            {
+                return None;
+            }
+            // An undetected loss still advertises an empty cache, as in routing_signals.
+            let (max_len, slots) = sched.decode_fallback_capacity(worker.dead.is_some())?;
+            Some((worker.id(), max_len, slots))
+        })
+    }
+
+    /// Queue one reserved burst at the current start fence. The driver has
+    /// settled all events at this time. These arrivals enter before the next
+    /// batch starts, so the capacity check covers the entire burst.
+    pub fn submit_decode_fallback(&mut self, worker: WorkerId, requests: Vec<Request>) -> Result<(), String> {
+        let Some((target, max_len, slots)) = self.decode_fallback_capacity() else {
+            return Err("no Decode worker available for local admission".into());
+        };
+        if target != worker
+            || requests.len() > slots
+            || self.next_queued_event_time().is_some_and(|t| t <= self.current_time)
+            || requests.iter().any(|req| req.arrival_time > self.current_time
+                || req.num_prompt_tokens >= max_len
+                || req.num_computed_tokens != 0
+                || req.pd_base.is_some_and(|base| base != req.num_output_tokens))
+        {
+            return Err("invalid Decode burst at the start fence".into());
+        }
+        self.pd.direct_decode_started = true;
+        for mut req in requests {
+            // The notice drain can return a queued NIXL prefill that never ran.
+            // Its client output stays committed when we drop the prefill-only marker.
+            Self::pd_forget_internal(&mut req);
+            self.push(self.current_time, EventKind::Arrival(Box::new(req), Some(worker)));
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -2099,7 +2171,7 @@ impl Engine {
         // A pending arrival.
         let before = self.events.len();
         self.events
-            .retain(|e| !matches!(&e.kind, EventKind::Arrival(r) if r.request_id == id));
+            .retain(|e| !matches!(&e.kind, EventKind::Arrival(r, _) if r.request_id == id));
         if self.events.len() < before {
             self.cancelled.push(id.to_string());
             return Ok(CancelOutcome::Removed(CancelLocation::Arrival));
@@ -3512,7 +3584,7 @@ impl Engine {
 
         let now = self.current_time;
         let outcome = match ev.kind {
-            EventKind::Arrival(mut req) => {
+            EventKind::Arrival(mut req, target) => {
                 if let Some(step) = &mut req.session {
                     if let Some(at_parent) = step.parent_bytes_written {
                         step.reuse_distance_bytes =
@@ -3523,7 +3595,11 @@ impl Engine {
                             Some(self.kv_bytes_touched().saturating_sub(at_parent));
                     }
                 }
-                self.handle_arrival(*req)?;
+                if let Some(worker) = target {
+                    self.handle_decode_fallback(worker, *req)?;
+                } else {
+                    self.handle_arrival(*req)?;
+                }
                 StepOutcome::new(now, StepKind::Arrival)
             }
             EventKind::BatchRetire { pool, worker, seq } => StepOutcome {
@@ -3746,11 +3822,27 @@ impl Engine {
 
     fn handle_arrival(&mut self, req: Request) -> Result<(), String> {
         let entry = self.topology.entry_pool();
-        let now = self.current_time;
-        match self.topology.pools[entry].pick(&req, now)? {
+        match self.route_worker(entry, &req, None)? {
             Some(slot) => self.deliver_to_worker(entry, slot, req),
             None => self.fail(req, entry, None, FailureReason::NoWorker),
         }
+        Ok(())
+    }
+
+    fn handle_decode_fallback(&mut self, worker: WorkerId, mut req: Request) -> Result<(), String> {
+        let pool = self.decode_pool().expect("Decode fallback requires a P/D topology");
+        let p = &mut self.topology.pools[pool];
+        let Some(chosen) = p.routable.iter().position(|&slot| p.worker(slot).id() == worker) else {
+            self.fail(req, pool, None, FailureReason::NoWorker);
+            return Ok(());
+        };
+        let slot = p.routable[chosen];
+        p.router.on_routed(&req, worker, self.current_time);
+        req.decode_fallback = true;
+        req.prefill_done_time = None;
+        req.handoff_done_time = None;
+        req.decode_cached_tokens = None;
+        self.deliver_to_worker(pool, slot, req);
         Ok(())
     }
 
@@ -3831,7 +3923,10 @@ impl Engine {
         // and no first-token time; its resubmission regenerates the token.
         // Once a hand-off has drained, the delivered tokens survive as on an
         // aggregated topology.
-        if matches!(self.topology.roles, Roles::Disagg { .. }) && req.handoff_done_time.is_none() {
+        if matches!(self.topology.roles, Roles::Disagg { .. })
+            && req.handoff_done_time.is_none()
+            && !req.decode_fallback
+        {
             req.forget_undelivered_output();
         }
         self.failed.push(FailedRequest {
@@ -4118,7 +4213,7 @@ impl Engine {
         self.topology.pools[sp]
             .router
             .on_prefill_complete(&id, source_id, prefill_done_at);
-        let Some(worker_idx) = self.topology.pools[decode].pick(&req, prefill_done_at)? else {
+        let Some(worker_idx) = self.route_worker(decode, &req, Some((sp, si)))? else {
             // No decoder takes work: the prefill worker lets the KV go.
             self.handoff_source.remove(&id);
             self.release_handoff_source(sp, si, &mut req);
@@ -4136,29 +4231,16 @@ impl Engine {
             debug_assert!(parked.is_none());
             return Ok(());
         }
-        let resident = self.topology.pools[decode]
+        let mgr = self.topology.pools[decode]
             .worker(worker_idx)
             .scheduler
-            .kv_cache_manager()
-            .hbm_prefix_tokens(&req.prompt_block_hashes)
-            .min(req.num_computed_tokens);
-        // SPOTLAB: PP package 4 (review). The decoder holds the prefix the
-        // transfer skips until it admits the request (a real decoder
-        // allocates its blocks before the transfer), so it cannot be evicted
-        // meanwhile. One it cannot hold is sent. Cleanup w2: legacy P/D too
-        // (it skipped the prefix unheld; an eviction before landing left the
-        // transfer short of what the decoder then lacked). Review r3: NIXL's
-        // skip is vLLM's local hit, capped at the decoder's token count less
-        // one, block-aligned (`get_computed_blocks`), so a full hit still
-        // pulls the block whose last row the decoder recomputes and the hold
-        // never covers it.
-        let resident = if self.handoff_connector() == HandoffConnector::Nixl {
-            let bs = self.topology.pools[decode].worker(worker_idx).scheduler.kv_cache_manager().block_size().max(1);
-            let known = req.num_prompt_tokens + req.pd_base.unwrap_or(req.num_output_tokens);
-            resident.min(known.saturating_sub(1) / bs * bs)
-        } else {
-            resident
-        };
+            .kv_cache_manager();
+        let resident = self.pd_handoff_resident(
+            &req,
+            req.num_computed_tokens,
+            mgr.hbm_prefix_tokens(&req.prompt_block_hashes),
+            mgr.block_size(),
+        );
         let resident = if self.topology.pools[decode]
             .worker_mut(worker_idx)
             .scheduler
@@ -4191,26 +4273,11 @@ impl Engine {
                 },
             );
         }
-        // SPOTLAB: patch 8. Sized per the prefill worker's `handoff_bytes`.
-        let src_sched = &self.topology.pools[sp].worker(si).scheduler;
-        let (full_bytes, kv_bytes) = match src_sched.config().handoff_bytes {
-            HandoffBytes::Sequence => {
-                let mgr = src_sched.kv_cache_manager();
-                let full = mgr.sequence_transfer_bytes(req.num_computed_tokens);
-                let skip = mgr.content_blocks_for_tokens(resident) as u64 * mgr.bytes_per_block();
-                (full, full.saturating_sub(skip))
-            }
-            HandoffBytes::Legacy => {
-                let full = self
-                    .topology
-                    .model
-                    .kv_storage_bytes(req.num_computed_tokens);
-                (
-                    full,
-                    full.saturating_sub(self.topology.model.kv_storage_bytes(resident)),
-                )
-            }
-        };
+        let (full_bytes, kv_bytes) = self.pd_handoff_bytes(
+            self.topology.pools[sp].worker(si),
+            req.num_computed_tokens,
+            resident,
+        );
         self.handoff_stats.transfers += 1;
         self.handoff_stats.bytes += kv_bytes;
         self.handoff_stats.bytes_skipped += full_bytes - kv_bytes;
@@ -4724,6 +4791,114 @@ mod tests {
         scheduler.kv_cache_capacity =
             64 * KVCacheManager::content_curve(&model, scheduler.block_size)(scheduler.block_size);
         (cluster, model, scheduler)
+    }
+
+    #[test]
+    fn decode_fallback_reserves_a_normal_receiver_and_preserves_output_on_loss() {
+        let (prefill, model, mut scheduler) = pp_fixture();
+        let layers = model.num_layers();
+        let mut decode = prefill.clone();
+        decode.num_workers = 2;
+        scheduler.max_model_len = Some(128);
+        scheduler.max_num_seqs = 2;
+        let topology = Topology::from_disagg_per_pool_with_pp(
+            &DisaggTopology { prefill, decode, kv_link_bw: Some(1e9) },
+            model,
+            scheduler.clone(),
+            scheduler,
+            [Some(2), None],
+        )
+        .unwrap();
+        let mut engine = Engine::new(topology);
+        engine.set_pool_kv_layers(0, vec![layers / 2, layers - layers / 2]).unwrap();
+        assert_eq!(engine.decode_fallback_capacity(), None);
+        let req = |id: &str| Request::new(id.into(), 0, 0.0, 32, 8);
+        engine.submit(req("a"));
+        engine.submit(req("b"));
+        assert_eq!(engine.step().unwrap().kind, StepKind::Arrival);
+        assert_eq!(engine.step().unwrap().kind, StepKind::Arrival);
+        let prefill = WorkerId(0);
+        engine.drain_worker(0, prefill).unwrap();
+        let unstarted = engine.take_unstarted(0, prefill).unwrap();
+        assert_eq!(unstarted.len(), 2);
+        while !engine.is_idle() {
+            engine.step().unwrap();
+        }
+
+        let (worker, max_len, slots) = engine.decode_fallback_capacity().unwrap();
+        assert_eq!((max_len, slots), (128, 2));
+        assert!(engine.submit_decode_fallback(worker, vec![req("a"), req("b"), req("c")]).is_err());
+        engine.submit_decode_fallback(worker, unstarted).unwrap();
+        assert_eq!(engine.step().unwrap().kind, StepKind::Arrival);
+        assert_eq!(engine.step().unwrap().kind, StepKind::Arrival);
+        assert_eq!(engine.decode_fallback_capacity(), None);
+
+        let mut committed = std::collections::BTreeMap::new();
+        while committed.is_empty() {
+            let step = engine.step().unwrap();
+            for token in step.committed {
+                *committed.entry(token.request_id.to_string()).or_insert(0) += token.tokens;
+            }
+        }
+        engine.kill_worker(1, worker).unwrap();
+        let failures = engine.step().unwrap().failed;
+        assert_eq!(failures.len(), 2);
+        let mut retry = Vec::new();
+        for failed in failures {
+            assert_eq!(failed.pool, 1);
+            let request = failed.request;
+            let delivered = *committed.get(&request.request_id).unwrap_or(&0);
+            assert_eq!(request.num_output_tokens, delivered);
+            assert_eq!(request.first_token_time.is_some(), delivered > 0);
+            retry.push(request);
+        }
+
+        // Resume one streaming request through the normal Prefill path.
+        // Lose this worker with its NIXL internal token still on the link.
+        let i = retry.iter().position(|request| request.num_output_tokens > 0).unwrap();
+        let request = retry.remove(i);
+        let delivered = request.num_output_tokens;
+        let first_token = request.first_token_time;
+        let members = [engine.reserve_node(0).unwrap(), engine.reserve_node(0).unwrap()];
+        let restored = engine.add_worker_at(0, Placement::MemberNodes(&members), None).unwrap();
+        engine.activate_worker(restored).unwrap();
+        assert_eq!(engine.decode_fallback_capacity(), None);
+        engine.submit(request);
+        while engine.handoffs_in_flight() == 0 {
+            let step = engine.step().unwrap();
+            assert!(step.failed.is_empty());
+            assert!(step.committed.is_empty());
+        }
+        engine.kill_worker(0, restored).unwrap();
+        let mut step = engine.step().unwrap();
+        assert_eq!(step.failed.len(), 1);
+        let failed = step.failed.pop().unwrap();
+        assert_eq!(failed.pool, 0);
+        assert_eq!(failed.request.num_output_tokens, delivered);
+        assert_eq!(failed.request.first_token_time, first_token);
+        assert_eq!(failed.request.pd_base, None);
+        assert!(step.committed.is_empty());
+        retry.push(failed.request);
+
+        let (remaining, _, _) = engine.decode_fallback_capacity().unwrap();
+        assert_ne!(worker, remaining);
+        engine.submit_decode_fallback(remaining, retry).unwrap();
+        let mut finished = 0;
+        while !engine.is_idle() {
+            let step = engine.step().unwrap();
+            assert!(step.failed.is_empty());
+            assert!(step.handoffs.is_empty());
+            for token in step.committed {
+                *committed.entry(token.request_id.to_string()).or_insert(0) += token.tokens;
+            }
+            for request in step.completions {
+                assert_eq!(request.num_output_tokens, 8);
+                assert_eq!(request.worker, Some(remaining.0));
+                finished += 1;
+            }
+        }
+        assert_eq!(finished, 2);
+        assert_eq!(committed.into_values().collect::<Vec<_>>(), vec![8, 8]);
     }
 
     #[test]

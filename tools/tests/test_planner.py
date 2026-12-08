@@ -748,6 +748,27 @@ def test_pd_engine_per_role_tables(tmp_path):
     assert s["n_feasible"] == 0
 
 
+def test_pd_router_overrides_reach_runs_without_reusing_calibration(tmp_path):
+    spec = _pd_spec(tmp_path)
+    P.plan(spec, _opts(tmp_path / "control"))
+    (control, _), *_ = _plan_cfgs(tmp_path / "control")
+
+    spec.write_text(spec.read_text() + (
+        '\n[engine.router]\npolicy = "spotweave"\n'
+        '\n[engine.decode_router]\npolicy = "least_loaded"\n'
+    ))
+    routed = tmp_path / "routed"
+    routed.mkdir()
+    (routed / "calibration.json").write_text('{"lambda_s": 0.01}')
+    opts = _opts(routed)
+    P.plan(spec, opts)
+    (plan, run), *_ = _plan_cfgs(routed)
+    assert run["engine"]["router"] == {"policy": "spotweave"}
+    assert run["engine"]["decode_router"] == {"policy": "least_loaded"}
+    assert plan["planner_key"] != control["planner_key"]
+    assert opts.calibrated_rate is None
+
+
 # ----------------------------------------------------------------- G: replace_at
 def test_replace_at_candidate_dimension(tmp_path):
     spec = _spec_with(tmp_path, 'policy = ["drain"]', 'policy = ["drain", "overprovision_fallback"]\nreplace_at = ["kill", "notice"]')

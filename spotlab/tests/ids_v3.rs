@@ -554,6 +554,131 @@ fn pricing_input_mutations_and_start_grouping() {
 }
 
 #[test]
+fn spotweave_router_and_effective_memory_are_run_identity() {
+    let f = fixture();
+    let root = Scratch::new("spotweave-identity");
+    let base = materialize(&f, "pd", &[], &root.0);
+    let mut cache = ContentCache::default();
+    let resolve = |text: &str, cache: &mut ContentCache| identify(text, &root.0, cache).unwrap();
+    let original = resolve(&base, &mut cache);
+    let empty = resolve(
+        &format!("{base}\n[engine.memory]\nsource = {{ policy = \"promote\" }}\n"),
+        &mut cache,
+    );
+    assert_eq!(original.run_id, empty.run_id);
+
+    let selected = resolve(
+        &format!(
+            "{base}\n[engine.router]\npolicy = \"spotweave\"\n\
+             [engine.memory]\ntiers = [\"host_dram\"]\n[engine.decode.memory]\n"
+        ),
+        &mut cache,
+    );
+    let explicit = format!(
+        "{base}\n[engine.router]\npolicy = \"spotweave\"\n\
+         [engine.decode_router]\npolicy = \"spotweave\"\n\
+         [engine.prefill.memory]\ntiers = [\"host_dram\"]\n"
+    );
+    assert_eq!(selected.run_id, resolve(&explicit, &mut cache).run_id);
+    assert_ne!(original.run_id, selected.run_id);
+    assert_eq!(original.candidate_id, selected.candidate_id);
+    assert_eq!(original.env_id, selected.env_id);
+    let engine = &selected.r["engine"];
+    assert_eq!(engine["router"]["policy"], "spotweave");
+    assert_eq!(engine["decode_router"]["policy"], "spotweave");
+    assert_eq!(engine["roles"]["prefill"]["memory"]["tiers"], json!(["host_dram"]));
+    assert_eq!(engine["roles"]["prefill"]["memory"]["policies"]["write"]["policy"], "write_back");
+    assert!(engine["roles"]["decode"].get("memory").is_none());
+
+    let write_through = resolve(
+        &format!("{explicit}write = {{ policy = \"write_through\" }}\n"),
+        &mut cache,
+    );
+    assert_ne!(selected.run_id, write_through.run_id);
+    let explicit_decode = resolve(
+        &explicit.replace(
+            "[engine.decode_router]\npolicy = \"spotweave\"",
+            "[engine.decode_router]\npolicy = \"least_loaded\"",
+        ),
+        &mut cache,
+    );
+    assert_eq!(explicit_decode.r["engine"]["decode_router"]["policy"], "least_loaded");
+    assert_ne!(selected.run_id, explicit_decode.run_id);
+}
+
+#[test]
+fn run_v3_spotweave_reuses_shared_prefill_kv_after_an_eviction() {
+    let f = fixture();
+    let root = Scratch::new("spotweave-prefill-kv");
+    let hardware = format!(
+        "{}\n{}",
+        include_str!("../../catalog/hardware/h100.toml"),
+        r#"
+[[memory.stores]]
+name = "shared_kv"
+per = "cluster"
+capacity = 1e12
+aggregate_bandwidth = 1e12
+
+[[memory.links]]
+name = "shared-kv"
+from = "network"
+to = "shared_kv"
+bandwidth = 1e12
+"#,
+    );
+    let workload = concat!(
+        "{\"id\":\"prime\",\"arrival_s\":1.0,\"input_tokens\":2048,\"output_tokens\":8,\"blocks\":[10,20,30,40]}\n",
+        "{\"id\":\"retry\",\"arrival_s\":19.999999,\"input_tokens\":2048,\"output_tokens\":8,\"blocks\":[100,200,300,400]}\n",
+        "{\"id\":\"probe\",\"arrival_s\":70.0,\"input_tokens\":2048,\"output_tokens\":8,\"blocks\":[10,20,30,99]}\n",
+    );
+    let text = materialize(&f, "pd", &[
+        json!({"op":"add_input_file", "input":"shared-h100.toml", "content": hardware}),
+        json!({"op":"add_input_file", "input":"spotlab/tests/golden/fixtures/w.jsonl", "content": workload}),
+        json!({"op":"replace_input_text", "input":"spotlab/tests/golden/fixtures/w.meta.json",
+            "old": "\"duration_s\":60.0", "new": "\"duration_s\":90.0"}),
+        json!({"op":"set_input_ref", "path":["engine","prefill","hardware_file"], "input":"shared-h100.toml"}),
+        json!({"op":"set", "path":["engine","router"], "value": {"policy":"spotweave"}}),
+        json!({"op":"set", "path":["engine","prefill","memory"], "value": {
+            "tiers":["shared_kv"], "write":{"policy":"write_through"}, "source":{"policy":"min_time"}
+        }}),
+        json!({"op":"set", "path":["candidate","prefill","tp"], "value":8}),
+        json!({"op":"set", "path":["environment","notice","lead_s"], "value":0.0}),
+    ], &root.0);
+    let identified = identify(&text, &root.0, &mut ContentCache::default()).unwrap();
+    write(&root.0.join("run.toml"), text);
+    let result = Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
+        .current_dir(&root.0)
+        .args(["--outputs", "full", "run.toml", "output"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let out = root.0.join("output");
+    let manifest: Json = serde_json::from_slice(&fs::read(out.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["run_id"], identified.run_id);
+    assert_eq!(manifest["components"]["engine"][0]["memory"], identified.r["engine"]["roles"]["prefill"]["memory"]);
+    for role in ["entry", "decode"] {
+        assert!(manifest["router"][role].as_str().unwrap().starts_with("SpotWeave"));
+    }
+
+    let instances = fs::read_to_string(out.join("instances.jsonl")).unwrap();
+    assert_eq!(
+        instances.lines().map(|line| serde_json::from_str::<Json>(line).unwrap())
+            .filter(|row| row["role"] == "prefill" && row["end_kind"] == "provider_kill").count(),
+        2,
+        "both original Prefill replicas lost their HBM"
+    );
+    let requests = fs::read(out.join("requests.jsonl.zst")).unwrap();
+    let requests = String::from_utf8(zstd::decode_all(requests.as_slice()).unwrap()).unwrap();
+    let requests: Vec<Json> = requests.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let req = |release| requests.iter().find(|row| row["release_s"] == json!(release)).unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|row| row["output_tokens_delivered"] == 8));
+    assert!(req(19.999999)["attempts"].as_u64().unwrap() > 1);
+    assert_eq!(req(70.0)["cached_tokens_per_attempt"], json!([1536]));
+}
+
+#[test]
 fn run_v3_pricing_reaches_bill_and_manifest() {
     let f = fixture();
     let scratch = Scratch::new("pricing-execution");

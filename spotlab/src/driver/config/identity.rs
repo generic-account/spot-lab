@@ -374,7 +374,7 @@ fn candidate_identity(r: &Json) -> Json {
     }
 }
 
-fn typed(value: impl Serialize, field: &str) -> Result<Json, String> {
+pub(super) fn typed(value: impl Serialize, field: &str) -> Result<Json, String> {
     let value = Value::try_from(value).map_err(|e| format!("{field}: {e}"))?;
     canonical(&value, field)
 }
@@ -811,6 +811,9 @@ impl RunConfig {
                 "hardware": hardware, "kv_blocks": engine.kv_blocks,
                 "scheduler": typed(&engine.scheduler, "scheduler")?,
             });
+            if let Some(memory) = engine.memory_metadata()? {
+                resolved_engine["memory"] = memory;
+            }
             for key in ["spec", "systems"] {
                 if let Some(reference) = input(key) {
                     resolved_engine[key] = reference.clone();
@@ -928,6 +931,15 @@ impl RunConfig {
                 "pp_shrink_grace_s": typed(self.policy.pp_shrink_grace_s.unwrap_or(0.0), "pp_shrink_grace_s")?,
                 "pp_restore": self.policy.pp_restore.unwrap_or_default(),
             });
+        }
+        if let Some(guard) = self.pp_prefill_notice_guard_s()? {
+            candidate["pp_prefill_notice_guard_s"] = typed(guard, "pp_prefill_notice_guard_s")?;
+            if self.policy.pp_prefill_notice_guard_only_if_all_at_risk {
+                candidate["pp_prefill_notice_guard_only_if_all_at_risk"] = json!(true);
+            }
+        }
+        if self.pp_decode_fallback()? {
+            candidate["pp_decode_fallback"] = json!(true);
         }
         if crate::policy::reshards(policy) {
             let restart = self.policy.pp_restart_s.unwrap_or(60.0);

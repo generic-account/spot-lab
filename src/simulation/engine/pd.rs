@@ -24,6 +24,7 @@
 //!   output, so TTFT includes the transfer, decoder queueing and compute.
 
 use super::*;
+use crate::config::HandoffBytes;
 pub use crate::kv_cache::HandoffConnector;
 use crate::kv_cache::{KvLeg, KvTransferKind, KvTransferSpec};
 
@@ -37,6 +38,8 @@ pub(crate) struct PdState {
     /// Explicit prefill → decode hand-off connector (default [`HandoffConnector::Nixl`]
     /// at every `P`; [`HandoffConnector::FirstTokenWithKv`] is opt-in).
     connector: HandoffConnector,
+    /// The local Decode path has been used, so hand-off routing checks for borrowed workers.
+    pub(super) direct_decode_started: bool,
 }
 
 impl Engine {
@@ -178,6 +181,52 @@ impl Engine {
         })
     }
 
+    /// Prefix that may be pinned on the decoder and skipped in a transfer.
+    /// NIXL recomputes its last input row, so its block still travels on a
+    /// full hit. The planner uses the same cap before either worker pins KV.
+    pub(super) fn pd_handoff_resident(
+        &self,
+        req: &Request,
+        context: u32,
+        resident: u32,
+        block_size: u32,
+    ) -> u32 {
+        let resident = resident.min(context);
+        if self.handoff_connector() == HandoffConnector::Nixl {
+            let bs = block_size.max(1);
+            let known = req.num_prompt_tokens + req.pd_base.unwrap_or(req.num_output_tokens);
+            resident.min(known.saturating_sub(1) / bs * bs)
+        } else {
+            resident
+        }
+    }
+
+    /// Full bytes and bytes after skipping the matched resident prefix,
+    /// sized per the source's configured transfer rule. Kept read-only for
+    /// late routing before the selected decoder takes the prefix hold.
+    pub(super) fn pd_handoff_bytes(
+        &self,
+        source: &Worker,
+        context: u32,
+        resident: u32,
+    ) -> (u64, u64) {
+        let sched = &source.scheduler;
+        let (full, skipped) = match sched.config().handoff_bytes {
+            HandoffBytes::Sequence => {
+                let mgr = sched.kv_cache_manager();
+                (
+                    mgr.sequence_transfer_bytes(context),
+                    mgr.content_blocks_for_tokens(resident) as u64 * mgr.bytes_per_block(),
+                )
+            }
+            HandoffBytes::Legacy => (
+                self.topology.model.kv_storage_bytes(context),
+                self.topology.model.kv_storage_bytes(resident),
+            ),
+        };
+        (full, full.saturating_sub(skipped))
+    }
+
     /// A request entering `pool`: on a NIXL prefill pool it carries its
     /// client output count for the one-token prefill call.
     pub(super) fn pd_prefill_entry(&self, pool: PoolId, req: &mut Request) {
@@ -192,6 +241,7 @@ impl Engine {
     /// NIXL delivery at the last leg: no client token; the decoder's first
     /// work recomputes the last input position (`L − 1`) and samples.
     pub(super) fn pd_land_nixl(req: &mut Request, now: f64) {
+        req.decode_fallback = false;
         let base = req.pd_base.take().unwrap_or(req.num_output_tokens);
         req.num_output_tokens = base;
         if base == 0 {

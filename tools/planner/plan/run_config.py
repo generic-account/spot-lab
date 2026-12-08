@@ -18,7 +18,7 @@ from .. import search3 as S3
 from .. import speculation as SP
 from ..ids import content_id, id_of, input_locations, input_path, split_of
 from ..layout import RoleLayout
-from .common import NARROWER_LAYOUT_POLICIES, Options, PlanError, _as_list, resolve
+from .common import NARROWER_LAYOUT_POLICIES, Options, PlanError, _as_list, resolve, router_overrides
 from .candidates import Candidate
 from .cells import Cell, refund_horizon_s
 
@@ -547,6 +547,10 @@ def engine_section(spec: dict, cand: Candidate, opts: Options) -> dict:
     il_toml = entry["variants"][var]["il_toml"] if var else entry["il_toml"]
     eng = {"model": str(resolve(opts, il_toml))}
     eng.update(copy.deepcopy(first))
+    routers = router_overrides(spec)
+    if len(roles) == 1:
+        routers.pop("decode_router", None)
+    eng.update(copy.deepcopy(routers))
     if any("spec" in e for e in per.values()):
         eng["systems"] = str(Path(opts.systems).resolve())
     if len(roles) > 1 and any(per[r] != first for r in roles[1:]):

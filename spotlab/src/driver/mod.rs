@@ -68,6 +68,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use inference_lab::kv_cache::{Endpoint as IlEndpoint, ExternalEndpoint};
+use inference_lab::request::Request;
 use inference_lab::simulation::engine::CancelOutcome;
 use inference_lab::simulation::{
     Engine, FailedRequest, FailureReason, HandoffEnd, HandoffFlow, Placement, PoolId, StepKind, StepOutcome, WorkerEvent,
@@ -77,10 +78,10 @@ use serde_json::json;
 use inference_lab::simulation::{MigrationAbortReason, MigrationEventKind};
 use spotlab_core::provider::LaunchLocation;
 use spotlab_core::{
-    AbortReason, Availability, EnvironmentProcess, EventId, FailKind, FailedInfo, InstanceId,
+    AbortReason, Availability, Ctx, EnvironmentProcess, EventId, ExecutionKey, FailKind, FailedInfo, InstanceId,
     LifecycleState, Market, MigrationId, MigrationKind, MigrationReport, OpenLoopSource, Outcome,
     Peek, PoolEvent, PoolKey, PhysicalLossKind, ProviderModel,
-    ReplicaId, ReplicaMember, ReplicaState, RequestId, Role, SessionSource, Time, Timeline, VictimModel, WindowOutcome, WorkerRef,
+    ReplicaId, ReplicaMember, ReplicaState, RequestId, Role, SessionSource, SlotOccupancy, Time, Timeline, VictimModel, WindowOutcome, WorkerRef,
 };
 use spotlab_core::RecoveryPolicy;
 use spotlab_core::{PolicyNote, RebalanceTransition};
@@ -292,6 +293,10 @@ pub struct DriverParams {
     /// Refusal probe interval (availability.md §3.4): `Some(s)` with `unavailable.params` (the
     /// policy sees `until = now + s`); `None` = the true window end (legacy forms, `"oracle"`).
     pub probe_s: Option<f64>,
+    /// Optional headroom between starting a PP prefill drain and its first noticed member kill.
+    pub pp_prefill_notice_guard_s: Option<f64>,
+    pub pp_prefill_notice_guard_only_if_all_at_risk: bool,
+    pub pp_decode_fallback: bool,
     /// Availability outputs (availability.md §5).
     pub avail_out: AvailOutputs,
 }
@@ -355,12 +360,15 @@ enum Ext {
     Timer { tag: u64, subject: Option<InstanceId> },
     /// A scheduled NIC capacity change (burst end), §8.2 step 4.
     NicCap { edges: Vec<usize>, bytes_per_s: f64 },
+    /// Drain a PP prefill execution in Phase 3 once its notice guard is reached.
+    NoticeDrain { execution: ExecutionKey, instance: InstanceId },
 }
 
 const C_KILL: u8 = 0;
 const C_STAGE: u8 = 1;
 const C_TIMER: u8 = 2;
 const C_NIC: u8 = 3;
+const C_NOTICE_DRAIN: u8 = 4;
 
 /// Per-pool window outcome indices of `Driver::window_outcomes`.
 pub(crate) const W_OPENED: u8 = 0;
@@ -908,6 +916,8 @@ impl Driver {
             // A PP entry pool submits at the start fence (Phase 8): due work there is a start.
             let due = self.buf.next_due();
             m(if self.pp_entry() { due.filter(|&d| d > self.now) } else { due });
+        } else if self.p.pp_decode_fallback && self.buf.next_due().is_some_and(|d| d > self.now) {
+            m(self.decode_fallback_pending().map(|(due, _, _, _)| due));
         }
         m(self.buf.next_timeout());
         t.map(|x| spotlab_core::max_time(x, self.now))
@@ -920,7 +930,19 @@ impl Driver {
 
     /// Buffered work a PP entry pool submits at the start fence now.
     pub(super) fn pp_entry_submit_due(&self) -> bool {
-        self.pp_entry() && self.gate_open() && self.buf.next_due().is_some_and(|d| d <= self.now)
+        self.pp_entry() && self.buf.next_due().is_some_and(|d| d <= self.now)
+            && (self.gate_open() || self.decode_fallback_pending().is_some())
+    }
+
+    /// Find capacity for the oldest buffered request, without converting it
+    /// or reading its realized output length.
+    fn decode_fallback_pending(&self) -> Option<(Time, WorkerId, u32, usize)> {
+        if !self.p.pp_decode_fallback || !self.pp_entry() {
+            return None;
+        }
+        let (&(OrdF64(due), _), &i) = self.buf.pending.first_key_value()?;
+        let (worker, max_len, slots) = self.engine.decode_fallback_capacity()?;
+        (self.buf.reqs[i].input_tokens < max_len).then_some((due, worker, max_len, slots))
     }
 
     /// Whether a role's IL pool has a worker taking new work.
@@ -1280,6 +1302,7 @@ impl Driver {
             // (write-only LReq.obs fields; `RequestId: Borrow<str>` makes the lookup free).
             let leader = it.worker_id.0;
             let entry = self.obs.entry_pool == Some(it.pool);
+            let fallback = self.p.pp_decode_fallback && self.engine.decode_pool() == Some(it.pool);
             let pd = self.obs.pd;
             self.obs.on_pass(it);
             if self.pass_sink.is_some() {
@@ -1289,13 +1312,16 @@ impl Driver {
                 self.pass_sink.as_mut().unwrap().record(it, replica)?;
             }
             for p in &it.progress {
-                let sched = p.was_prefill && entry;
-                if p.num_output == 0 && !sched {
+                if p.num_output == 0 && !(p.was_prefill && (entry || fallback)) {
                     continue;
                 }
                 if let Some(i) = self.buf.idx(&p.request_id) {
                     let r = &mut self.buf.reqs[i];
                     if r.status == Status::InEngine {
+                        let sched = p.was_prefill && (entry || (fallback && r.decode_fallback));
+                        if p.num_output == 0 && !sched {
+                            continue;
+                        }
                         if p.num_output > 0 {
                             r.instance = inst;
                         }
@@ -1662,11 +1688,28 @@ impl Driver {
         self.rt.collecting = false;
         // Phase 3: notice drains and re-routes.
         noticed.sort();
+        let guard = self.p.pp_prefill_notice_guard_s.filter(|_| {
+            !self.p.pp_prefill_notice_guard_only_if_all_at_risk
+                || !noticed.iter().any(|id| {
+                    let i = &self.insts[id];
+                    i.role == Role::Prefill && i.alive()
+                })
+                || !self.has_unaffected_prefill()
+        });
         for &id in &noticed {
-            if self.insts[&id].alive() {
-                self.rt_drain_instance(id)?;
-                self.reroute(id)?;
+            let i = &self.insts[&id];
+            if !i.alive() {
+                continue;
             }
+            if let (Role::Prefill, Some(guard)) = (i.role, guard) {
+                self.rt_schedule_prefill_notice_drain(id, guard)?;
+            } else {
+                self.rt_drain_instance(id)?;
+                self.reroute(id, None)?;
+            }
+        }
+        if self.p.pp_prefill_notice_guard_s.is_some() {
+            self.process_notice_drains(t)?;
         }
         // Phase 4: ready / join stages (+ on_ready).
         self.process_stages(t)?;
@@ -1794,8 +1837,38 @@ impl Driver {
         Ok(())
     }
 
-    /// Step 3: unstarted requests of a noticed instance go back through the buffer.
-    fn reroute(&mut self, id: InstanceId) -> Result<(), String> {
+    /// Capacity visible to the controller after the whole group of notices is registered.
+    fn has_unaffected_prefill(&mut self) -> bool {
+        let ctx = DriverCtx::new(self, None);
+        ctx.role_replicas(Role::Prefill).iter().any(|replica| {
+            replica.state == ReplicaState::Serving
+                && replica.draining_since.is_none()
+                && !replica.workers.is_empty()
+                && !replica.slots.is_empty()
+                && replica.slots.iter().all(|slot| {
+                    let SlotOccupancy::Attached(member) = slot else { return false };
+                    // The masked replica view owns liveness. A surviving member's actual
+                    // worker can already be stopped by a loss the controller has not detected.
+                    ctx.instance(member.instance).is_some_and(|instance| instance.notice_deadline.is_none())
+                })
+        })
+    }
+
+    fn process_notice_drains(&mut self, t: Time) -> Result<(), String> {
+        while let Some(key) = self.ext.keys().take_while(|k| k.0 .0 <= t)
+            .find(|k| k.1 == C_NOTICE_DRAIN).copied()
+        {
+            let Ext::NoticeDrain { execution, instance } = self.ext.remove(&key).unwrap() else {
+                unreachable!()
+            };
+            self.rt_run_prefill_notice_drain(execution, instance)?;
+        }
+        Ok(())
+    }
+
+    /// Step 3: unstarted requests of a noticed instance go back through the buffer. A
+    /// delayed notice drain can target a single execution's worker.
+    fn reroute(&mut self, id: InstanceId, only: Option<WorkerId>) -> Result<(), String> {
         let i = &self.insts[&id];
         if !i.alive() {
             return Ok(());
@@ -1804,7 +1877,7 @@ impl Driver {
         let workers = self.inst_workers(id);
         let now = self.now;
         for w in workers {
-            if self.engine.worker_state(w).is_none() {
+            if only.is_some_and(|target| target != w) || self.engine.worker_state(w).is_none() {
                 continue;
             }
             for req in self.engine.take_unstarted(pool, w)? {
@@ -2196,45 +2269,82 @@ impl Driver {
         if !self.gate_open() {
             return Ok(());
         }
-        let b_kv = self.engine_block_size();
         while let Some((&(OrdF64(due), seq), &i)) = self.buf.pending.first_key_value() {
             if due > self.now {
                 break;
             }
             self.buf.pending.remove(&(OrdF64(due), seq));
-            let r = &mut self.buf.reqs[i];
-            debug_assert_eq!(r.status, Status::Pending);
-            let mut req = match std::mem::replace(&mut r.payload, Payload::None) {
-                Payload::Release(rel) => crate::workload::blocks::to_il_request(&rel, b_kv, rel.output_tokens)?,
-                Payload::Il(q) => q,
-                Payload::None => return Err(format!("{} pending without payload", r.id)),
-            };
-            r.status = Status::InEngine;
-            r.attempts += 1;
-            req.submission_attempt = r.attempts;
-            // Run outputs v1 (write-only): a new attempt.
-            r.obs.on_submit(self.now);
-            let resubmit = r.attempts > 1;
-            if r.attempts > 1 {
-                r.recovery.push(RecoveryMark {
-                    t: self.now,
-                    kind: "resubmit",
-                    instance: None,
-                });
-            }
-            let id = r.id.clone();
-            if resubmit {
-                self.obs.actions.push(ActionRow {
-                    t: self.now,
-                    kind: "resubmit",
-                    req: Some(id.0.clone()),
-                    ..Default::default()
-                });
-            }
-            self.tr(|| format!("submit:{id}"));
+            let req = self.prepare_submission(i, None)?;
             self.engine.submit(req);
         }
         Ok(())
+    }
+
+    /// Runs at the PP start fence, after losses and activations have settled.
+    fn submit_decode_fallback(&mut self) -> Result<(), String> {
+        const MAX_BURST: usize = 8;
+        let Some((due, worker, max_len, slots)) = self.decode_fallback_pending() else {
+            return Ok(());
+        };
+        if due > self.now {
+            return Ok(());
+        }
+        let mut requests = Vec::new();
+        while requests.len() < slots.min(MAX_BURST) {
+            let Some((&key, &i)) = self.buf.pending.first_key_value() else {
+                break;
+            };
+            if key.0.0 > self.now || self.buf.reqs[i].input_tokens >= max_len {
+                break;
+            }
+            self.buf.pending.remove(&key);
+            requests.push(self.prepare_submission(i, Some(worker))?);
+        }
+        self.engine.submit_decode_fallback(worker, requests)
+    }
+
+    fn prepare_submission(&mut self, i: usize, fallback: Option<WorkerId>) -> Result<Request, String> {
+        let b_kv = self.engine_block_size();
+        let instance = fallback.and_then(|worker| self.worker_instance(worker));
+        let r = &mut self.buf.reqs[i];
+        debug_assert_eq!(r.status, Status::Pending);
+        let mut req = match std::mem::replace(&mut r.payload, Payload::None) {
+            Payload::Release(rel) => crate::workload::blocks::to_il_request(&rel, b_kv, rel.output_tokens)?,
+            Payload::Il(q) => q,
+            Payload::None => return Err(format!("{} pending without payload", r.id)),
+        };
+        r.status = Status::InEngine;
+        r.decode_fallback = fallback.is_some();
+        r.attempts += 1;
+        req.submission_attempt = r.attempts;
+        r.obs.on_submit(self.now);
+        let id = r.id.clone();
+        if r.attempts > 1 {
+            r.recovery.push(RecoveryMark {
+                t: self.now,
+                kind: "resubmit",
+                instance: None,
+            });
+            self.obs.actions.push(ActionRow {
+                t: self.now,
+                kind: "resubmit",
+                req: Some(id.0.clone()),
+                ..Default::default()
+            });
+        }
+        if let Some(worker) = fallback {
+            self.obs.actions.push(ActionRow {
+                t: self.now,
+                kind: "decode_fallback",
+                instance,
+                worker: Some(worker.0),
+                req: Some(id.0.clone()),
+                n: Some(u64::from(r.attempts)),
+                ..Default::default()
+            });
+        }
+        self.tr(|| format!("submit:{id}"));
+        Ok(req)
     }
 
     pub(crate) fn engine_block_size(&self) -> u32 {

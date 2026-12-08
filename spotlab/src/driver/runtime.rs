@@ -1434,6 +1434,7 @@ impl Driver {
             }
         }
         self.submit_pending()?;
+        self.submit_decode_fallback()?;
         // Held engine starts, one at a time while nothing else is due at now (submission can
         // enqueue same-time arrivals; they and their completions settle first).
         loop {
@@ -1536,9 +1537,55 @@ impl Driver {
             self.event("drain", Some(id), ev, json!({ "cancelled_startup": true }));
         }
         for w in self.inst_workers(id) {
-            // SPOTLAB: patch 7. Hand-offs leaving the noticed instance carry its kill
-            // time as `deadline_t` (EDF, deadline accounting).
+            // Each member tags the same PP leader. The graph retains the earliest kill
+            // time for both in-flight and future hand-offs, even before a deferred drain.
             self.engine.set_worker_deadline(w.0 as usize, deadline);
+        }
+        Ok(())
+    }
+
+    fn rt_guarded_prefill_notice(&self, key: ExecutionKey) -> Option<(WorkerId, InstanceId, Time)> {
+        if !self.rt_current(key) {
+            return None;
+        }
+        let r = self.replica(key);
+        if r.role != Role::Prefill || r.members.len() <= 1 || r.state != ReplicaState::Serving || r.draining {
+            return None;
+        }
+        let (deadline, instance) = r.members.iter().filter_map(|member| {
+            self.insts[&member.instance].noticed.map(|(_, deadline)| (OrdF64(deadline), member.instance))
+        }).min()?;
+        Some((r.worker?, instance, deadline.0))
+    }
+
+    pub(super) fn rt_schedule_prefill_notice_drain(&mut self, id: InstanceId, guard: Time) -> Result<(), String> {
+        for execution in self.rt_execs_on(id) {
+            if let Some((_, first, deadline)) = self.rt_guarded_prefill_notice(execution) {
+                if first == id {
+                    self.ext_push(
+                        self.now.max(deadline - guard), C_NOTICE_DRAIN, id.0,
+                        Ext::NoticeDrain { execution, instance: id },
+                    );
+                }
+            } else {
+                let worker = self.replica(execution).worker;
+                self.rt_drain_replica(execution)?;
+                if let Some(worker) = worker {
+                    self.reroute(id, Some(worker))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn rt_run_prefill_notice_drain(&mut self, execution: ExecutionKey, id: InstanceId) -> Result<(), String> {
+        // A new notice can move the earliest deadline, and any loss can replace this
+        // generation. Only the still-serving execution with this earliest notice drains.
+        if let Some((worker, first, _)) = self.rt_guarded_prefill_notice(execution) {
+            if first == id {
+                self.rt_policy_drain(execution)?;
+                self.reroute(id, Some(worker))?;
+            }
         }
         Ok(())
     }
@@ -1581,8 +1628,8 @@ impl Driver {
     }
 
     /// `Ctx::drain_replica`: a policy drain of a serving execution writes one `drain` row per
-    /// member instance (schemas §6.7 `instance_events`) when it starts the drain; a drain the
-    /// driver starts at a notice writes none (the `notice` row records it).
+    /// member instance (schemas §6.7 `instance_events`) when it starts the drain. An immediate
+    /// driver drain writes none because its `notice` row already records the start.
     pub(super) fn rt_policy_drain(&mut self, key: ExecutionKey) -> Result<(), String> {
         let r = self.replica(key);
         if self.rt_current(key) && r.state == ReplicaState::Serving && !r.draining && r.worker.is_some() {

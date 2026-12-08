@@ -23,6 +23,7 @@
 //! systems = "…/systems"
 //! [engine.scheduler]                # IL SchedulerConfig
 //! [engine.router]                   # optional; default kv_aware (entry) / kv_aware_decode (decode)
+//! # policy = "spotweave"            # also defaults the P/D decode router to spotweave
 //! # [engine.decode_router], kv_link_bw: P/D only (see below)
 //!
 //! [workload]
@@ -117,7 +118,8 @@
 //! per-role keys `hardware`, `kv_blocks`, `spec`, `systems` and `[engine.<role>.scheduler]`. A key
 //! given there overrides `[engine]`'s for that role; scheduler keys merge one by one into
 //! `[engine.scheduler]`. Without the subtables `[engine]` applies to every role (backward
-//! compatible). `model`, `router`, `decode_router` and `kv_link_bw` stay in `[engine]` (one model;
+//! compatible). A role's `memory` table replaces the entire common memory table.
+//! `model`, `router`, `decode_router` and `kv_link_bw` stay in `[engine]` (one model;
 //! KV hand-off bytes follow IL's P/D path). Both roles must end with the same KV block size (one
 //! memory graph). A role that changes `hardware` should also set its own `spec` (a spec is
 //! inherited like any other key). Either every role has `spec` + `systems` or none (roofline).
@@ -350,6 +352,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use inference_lab::kv_cache::{FlowClass, SharingMode, SharingPolicy};
+use inference_lab::config::{MemoryConfig, MemoryPolicies, RouterConfig};
 use serde::Deserialize;
 use spotlab_core::env::{LaunchParams, RegimeChainMode, ShapeOverrides};
 use spotlab_core::{PoolEvent, Role};
@@ -615,10 +618,9 @@ fn d_mode() -> String {
     "failure_free".into()
 }
 
-/// IL-specific pins (the fields `spotlab-run --mode ff` reads). `hardware`, `kv_blocks`, `spec`,
-/// `systems` and `scheduler` may be overridden per P/D role by `[engine.prefill]` /
-/// `[engine.decode]` (see [`EngineConfig::for_role`]); the effective per-role values are a
-/// [`RoleEngine`].
+/// IL-specific engine configuration. `hardware`, `kv_blocks`, `spec`, `systems`, `scheduler`
+/// and `memory` may be overridden by `[engine.prefill]` / `[engine.decode]`.
+/// [`EngineConfig::for_role`] resolves these settings into a [`RoleEngine`].
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
@@ -641,12 +643,16 @@ pub struct EngineConfig {
     /// IL `SchedulerConfig` keys (parsed per role after merging `[engine.<role>.scheduler]`).
     #[serde(default)]
     pub scheduler: Option<toml::Table>,
+    /// Selects the configured hardware's KV tiers and cache movement policies.
+    #[serde(default)]
+    pub memory: Option<MemoryConfig>,
     /// Entry-pool router; default `kv_aware` (arch §8.3).
     #[serde(default)]
-    pub router: Option<inference_lab::config::RouterConfig>,
-    /// Decode-pool router (P/D); default `kv_aware_decode`.
+    pub router: Option<RouterConfig>,
+    /// Decode-pool router (P/D). Defaults to `spotweave` for a SpotWeave entry and
+    /// to `kv_aware_decode` for other entry policies.
     #[serde(default)]
-    pub decode_router: Option<inference_lab::config::RouterConfig>,
+    pub decode_router: Option<RouterConfig>,
     /// P/D: capacity of the network core between pools, bytes/s.
     #[serde(default)]
     pub kv_link_bw: Option<f64>,
@@ -679,6 +685,9 @@ pub struct EnginePins {
     pub systems: Option<PathBuf>,
     #[serde(default)]
     pub scheduler: Option<toml::Table>,
+    /// Replaces `[engine.memory]` for this role, including with an empty table.
+    #[serde(default)]
+    pub memory: Option<MemoryConfig>,
 }
 
 /// The effective engine of one role.
@@ -690,21 +699,40 @@ pub struct RoleEngine {
     pub spec: Option<PathBuf>,
     pub systems: Option<PathBuf>,
     pub scheduler: inference_lab::config::SchedulerConfig,
+    pub memory: MemoryConfig,
 }
 
 impl RoleEngine {
     pub(super) fn hardware_is_file(&self) -> bool {
         self.hardware_ref.is_some() || self.hardware.ends_with(".toml")
     }
+
+    pub(super) fn memory_metadata(&self) -> Result<Option<serde_json::Value>, String> {
+        let policies = self.memory.policies();
+        if self.memory.is_empty()
+            && self.memory.capacity.is_empty()
+            && policies == MemoryPolicies::default()
+        {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::json!({
+            "tiers": self.memory.tiers,
+            "capacity": identity::typed(&self.memory.capacity, "engine.memory.capacity")?,
+            "policies": identity::typed(policies, "engine.memory.policies")?,
+        })))
+    }
 }
 
 impl EngineConfig {
-    pub(crate) fn entry_router(&self) -> inference_lab::config::RouterConfig {
-        self.router.clone().unwrap_or(inference_lab::config::RouterConfig::KvAware { load_weight: 1.0 })
+    pub(crate) fn entry_router(&self) -> RouterConfig {
+        self.router.clone().unwrap_or(RouterConfig::KvAware { load_weight: 1.0 })
     }
 
-    pub(crate) fn decode_router(&self) -> inference_lab::config::RouterConfig {
-        self.decode_router.clone().unwrap_or(inference_lab::config::RouterConfig::KvAwareDecode { load_weight: 1.0 })
+    pub(crate) fn decode_router(&self) -> RouterConfig {
+        self.decode_router.clone().unwrap_or_else(|| match &self.router {
+            Some(RouterConfig::SpotWeave {}) => RouterConfig::SpotWeave {},
+            _ => RouterConfig::KvAwareDecode { load_weight: 1.0 },
+        })
     }
 
     /// Effective P/D hand-off connector (`Nixl` default at every `P`;
@@ -713,9 +741,8 @@ impl EngineConfig {
         self.handoff_connector.unwrap_or_default()
     }
 
-    /// The effective engine of `role`: `[engine.<role>]` keys over `[engine]` keys (scheduler
-    /// keys merged one by one). `[engine.prefill]` / `[engine.decode]` with an aggregated role
-    /// are an error.
+    /// The effective engine of `role`. Role keys override common keys and scheduler keys merge
+    /// one by one. P/D role tables require a P/D candidate.
     pub fn for_role(&self, role: Role) -> Result<RoleEngine, String> {
         let pins = match role {
             Role::Aggregated => {
@@ -756,6 +783,12 @@ impl EngineConfig {
             spec: pins.spec.clone().or_else(|| self.spec.clone()),
             systems: pins.systems.clone().or_else(|| self.systems.clone()),
             scheduler,
+            memory: pins
+                .memory
+                .as_ref()
+                .or(self.memory.as_ref())
+                .cloned()
+                .unwrap_or_default(),
         })
     }
 }
@@ -1812,6 +1845,15 @@ pub struct PolicySection {
     pub pp_restart_s: Option<f64>,
     #[serde(default)]
     pub pp_reload: Option<super::PpReload>,
+    /// For PP prefill with notice replacement, start draining this many seconds before kill.
+    #[serde(default)]
+    pub pp_prefill_notice_guard_s: Option<f64>,
+    /// Only use the notice guard while no unaffected Prefill replica is serving.
+    #[serde(default)]
+    pub pp_prefill_notice_guard_only_if_all_at_risk: bool,
+    /// During a complete PP Prefill outage, allow a burst on an idle Decode replica.
+    #[serde(default)]
+    pub pp_decode_fallback: bool,
     #[serde(default)]
     pub pp_local_reload_gbps: Option<f64>,
     /// `pp_shrink_restart` (pp.md §6.5): seconds after an outage is first evaluated before a
@@ -2066,6 +2108,54 @@ impl RunConfig {
         role.multi_instance.as_deref().or(self.candidate.multi_instance.as_deref()) == Some("pp")
     }
 
+    pub(super) fn pp_prefill_notice_guard_s(&self) -> Result<Option<f64>, String> {
+        let Some(guard) = self.policy.pp_prefill_notice_guard_s else {
+            if self.policy.pp_prefill_notice_guard_only_if_all_at_risk {
+                return Err("[policy] pp_prefill_notice_guard_only_if_all_at_risk requires pp_prefill_notice_guard_s".into());
+            }
+            return Ok(None);
+        };
+        if !guard.is_finite() || guard <= 0.0 {
+            return Err("[policy] pp_prefill_notice_guard_s must be finite and positive".into());
+        }
+        if self.policy_name()? != "vllm_restart"
+            || self.candidate.replace_at.as_deref() != Some("notice")
+            || !self.candidate.roles()?.iter().any(|(role, config)| {
+                *role == Role::Prefill && self.role_uses_pp(config) && config.pp > 1
+            })
+        {
+            return Err(
+                "[policy] pp_prefill_notice_guard_s requires vllm_restart, replace_at = \"notice\", \
+                 and a P/D prefill role with PP width > 1"
+                    .into(),
+            );
+        }
+        Ok(Some(guard))
+    }
+
+    pub(super) fn pp_decode_fallback(&self) -> Result<bool, String> {
+        if !self.policy.pp_decode_fallback {
+            return Ok(false);
+        }
+        let roles = self.candidate.roles()?;
+        if self.policy_name()? != "vllm_restart"
+            || self.engine.handoff_connector() != inference_lab::kv_cache::HandoffConnector::Nixl
+            || !roles.iter().any(|(role, config)| {
+                *role == Role::Prefill && self.role_uses_pp(config) && config.pp > 1
+            })
+            || !roles.iter().any(|(role, config)| {
+                *role == Role::Decode && config.pp == 1 && !config.dp_attention
+            })
+        {
+            return Err(
+                "[policy] pp_decode_fallback requires vllm_restart with NIXL, PP Prefill, \
+                 and PP1 Decode without DP attention"
+                    .into(),
+            );
+        }
+        Ok(true)
+    }
+
     /// SPOTLAB: PP package 4 (pp.md §6.7). P/D with a configured PP role is supported for a PP
     /// prefill of width > 1 handing off to a non-PP decode role over NIXL (vLLM 0.32: each
     /// prefill stage sends its own layers to the decoder): the hand-off must cross the NICs
@@ -2244,6 +2334,19 @@ impl RunConfig {
             .iter()
             .map(|(role, _)| Ok((*role, self.engine.for_role(*role)?)))
             .collect::<Result<BTreeMap<_, _>, String>>()?;
+        // IL's memory graph shares these movement policies among tiered pools.
+        if let (Some(p), Some(d)) = (engines.get(&Role::Prefill), engines.get(&Role::Decode)) {
+            if !p.memory.is_empty() && !d.memory.is_empty() {
+                let (p, d) = (p.memory.policies(), d.memory.policies());
+                if (p.backup, p.hit_refresh, p.promote_fill)
+                    != (d.backup, d.hit_refresh, d.promote_fill)
+                {
+                    return Err(
+                        "[engine] tiered P/D roles require the same backup, hit_refresh and promote_fill policies".into()
+                    );
+                }
+            }
+        }
         let mut has_pp = false;
         for &(role, r) in &roles {
             for value in [self.candidate.multi_instance.as_deref(), r.multi_instance.as_deref()].into_iter().flatten() {
@@ -2253,6 +2356,9 @@ impl RunConfig {
             }
             let pp = self.role_uses_pp(r);
             has_pp |= pp;
+            if pp && !engines[&role].memory.is_empty() {
+                return Err(format!("role {role}: configured PP requires HBM-only KV"));
+            }
             if pp && engines[&role].scheduler.overlap_schedule {
                 return Err(format!(
                     "role {role}: overlap_schedule = true is not supported for configured PP roles"
@@ -2314,6 +2420,8 @@ impl RunConfig {
         self.require_pp_connector(&roles)?;
         let pp_policy = &self.policy;
         pp_policy.resolved_detect_s()?;
+        self.pp_prefill_notice_guard_s()?;
+        self.pp_decode_fallback()?;
         if !has_pp && (pp_policy.pp_restart_s.is_some()
             || pp_policy.pp_reload.is_some() || pp_policy.pp_local_reload_gbps.is_some())
         {
