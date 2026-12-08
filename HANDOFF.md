@@ -27,9 +27,7 @@ SpotLab is a CPU-only, trace-driven simulator. It answers: *what does it really 
 - **Final gate passed on `3e79f7d`** (fin-recov): Rust and Python suites green, and AISim consistency unchanged across the 52 validation cases. The last simulator merge, fin-recov2 (`1e1c6ea`, review fixes), then passed its suite (Rust 1197, pytest 1095) with no golden moved and the PP1 guard matching.
 - **Performance round 1 is complete:** R1-0, R1-1, R1-3, R1-K and R1-2 merged, per-item quick-gate measurements, each vs its own base (ff_q / lh_q Ir): R1-0 −5.8/−5.2%, R1-1 −12.5/−15.0%, R1-3 −5.9/−1.2%, R1-K −16.8/−24.0%, R1-2 −7.4/−11.1%; the combined effect was not measured (the survey's §3.3 estimate is ~1.7–2x for f1f2-style runs). A Codex review found no output change. The owner ended performance work: there is no round 2.
 - **No sweep has been run on the current engine.** Sweeps and figures are next (§3).
-- **Known minor risks** (accepted, not fixed):
-  - Under `detect_s` > 0, a replica that stops inside the detection window can show its new execution's seat vacant before detection (arch.md §8.9, "Hidden kills of staged seats").
-  - The zone grouping of the `replicas_standby` gauge has no multi-zone fixture (runs are single-zone today).
+- **Known minor risk** (accepted, not fixed): the zone grouping of the `replicas_standby` gauge has no multi-zone fixture (runs are single-zone today).
 
 | Layer | State |
 |---|---|

@@ -1031,6 +1031,8 @@ impl Driver {
         }
         let entry = &mut self.replica_mut(key.execution).slots[key.slot];
         entry.occupant = Some(instance);
+        // The slot's new occupant replaces a seat a hidden kill vacated (its mask ends).
+        self.loss.unmask_seat(key.execution.replica, key.slot);
     }
 
     /// Drops `instance`'s reservations matching `f`.

@@ -3866,6 +3866,68 @@ fn hidden_kill_of_a_staged_seat_stays_hidden() {
     assert!(!slots.contains(&SlotOccupancy::PendingLaunch(InstanceId(2))), "{seen:?}");
 }
 
+/// The mask outlives the execution: as above, instance 2 (replica 0's staged replacement) is
+/// killed with zero lead at 7 (detect_s = 5), but the policy drains replica 0 at 8, so it stops
+/// before detection. At 10 its new (stopped) execution still shows the seat pending on instance
+/// 2, and `instance_replicas(2)` still lists it; after detection at 12 neither, and the loss
+/// names the stopped replica's current execution as the repair target.
+#[test]
+fn hidden_staged_seat_stays_masked_after_the_replica_stops() {
+    use crate::policy::repair::{member_request, single_plan};
+    use spotlab_core::{SlotOccupancy, SlotTarget};
+    type Seen = Vec<(u64, u64, Vec<SlotOccupancy>, Vec<usize>)>;
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let lost: Arc<Mutex<Vec<(Option<ExecutionKey>, Option<ExecutionKey>, f64)>>> = Arc::default();
+    let (s2, l2) = (seen.clone(), lost.clone());
+    let policy = Script::new("stage_od_then_drain")
+        .on_notice(|c, key, _, _| {
+            if let Some(k) = key.filter(|k| k.replica.0 == 0) {
+                let v = c.replica(k.replica).unwrap();
+                let launch = spotlab_core::LaunchRequest { market: Market::OnDemand, ..member_request(&v) };
+                c.reconfigure(single_plan(&v, vec![SlotTarget::Launch(launch)])).unwrap();
+                c.set_timer(10.0, 2);
+                c.set_timer(13.0, 3);
+            }
+        })
+        .on_timer(move |c, tag| {
+            let v = c.replica(ReplicaId(0)).unwrap();
+            let on2 = c.instance_replicas(InstanceId(2)).into_iter().map(|k| k.replica.0).collect();
+            s2.lock().unwrap().push((tag, v.key.generation, v.slots, on2));
+        })
+        .on_lost(move |_, l| {
+            l2.lock().unwrap().push((l.failed_execution, l.expected_repair, l.detect_at));
+        })
+        .boxed();
+    let mut f = flow_fx(
+        vec![active(Market::Spot), active(Market::Spot)],
+        vec![ev(1, 1.0, spot_pool(), 1.0), ev(2, 7.0, od_pool(), 1.0)],
+    );
+    f.notice = Some(Arc::new(LeadByEvent));
+    f.detect_s = 5.0;
+    f.reqs = (0..8).map(|_| (0.0, 64, 3600)).collect();
+    f.max_num_seqs = 8;
+    f.t_end = 60.0;
+    let d = driver(f, policy).run().unwrap().driver;
+    assert!(d.insts[&InstanceId(2)].end.is_some_and(|(t, _)| close(t, 7.0)), "{:?}", d.insts[&InstanceId(2)].end);
+    let stop = d.rt.events.iter().find(|e| e.key.replica.0 == 0 && e.transition == "drained").unwrap().time;
+    assert!(stop > 7.0 && stop < 10.0, "drained at {stop}: {:?}", d.rt.events);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    let (_, gen, slots, on2) = &seen[0];
+    assert!(*gen > 0, "the replica has stopped: {seen:?}");
+    assert_eq!(slots, &vec![SlotOccupancy::PendingLaunch(InstanceId(2))], "{seen:?}");
+    assert_eq!(on2, &vec![0], "{seen:?}");
+    let (_, _, slots, on2) = &seen[1];
+    assert!(on2.is_empty(), "{seen:?}");
+    assert!(!slots.contains(&SlotOccupancy::PendingLaunch(InstanceId(2))), "{seen:?}");
+    let lost = lost.lock().unwrap().clone();
+    let current = d.rt.replicas[0].key();
+    assert!(
+        lost.iter().any(|&(failed, repair, at)| failed.is_none() && repair == Some(current) && close(at, 12.0)),
+        "{lost:?} current {current:?}"
+    );
+}
+
 /// `replicas_standby` leaves out a noticed standby: the spot standby noticed at 100 (killed at
 /// 160) counts until the notice only.
 #[test]

@@ -90,7 +90,8 @@ pub struct HiddenReplicaSnapshot {
 
 /// A seat a hidden kill vacated without ending its execution (a staged replacement of a
 /// serving replica, or a stopped replica's reserved member): `ControllerView` keeps showing it
-/// as `PendingLaunch(instance)` until `detect_at`, while the execution is unchanged.
+/// as `PendingLaunch(instance)` until `detect_at`, in `key` and the replica's later executions
+/// (until the slot is reserved anew).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HiddenSeat {
     pub cause: CauseId,
@@ -414,6 +415,16 @@ impl LossPipeline {
     /// Masks a seat vacated by `seat.cause` until its detection.
     pub fn mask_seat(&mut self, seat: HiddenSeat) {
         push_sorted(self.hidden_seats.entry(seat.key.replica).or_default(), seat, |s| s.cause);
+    }
+
+    /// Drops the masks of `replica`'s seat `slot` (a plan reserved it anew).
+    pub fn unmask_seat(&mut self, replica: ReplicaId, slot: usize) {
+        if let Some(v) = self.hidden_seats.get_mut(&replica) {
+            v.retain(|s| s.slot != slot);
+            if v.is_empty() {
+                self.hidden_seats.remove(&replica);
+            }
+        }
     }
 
     /// Masks a role-epoch advance by `cause`: `prev` is the epoch before the advance.

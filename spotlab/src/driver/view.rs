@@ -95,13 +95,18 @@ impl<'a> ControllerView<'a> {
     }
 
     /// `replica(id)` / `instance_replicas`: the real view, or the pre-loss snapshot. Seats a
-    /// hidden kill vacated still show their instance pending while the execution is unchanged
-    /// (unless a later plan put another instance there).
+    /// hidden kill vacated still show their instance pending until detection, in the execution
+    /// it vacated and in the replica's later ones (a replica that stops inside the detection
+    /// window), unless the replica has retired or a later plan put another instance there (the
+    /// driver drops the mask when it reserves the slot anew).
     pub fn replica_view(&self, real: ReplicaView) -> ReplicaView {
         let Some(s) = self.replica_mask(real.key.replica) else {
             let mut real = real;
+            if real.state == ReplicaState::Retired {
+                return real;
+            }
             for seat in self.loss.hidden_seats.get(&real.key.replica).into_iter().flatten() {
-                if seat.key != real.key {
+                if seat.key.generation > real.key.generation {
                     continue;
                 }
                 if let Some(o) = real.slots.get_mut(seat.slot) {
