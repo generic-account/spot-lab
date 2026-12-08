@@ -1,7 +1,22 @@
 # Load frontier for Llama-3.1-405B BF16 on the Mooncake workload (docs/design/frontier.md).
-# The weights (~810 GB) do not fit on one 8 x H100 or 8 x L40S node, so this frontier compares
-# single-node H200 (p5en TP8) against multi-node pipeline parallelism (docs/design/pp-big-models.md,
-# arch §8.8): one stage per instance, TP = the instance's GPUs. Absolute costs are vLLM 0.32-class.
+# The weights (~810 GB) fit on one 8 x H200 node (p5en) but need multi-node pipeline parallelism
+# on H100, L40S and RTX PRO 6000 (docs/design/pp-big-models.md, arch §8.8): one stage per
+# instance, TP = the instance's GPUs. Every feasible shape is searched (pp = 1..8 on the F1/F2
+# type set: 34 shapes). Absolute costs are vLLM 0.32-class.
+#
+# Caveats (adversarial review, Dec 8):
+# - PP coordinated init and pp_spotserve setup use pp_restart_s = 60 s (run default) and the
+#   single-node p5en uses lifecycle init_s = 60 s (experiments/defaults.toml has no 405B entry).
+#   Both are uncalibrated 70B-class values, a lower bound for 405B; keep them equal if changed.
+# - pp_reload = "local_survivors" (run default) without pp_local_reload_gbps reloads survivors
+#   from the weight source, i.e. like remote_all; do not describe it as a local-checkpoint reload.
+# - providers/aws.toml has no RDMA protocol cap for g6e/g7e, so pp_spotserve peer copies on them
+#   run IP-capped (40 Gbps per instance outside a placement group) while p5 copies use RDMA.
+#
+# Run on GCE burst (docs/burst.md), from one stamp:
+#   T="--timing-dir data/timing/specs --systems data/vendor/aisim_data_cache/systems/local-1532e7b8a25266a9-7874681bc00f --no-refstats"
+#   burst run --backend gce --wait -- bash tools/burst/task.sh plan experiments/frontier_llama405b_bf16.toml --stage frontier $T
+#   then `task.sh run PLAN --only failure_free` and `--only failure`, sharded, with --outputs standard.
 schema = "experiment.v3"
 name = "frontier-llama405b-bf16"
 model = "llama-3.1-405b"
@@ -29,9 +44,14 @@ form = "request"
 composition = { op = "splice", copies = "auto", random_offset = true, ns_mode = "per_copy" }
 
 [frontier]
-arrival_rate_multipliers = [0.125, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0]
+# The shared 8-point grid (0.125 .. 4.0) plus four lower points. A pilot (Dec 8) found every
+# 405B fleet saturated on the shared grid: SLO attainment 0 at loads 1 and 4, and one H200
+# replica serves ~9% of load 1.0 (prefill-bound on ~12k-token prompts). The lower points
+# reach the unsaturated part of the curve; the shared points are kept for cross-model plots.
+arrival_rate_multipliers = [0.0078125, 0.015625, 0.03125, 0.0625,
+                            0.125, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0]
 hazards = [2.3, 9.8, 19]              # per-AZ trace-fitted rates per instance-day (data/env/README.md), plus the failure-free arm
-sec_per_sim_hour = 15                 # planning placeholder; replaced by the pilot measurement
+sec_per_sim_hour = 4                  # pilot (GCE c3-standard-8): 2-33 s per 3 h run, by load
 
 [windows]
 t_warm_s = 3600                       # = AWS refund horizon (arch §6.2 minimum)
@@ -60,31 +80,33 @@ concurrency = ["vllm_default"]
 ff_rebill = true                      # one failure-free run per serving group, re-billed
 shape_screen = { enabled = false }    # §3.6 DEFERRED: every feasible shape is searched
 # Every recovery policy at the headline hazard (9.8); vllm_restart alone at 2.3 and 19.
-policy_scope = { fix_policies = ["vllm_restart"], except = "headline" }
+# (The label carries replace_at: "vllm_restart" alone would match nothing and drop those arms.)
+policy_scope = { fix_policies = ["vllm_restart@notice"], except = "headline" }
 # PP restart parameters are left at the run defaults (pp_detect_s = 0, pp_restart_s = 60,
 # pp_reload = "local_survivors"; pp.md §9), the values pp_llama70b_v1 lists explicitly. Listing
 # them would make the single-node p5en candidates infeasible (policy:pp_params_without_pp_role).
 
 [search.aggregated]
-# Static, pre-declared reduction (as experiments/pp_big): per 8-GPU type, only the smallest PP
-# depth that holds the weights. A shapes pass over pp = 1..8 on the full F1/F2 type set finds 34
-# feasible shapes (every deeper PP, plus PP6-8 on 4-GPU g6e.12/24xlarge); the deeper ones are
-# left out for run budget, not on any run outcome. g7e.12/24xlarge have no usable coverage.
-instance_types = ["p5en.48xlarge", "p5.48xlarge", "g6e.48xlarge", "g7e.48xlarge"]
+instance_types = ["p5.48xlarge", "p5en.48xlarge", "g6e.12xlarge", "g6e.24xlarge", "g6e.48xlarge",
+                  "g7e.12xlarge", "g7e.24xlarge", "g7e.48xlarge"]
 ep = [1]
-pp = { default = [2], "p5en.48xlarge" = [1], "g6e.48xlarge" = [3] }
+pp = [1, 2, 3, 4, 5, 6, 7, 8]         # infeasible depths (weights do not fit, no coverage) drop out
 replicas = [1, 2, 4]
 spot_fraction = [0.0, 1.0]
 standby = [0]
-# vllm_restart: the vLLM 0.32-class baseline (restart the whole replica), every shape.
-# pp_spotserve: SpotServe-style role-wide re-shard (research-labelled), PP shapes only.
-# pp_shrink_restart is left out: no narrower P' holds the 405B weights on any shape here
-# (pp_shrink_widths is empty), and without a feasible P' it behaves exactly as vllm_restart
-# (schemas.md), so its runs would duplicate vllm_restart's.
-policy = ["vllm_restart", "pp_spotserve"]
+# vllm_restart: the vLLM 0.32-class baseline (restart the whole replica); on the non-PP p5en it
+#   is drain. pp_shrink_restart: restart smaller on survivors (a stock-vLLM mechanism), where a
+#   narrower P' holds the weights; otherwise identical to vllm_restart. pp_spotserve:
+#   SpotServe-style role-wide re-shard (research-labelled), PP shapes only.
+policy = ["vllm_restart", "pp_shrink_restart", "pp_spotserve"]
+replace_at = ["notice"]               # as frontier_llama70b_bf16 (drain@notice): boot the replacement at the notice
 
-[search.aggregated.tp]
-default = [8]                         # one stage per instance, TP = the instance's 8 GPUs
+[search.aggregated.tp]                # one stage per instance: TP = the instance's GPUs
+default = [8]
+"g6e.12xlarge" = [4]
+"g6e.24xlarge" = [4]
+"g7e.12xlarge" = [2]
+"g7e.24xlarge" = [4]
 
 [lifecycle]
 pending_s = ["default"]
@@ -107,7 +129,7 @@ discount = [0.6]
 
 [runs]
 seed_base = 20261201
-n_selection = 1
+n_selection = 3                       # 3 seeds everywhere: with one, in-window losses hinge on which pool's regime is turbulent
 n_heldout = 0
 
 [robustness]
