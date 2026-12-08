@@ -1463,6 +1463,7 @@ def chart_replay(ctx: Ctx, C: pd.DataFrame, fitted: Optional[pd.DataFrame], slo:
 
 
 # ------------------------------------------------------------------------------ shapes vs speed (13-16)
+CHART_NOTES: dict = {}  # chart number (str) -> extra footnote line (--note 15="...")
 SHAPE_YCOL = ["usd_per_mtok_norefund"]  # charts 13-16 rank by this ($/Mtok, refund off; --refund-on: usd_per_mtok)
 REPLICA_UNIT = ["auto"]  # chart 14: "gpus" (TP × PP), "nodes" (PP × instances per stage), "auto"
 POLICY_LABELS = {"overprovision_fallback": "SpotHedge-style (single zone)"}
@@ -1642,6 +1643,8 @@ def chart_shape_strip(ctx: Ctx, W: pd.DataFrame, ycol: str) -> dict:
     foot = ("; ".join(notes)
             + ". Same shape = same instance type(s), parallelism and replica count (load may differ)."
             + (" * = mixed spot/on-demand fleet." if mixed else ""))
+    if CHART_NOTES.get("13"):
+        foot += " Note: " + CHART_NOTES["13"]
     fh = _footer(fig, foot, 160)
     ctx.title(fig, "Winning shape at each per-user speed budget",
               f"cheapest config meeting {ctx.slo} TTFT + the TPOT budget at q ≥ {ctx.q_min:g}, by "
@@ -1910,6 +1913,8 @@ def chart_naive_regret(ctx: Ctx, T: pd.DataFrame, ycol: str) -> dict:
             f"It misses the SLO at {miss}." + (f" Where it misses, meeting the SLO costs a median {cost} more than "
                                               "it predicted." if arms else "")
             + (f" No spot config meets {'/'.join(str(x) for x in inf)} of those budgets (×)." if any(inf) else ""))
+    if CHART_NOTES.get("15"):
+        foot += " Note: " + CHART_NOTES["15"]
     fh = _footer(fig, foot, 175)
     ctx.title(fig, "Cost of ignoring evictions: what a failure-free simulator would pick",
               f"{ctx.slo} TTFT + TPOT budget at q ≥ {ctx.q_min:g}; same candidate and load in each eviction arm")
@@ -2275,8 +2280,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--replica-unit", choices=("auto", "gpus", "nodes"), default="auto",
                     help="chart 14 replica size: GPUs (TP × PP) or nodes (PP stages); auto = nodes if most "
                          "winners use PP")
+    ap.add_argument("--note", action="append", default=[], metavar="CHART=TEXT",
+                    help="extra footnote on chart 13 or 15 (e.g. 15='...')")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
+    CHART_NOTES.clear()
+    for kv in a.note:
+        k, _, v = kv.partition("=")
+        CHART_NOTES[k.strip()] = v.strip()
     SHAPE_YCOL[0] = "usd_per_mtok" if a.refund_on else "usd_per_mtok_norefund"
     REPLICA_UNIT[0] = a.replica_unit
     if a.shape_charts_only:
