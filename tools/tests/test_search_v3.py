@@ -301,6 +301,19 @@ def test_variant_registry_and_il_tomls():
     assert f.derived["kv_tokens_per_replica"] > 3 * b.derived["kv_tokens_per_replica"]
 
 
+def test_llama8b_bf16_variant_is_wired():
+    entry = REG["models"]["llama-3.1-8b"]
+    v = S3.load_variants(entry, lambda p: ROOT / p)
+    assert set(v) == {"bf16"} and entry["default_variant"] == "bf16"
+    assert (v["bf16"].coverage_label, v["bf16"].coverage_precision, v["bf16"].kv_dtype) == \
+        ("llama3.1-8b", "checkpoint", "bf16")
+    assert v["bf16"].model.weight_bytes == 8030000000 * 2 and v["bf16"].model.max_seq_len == 131072
+    assert v["bf16"].model.kv_bytes(1) == 131_072
+    # The default variant stays out of candidate ids (PP and v2 specs keep their keys).
+    assert S3.candidate_extra("bf16", "", entry) == {}
+    assert S3.variant_names({"model": "llama-3.1-8b", "search": {"variant": ["bf16"]}}, entry) == ["bf16"]
+
+
 def test_coverage_key_includes_version_and_block_size():
     def t(ver, bs, usable=True, kv=100):
         return C.CovTuple("m", "h100_sxm", "vllm", ver, "checkpoint", 4, 1, bs, usable, None, True, True, 80.0, 30.0,

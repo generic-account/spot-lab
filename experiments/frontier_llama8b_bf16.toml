@@ -1,0 +1,116 @@
+# Load frontier for Llama-3.1-8B BF16 on the Mooncake conversation trace: the small-model
+# comparison to experiments/frontier_llama70b_bf16.toml (same workload, windows, SLOs, eviction
+# arms and engine defaults). Aggregated serving only. See docs/design/frontier.md for commands.
+#
+# Context: the model file caps context at 131072 (native 128k), so the c131072 trace is used
+# unfiltered, exactly as for 70B. KV is 128 KiB/token (32 layers x 8 kv heads x 128 x 2 x 2 B),
+# so even one L40S (TP1, 44 GiB, ~16 GB weights) holds a full 128k sequence; no extra length
+# filter is applied. The planner's full-sequence fit check still rejects any shape that cannot.
+#
+# Timing: AISim SILICON specs for every (GPU, TP) tuple below are in coverage.json (vLLM 0.32.0,
+# kv_block_size 16); compiled with tools/aisim_probe/compile_spec.py and listed in
+# tools/burst/inputs.txt.
+schema = "experiment.v3"
+name = "frontier-llama8b-bf16"
+model = "llama-3.1-8b"
+provider = "providers/aws.toml"
+defaults = "experiments/defaults.toml"
+
+[timing]
+backend = "vllm"
+backend_version = "0.32.0"
+precision = "bf16"
+database_mode = "SILICON"
+nextn = 0
+# max_num_seqs / max_batched_tokens absent = "vllm_default" per GPU tier (search-v3 §3.1).
+# chunk_size absent = vLLM V1 default (chunk = token budget, long_prefill_token_threshold 0).
+kv_block_size = 16
+kv_blocks = 0
+mixed_prefill = true
+prefix_caching = true
+silicon_frac_min = 0.0
+
+[workload]
+file = "data/workloads/mooncake-conversation.c131072.jsonl"
+form = "request"
+composition = { op = "splice", copies = "auto", random_offset = true, ns_mode = "per_copy" }
+
+[frontier]
+arrival_rate_multipliers = [0.125, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0]
+hazards = [2.3, 9.8, 19]               # per-AZ trace-fitted rates (data/env/README.md), plus the failure-free arm
+sec_per_sim_hour = 15                  # planning estimate; replaced by the pilot measurement in the report
+
+[windows]
+t_warm_s = 3600
+t_end_s = 10800
+t_sess_max_s = 3600
+
+# Same pre-declared SLOs as the 70B frontier (data/runs/first-eviction/report.md).
+[[slo]]
+name = "interactive"
+ttft = { a_s = 2.0, b_s_per_input_token = 1.5e-4 }
+tpot_max_s = 0.1
+
+[[slo]]
+name = "relaxed"
+ttft = { a_s = 10.0, b_s_per_input_token = 3e-4 }
+tpot_max_s = 0.2
+
+[timeouts]
+t_abandon_s = 600
+q_min = 0.95
+
+[search]
+multi_instance = "none"
+_drop_opf_without_standby = true
+variant = ["bf16"]
+concurrency = ["vllm_default"]
+ff_rebill = true
+shape_screen = { enabled = false }    # every feasible shape is searched
+
+[search.aggregated]
+# Cheap single-GPU L40S (g6e) and RTX PRO 6000 (g7e) sizes, the multi-GPU PCIe boxes, and H100/H200.
+instance_types = ["g6e.xlarge", "g6e.2xlarge", "g6e.4xlarge", "g6e.12xlarge", "g6e.48xlarge",
+                  "g7e.2xlarge", "g7e.4xlarge", "g7e.12xlarge", "g7e.48xlarge",
+                  "p5.48xlarge", "p5en.48xlarge"]
+ep = [1]
+pp = [1]
+replicas = [1, 2, 4, 8]                # feasibility enforces multiples of the per-instance packing
+spot_fraction = [0.0, 0.5, 1.0]
+standby = [0]
+policy = ["drain"]
+replace_at = ["notice"]
+
+[search.aggregated.tp]                # divisors of each type's GPU count
+default = [1, 2, 4, 8]
+"g6e.xlarge" = [1]
+"g6e.2xlarge" = [1]
+"g6e.4xlarge" = [1]
+"g6e.12xlarge" = [1, 2, 4]
+"g7e.2xlarge" = [1]
+"g7e.4xlarge" = [1]
+"g7e.12xlarge" = [1, 2]
+
+[lifecycle]
+pending_s = ["default"]
+boot_s = ["default"]
+init_s = ["warm"]
+promotion_latency_s = ["default"]
+standby_weights_resident = [true]
+
+[network]
+weight_source_per_client_gbps = ["per_instance"]
+weight_source_aggregate_gbps = ["inf"]
+deser_gbps = ["default"]
+
+[environment]
+process = { name = "regime_compound_k2", fit = "data/env/fit_pooled.json" }   # pooled shape
+victim = "fraction"
+availability = "windowed"
+notice = { lead_s = 120, p_zero = 0.0 }
+discount = [0.6]
+
+[runs]
+seed_base = 20261208
+n_selection = 1
+n_heldout = 0

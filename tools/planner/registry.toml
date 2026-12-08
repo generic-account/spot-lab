@@ -30,6 +30,18 @@ arch = "LLAMA"
 eagle3_draft = "yuhuili/EAGLE3-LLaMA3.1-Instruct-8B"
 eagle3_draft_config = "data/vendor/eagle3/llama3.1-8b-eagle3.config.json"
 pp = { vocab_size = 128256, tie_word_embeddings = false, embedding_precision = "bf16" }   # HF config: vocab 128256, untied
+default_variant = "bf16"
+
+# BF16 engine variant for experiment.v3 [search].variant (frontier_llama8b_bf16.toml). The default
+# variant is omitted from candidate ids, so v2 and PP specs keep their keys.
+[models."llama-3.1-8b".variants.bf16]
+checkpoint = "meta-llama/Llama-3.1-8B"
+coverage_label = "llama3.1-8b"
+coverage_precision = "checkpoint"
+il_toml = "catalog/models/llama-3.1-8b-instruct.toml"
+kv_dtype = "bf16"
+lifecycle_key = "llama3_8b_bf16_tp1"
+role = "headline"
 
 [models."llama-3.1-70b"]
 coverage_label = "llama3.1-70b"
