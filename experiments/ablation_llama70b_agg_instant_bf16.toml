@@ -3,8 +3,8 @@
 # ablation_llama70b_agg_bf16.toml; the two differ only in
 # [lifecycle] / [network] and are matched on candidate, load, hazard and seed (same seed_base).
 # Pre-declared static subset of experiments/frontier_llama70b_rich_bf16.toml, chosen before any
-# result: p5, p5en and g6e.48xlarge at TP4 and TP8, every replica count, all spot, drain@notice;
-# loads {0.5, 1, 2}; hazard 9.8 (headline) plus the failure-free arm; 3 seeds.
+# result: p5, p5en and g6e.48xlarge at TP4 and TP8, every replica count, all spot, drain@notice and
+# replay@notice; loads {0.5, 1, 2}; hazard 9.8 (headline) plus the failure-free arm; 3 seeds.
 # No network-contention ablation on the aggregated form: under drain its only NIC traffic is
 # replacement weight loads, which (S3-like source) share nothing with serving traffic.
 schema = "experiment.v3"
@@ -73,7 +73,7 @@ pp = [1]
 replicas = [1, 2, 4, 8]
 spot_fraction = [1.0]
 standby = [0]
-policy = ["drain"]
+policy = ["drain", "replay"]
 replace_at = ["notice"]               # every policy, OPF included, boots its replacement at the notice
 
 [search.aggregated.tp]
@@ -82,9 +82,10 @@ default = [4, 8]
 [lifecycle]
 # ABLATION A (instant replacement): what most simulators assume. Pending, boot and init cost nothing
 # and weight loading is effectively instant: per-client source, deserialization and per-flow
-# (single-flow x streams) caps are lifted far above any NIC, so a load is bounded only by the
-# instance NIC (p5 IP sub-cap 800 Gbps: ~1.4 s per 140 GB copy; p5en 3200 Gbps: ~0.35 s;
-# g6e.48xlarge 400 Gbps: ~2.8 s). Making that residual exactly zero would need a Rust change.
+# (single-flow x streams) caps are lifted far above any NIC, and one shared fetch per instance
+# (download_then_deser), so a load is bounded only by the instance NIC: ~1.4 s per 141 GB fetch
+# on p5 (IP sub-cap 800 Gbps), ~0.35 s on p5en (3200 Gbps), ~2.8 s on g6e.48xlarge (400 Gbps).
+# Making that residual exactly zero would need a Rust change.
 pending_s = [0]
 boot_s = [0]
 init_s = [0]
@@ -97,6 +98,7 @@ weight_source_aggregate_gbps = ["inf"]
 deser_gbps = [1000000]
 deser_gbps_per_gpu = [1000000]
 parallel_streams = [100000]
+loader = ["download_then_deser"]
 
 [environment]
 process = { name = "regime_compound_k2", fit = "data/env/fit_pooled.json" }   # pooled shape

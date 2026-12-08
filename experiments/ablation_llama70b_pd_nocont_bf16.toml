@@ -1,10 +1,14 @@
 # "What would a baseline simulator miss" ablations, Llama-3.1-70B BF16, prefill/decode: the
 # NO-CONTENTION arm (Ablation B). Matched full-model sibling: ablation_llama70b_pd_bf16.toml; this
-# file differs only in [network] sharing. Serving hand-offs are filled first at strict priority
+# file differs only in [network] sharing, the policy list and the fleet list (all spot). Serving hand-offs are filled first at strict priority
 # (class_priority handoff 0 < rec 1 < wl 2 < offload 3, the defaults), so recovery KV migration and
 # weight loads never take NIC capacity from serving traffic: the serving path behaves as in a
 # simulator without a shared network, while recovery flows still finish (on the residual capacity)
-# instead of vanishing. Contention among hand-offs themselves is unchanged.
+# instead of vanishing (strict priority can slow them more than max-min would: reported).
+# Contention among hand-offs themselves is unchanged. migrate_all only: under drain or replay
+# recovery traffic (weight loads onto new instances) never shares a NIC with serving, so the
+# arm would be a no-op. Fleets with one decode instance have no migration destination either;
+# the analysis reports them separately.
 schema = "experiment.v3"
 name = "ablation-llama70b-pd-nocont-bf16"
 model = "llama-3.1-70b"
@@ -71,7 +75,7 @@ pd_pairs = [
 ]
 pd_ratio = ["4:1", "2:1", "1:1"]       # prefill:decode replicas (prefill-heavy trace; TP4:TP8 4:1 = 2:1 in GPUs)
 spot_fraction_coupling = "same"
-policy = ["drain", "migrate_all"]     # per candidate (both roles)
+policy = ["migrate_all"]              # Ablation B: the policy with recovery flows
 replace_at = ["notice"]               # every policy, OPF included, boots its replacement at the notice
 
 [search.prefill]

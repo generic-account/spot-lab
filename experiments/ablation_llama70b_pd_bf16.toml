@@ -6,8 +6,10 @@
 # Matched on candidate, load, hazard and seed (same seed_base). Pre-declared static subset of
 # experiments/frontier_llama70b_rich_pd_bf16.toml, chosen before any result: pairings p5->p5 TP4,
 # p5en->p5en TP4 and p5 TP4->p5 TP8, ratios 4:1, 2:1, 1:1, all spot, no standby; drain@notice and
-# migrate_all@notice (the policy that puts recovery KV flows on survivors' NICs); loads {0.5, 1, 2};
-# hazard 9.8 plus the failure-free arm; 3 seeds.
+# replay@notice (Ablation A), migrate_all@notice (Ablation B: the policy that puts recovery KV
+# flows on survivors' NICs; under drain/replay recovery traffic never shares a NIC with serving);
+# loads {0.5, 1, 2}; hazard 9.8 plus the failure-free arm; 3 seeds. All-on-demand fleets
+# (failure-free only) are planned here for the decision analysis.
 schema = "experiment.v3"
 name = "ablation-llama70b-pd-bf16"
 model = "llama-3.1-70b"
@@ -74,7 +76,7 @@ pd_pairs = [
 ]
 pd_ratio = ["4:1", "2:1", "1:1"]       # prefill:decode replicas (prefill-heavy trace; TP4:TP8 4:1 = 2:1 in GPUs)
 spot_fraction_coupling = "same"
-policy = ["drain", "migrate_all"]     # per candidate (both roles)
+policy = ["drain", "replay", "migrate_all"]   # per candidate (both roles)
 replace_at = ["notice"]               # every policy, OPF included, boots its replacement at the notice
 
 [search.prefill]
@@ -83,7 +85,7 @@ tp = [4]
 ep = [1]
 pp = [1]
 replicas = [1, 2, 4, 8]
-spot_fraction = [1.0]
+spot_fraction = [0.0, 1.0]            # 0.0 = all-on-demand options (failure-free only)
 standby = [0]
 
 [search.decode]
@@ -92,7 +94,7 @@ tp = [4, 8]
 ep = [1]
 pp = [1]
 replicas = [1, 2, 4, 8]
-spot_fraction = [1.0]
+spot_fraction = [0.0, 1.0]            # 0.0 = all-on-demand options (failure-free only)
 standby = [0]
 
 [lifecycle]

@@ -1,6 +1,7 @@
 # "What would a baseline simulator miss" ablations, Llama-3.1-70B BF16, prefill/decode: the
 # INSTANT-REPLACEMENT arm (Ablation A). Matched full-model sibling: ablation_llama70b_pd_bf16.toml
-# (its drain@notice runs); this file differs only in [lifecycle] / [network] and the policy list.
+# (its drain and replay runs); this file differs only in [lifecycle] / [network], the policy list
+# and the fleet list (all spot; the on-demand options are failure-free and come from the sibling).
 schema = "experiment.v3"
 name = "ablation-llama70b-pd-instant-bf16"
 model = "llama-3.1-70b"
@@ -67,7 +68,7 @@ pd_pairs = [
 ]
 pd_ratio = ["4:1", "2:1", "1:1"]       # prefill:decode replicas (prefill-heavy trace; TP4:TP8 4:1 = 2:1 in GPUs)
 spot_fraction_coupling = "same"
-policy = ["drain"]                    # Ablation A: drain only
+policy = ["drain", "replay"]          # Ablation A
 replace_at = ["notice"]               # every policy, OPF included, boots its replacement at the notice
 
 [search.prefill]
@@ -91,9 +92,10 @@ standby = [0]
 [lifecycle]
 # ABLATION A (instant replacement): what most simulators assume. Pending, boot and init cost nothing
 # and weight loading is effectively instant: per-client source, deserialization and per-flow
-# (single-flow x streams) caps are lifted far above any NIC, so a load is bounded only by the
-# instance NIC (p5 IP sub-cap 800 Gbps: ~1.4 s per 140 GB copy; p5en 3200 Gbps: ~0.35 s;
-# g6e.48xlarge 400 Gbps: ~2.8 s). Making that residual exactly zero would need a Rust change.
+# (single-flow x streams) caps are lifted far above any NIC, and one shared fetch per instance
+# (download_then_deser), so a load is bounded only by the instance NIC: ~1.4 s per 141 GB fetch
+# on p5 (IP sub-cap 800 Gbps), ~0.35 s on p5en (3200 Gbps), ~2.8 s on g6e.48xlarge (400 Gbps).
+# Making that residual exactly zero would need a Rust change.
 pending_s = [0]
 boot_s = [0]
 init_s = [0]
@@ -106,6 +108,7 @@ weight_source_aggregate_gbps = ["inf"]
 deser_gbps = [1000000]
 deser_gbps_per_gpu = [1000000]
 parallel_streams = [100000]
+loader = ["download_then_deser"]
 
 [environment]
 process = { name = "regime_compound_k2", fit = "data/env/fit_pooled.json" }   # pooled shape

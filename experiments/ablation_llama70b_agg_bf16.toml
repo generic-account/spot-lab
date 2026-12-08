@@ -1,11 +1,15 @@
 # "What would a baseline simulator miss" ablations, Llama-3.1-70B BF16, aggregated serving: the
 # DEFAULT arm (the full model: default lifecycle, max-min NIC sharing). Its ablated sibling is
 # ablation_llama70b_agg_instant_bf16.toml (Ablation A, instant replacement); the two differ only in
-# [lifecycle] / [network] and are matched on candidate, load, hazard and seed (same seed_base).
+# [lifecycle] / [network] and the fleet list (instant: all spot) and are matched on candidate,
+# load, hazard and seed (same seed_base).
 # Pre-declared static subset of experiments/frontier_llama70b_rich_bf16.toml, chosen before any
-# result: p5, p5en and g6e.48xlarge at TP4 and TP8, every replica count, all spot, drain@notice;
-# loads {0.5, 1, 2}; hazard 9.8 (headline) plus the failure-free arm; 3 seeds.
-# No network-contention ablation on the aggregated form: under drain its only NIC traffic is
+# result: p5, p5en and g6e.48xlarge at TP4 and TP8, every replica count, all spot, drain@notice and
+# replay@notice (replay kills the workers at the notice, so its replacement cuts over as soon as it is
+# ready; drain waits for the victim to stop); loads {0.5, 1, 2}; hazard 9.8 (headline) plus the
+# failure-free arm; 3 seeds. All-on-demand fleets (failure-free only) are planned here so the
+# decision analysis can pick them; the instant arm reuses them (no eviction, nothing to ablate).
+# No network-contention ablation on the aggregated form: under drain and replay its only NIC traffic is
 # replacement weight loads, which (S3-like source) share nothing with serving traffic.
 schema = "experiment.v3"
 name = "ablation-llama70b-agg-bf16"
@@ -71,9 +75,9 @@ ep = [1]
 pp = [1]
 # Fixed fleet grid across loads. Feasibility enforces multiples of the per-instance packing.
 replicas = [1, 2, 4, 8]
-spot_fraction = [1.0]
+spot_fraction = [0.0, 1.0]            # 0.0 = all-on-demand options (failure-free only; no ablation changes them)
 standby = [0]
-policy = ["drain"]
+policy = ["drain", "replay"]
 replace_at = ["notice"]               # every policy, OPF included, boots its replacement at the notice
 
 [search.aggregated.tp]
