@@ -1032,10 +1032,10 @@ def chart_penalty(ctx: Ctx, PEN: pd.DataFrame, refund_off: bool = False) -> None
         ax.set_xlim(left=-0.5)
     extra = [Line2D([], [], color=INK, lw=1.6, label="median (configs matched at every arm)"),
              Line2D([], [], color=INK2, lw=0.6, alpha=0.5, label="one cost-envelope config")]
-    axes[0].legend(handles=extra, loc="lower left", frameon=False)
+    axes[0].legend(handles=extra, loc="best", frameon=False)
     ctx.title(fig, "Eviction penalty for the failure-free cost-frontier configs" + (" (refund off)" if refund_off else ""),
               "same candidate and load at each hazard; realized kills per run in the CSV; markers = arm colours"
-              + ("; evicted bill without the first-hour refund" if refund_off else ""))
+              + ("; no refund" if refund_off else ""))
     ctx.save(fig, "06b_eviction_penalty_refund_off" if refund_off else "06_eviction_penalty", PEN)
 
 
