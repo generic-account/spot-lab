@@ -145,6 +145,7 @@ TRACE = "axis_frontier.trace_arm"
 # Fitted per-instance-day hazard of each replayed trace's AZ (the regime fits of data/env that
 # HEADLINE_HAZARDS come from); --fitted-h overrides or extends it.
 TRACE_FITTED_H = {"us-east-1f": 19.0, "us-east-2a": 2.3, "us-west-2c": 9.8}
+_HDR_PAD = [0.0]  # inches of note lines under the last chart's subtitle (set by Ctx.title)
 _REPLAY_H: dict = {}  # replay arm -> realised hazard, set per invocation by set_replay_hazards
 COST_PARTS = ("serving", "idle", "startup", "standby", "noticed", "transfer")
 METRICS = ("user_tok_s_p50", "user_tok_s_mean", "tok_s_per_gpu", "delivered_tok_s_per_gpu", "cost_usd",
@@ -273,7 +274,11 @@ def loss_note(T: pd.DataFrame, h: float) -> str:
     if not len(t):
         return ""
     m = t.groupby("spot_instance_types")["realised_median"].median().sort_values(ascending=False)
-    return f"realised losses/inst-day at nominal h={_hfmt(h)}: " + ", ".join(f"{k} {v:.3g}" for k, v in m.items())
+    nz, z = m[m > 0], m[~(m > 0)]
+    parts = [f"{k} {v:.3g}" for k, v in nz.items()]
+    if len(z):
+        parts.append(f"0 for {', '.join(z.index)}" if len(z) <= 2 else f"0 for {len(z)} other types")
+    return f"realised spot losses/instance-day at nominal h={_hfmt(h)}: " + ", ".join(parts)
 
 
 def _hfmt(h: float) -> str:
@@ -760,13 +765,15 @@ class Ctx:
         fig.text(0.01, 1 - 0.30 / h, f"{self.tag}" + (f" · {sub}" if sub else ""), ha="left", va="top",
                  fontsize=7.5, color=INK2)
         note = " · ".join(x for x in (self.caveat, self.loss_note) if x)
-        if note:
-            fig.text(0.99, 1 - 0.06 / h, note, ha="right", va="top", fontsize=6.8, color=SLOTS[7],
-                     fontstyle="italic")
+        lines = textwrap.wrap(note, max(40, int(fig.get_figwidth() * 17))) if note else []
+        if lines:  # a header line per wrapped note line, under the subtitle; top() / legends shift down
+            fig.text(0.01, 1 - 0.47 / h, "\n".join(lines), ha="left", va="top", fontsize=6.8,
+                     color=SLOTS[7], fontstyle="italic", linespacing=1.25)
+        _HDR_PAD[0] = 0.13 * len(lines)
 
     @staticmethod
     def top(fig) -> float:
-        return 1 - 0.55 / fig.get_figheight()
+        return 1 - (0.55 + _HDR_PAD[0]) / fig.get_figheight()
 
     def save(self, fig, name: str, df: Optional[pd.DataFrame] = None, rect=None) -> None:
         fig.tight_layout(rect=rect or (0, 0, 1, self.top(fig)))
@@ -785,14 +792,14 @@ def _arm_legend(fig, arms: Sequence[str], extra: Sequence = ()) -> float:
     """Arm legend as a row under the subtitle (never over data); returns the plot area's top."""
     h = fig.get_figheight()
     if not arms:
-        return 1 - 0.55 / h
+        return 1 - (0.55 + _HDR_PAD[0]) / h
     hs = [Line2D([], [], color=arm_style(a)["color"], marker=arm_style(a)["marker"], ls=arm_style(a)["ls"],
                  mfc=arm_style(a)["mfc"], lw=1.4, ms=4.5, label=arm_label(a)) for a in arms] + list(extra)
     ncol = min(len(hs), 3)
     rows = math.ceil(len(hs) / ncol)
-    fig.legend(handles=hs, loc="upper left", bbox_to_anchor=(0.005, 1 - 0.46 / h), ncol=ncol, frameon=False,
+    fig.legend(handles=hs, loc="upper left", bbox_to_anchor=(0.005, 1 - (0.46 + _HDR_PAD[0]) / h), ncol=ncol, frameon=False,
                handlelength=2.6, columnspacing=1.8, borderaxespad=0)
-    return 1 - (0.58 + 0.17 * rows) / h
+    return 1 - (0.58 + _HDR_PAD[0] + 0.17 * rows) / h
 
 
 # ------------------------------------------------------------------------------ charts
@@ -984,7 +991,7 @@ def chart_penalty(ctx: Ctx, PEN: pd.DataFrame) -> None:
         ax.set_xlim(left=-0.5)
     extra = [Line2D([], [], color=INK, lw=1.6, label="median (configs matched at every arm)"),
              Line2D([], [], color=INK2, lw=0.6, alpha=0.5, label="one cost-envelope config")]
-    axes[0].legend(handles=extra, loc="upper left", frameon=False)
+    axes[0].legend(handles=extra, loc="lower left", frameon=False)
     ctx.title(fig, "Eviction penalty for the failure-free cost-frontier configs",
               "same candidate and load at each hazard; realized kills per run in the CSV; markers = arm colours")
     ctx.save(fig, "06_eviction_penalty", PEN)
