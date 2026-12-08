@@ -32,6 +32,22 @@ timing/specs/d539e7b8c16658d9.bin                      # g6e.48xlarge  L40S TP8
 timing/specs/bd5d0f6e0b4ac773.bin                      # g7e.24/48xlarge RTX PRO 6000 TP4
 timing/specs/3486ee9825fdd833.bin                      # g7e.48xlarge  RTX PRO 6000 TP8
 timing/specs/f182430c0ce2e09b.bin                      # g6e.12/24xlarge L40S TP4 (legacy tuple; PP stage TP4)
+# Llama-3.1-8B BF16 aggregated tuples (experiments/frontier_llama8b_bf16.toml); L40S TP1 is below.
+timing/specs/0b18ef3a78917cc4.bin                      # Llama-3.1-8B BF16, H100 TP1
+timing/specs/dd97b6c8a679be4b.bin                      # Llama-3.1-8B BF16, H100 TP2
+timing/specs/bcabcece6e6e1ee7.bin                      # Llama-3.1-8B BF16, H100 TP4
+timing/specs/49655549aa8ee4dd.bin                      # Llama-3.1-8B BF16, H100 TP8
+timing/specs/f319fc705344755b.bin                      # Llama-3.1-8B BF16, H200 TP1
+timing/specs/e1aa066be20ef650.bin                      # Llama-3.1-8B BF16, H200 TP2
+timing/specs/6a47473a29e7d3be.bin                      # Llama-3.1-8B BF16, H200 TP4
+timing/specs/be9bb04ef24afc96.bin                      # Llama-3.1-8B BF16, H200 TP8
+timing/specs/d438ddbcf749cffb.bin                      # Llama-3.1-8B BF16, L40S TP2
+timing/specs/d3ca190ee338fd37.bin                      # Llama-3.1-8B BF16, L40S TP4
+timing/specs/5ff2cece4e52993a.bin                      # Llama-3.1-8B BF16, L40S TP8
+timing/specs/a33fd537991707c6.bin                      # Llama-3.1-8B BF16, RTX PRO 6000 TP1
+timing/specs/2701c19c56f74cb0.bin                      # Llama-3.1-8B BF16, RTX PRO 6000 TP2
+timing/specs/7298ba9bb922c4a0.bin                      # Llama-3.1-8B BF16, RTX PRO 6000 TP4
+timing/specs/73cdd238b45e2b34.bin                      # Llama-3.1-8B BF16, RTX PRO 6000 TP8
 # PP stage specs (coverage/pp_coverage.json; tools/coverage/pp_coverage.py --specs): plain copies.
 timing/specs/49f728cd6b1b7f15.bin                      # Llama-3.1-70B BF16, g6e 1-GPU L40S TP1
 timing/specs/b72f340bd4587106.bin                      # Llama-3.1-8B BF16, L40S TP1 (PP ladder step 2, pp-exp1.md §7)
