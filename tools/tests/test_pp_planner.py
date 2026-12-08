@@ -990,3 +990,16 @@ def test_spotserve_needs_a_pp_role_and_unreplicated_kv_heads():
     assert pp_policy_reasons(pol, pp, res(1)) == []
     assert pp_policy_reasons(pol, pp, res(2)) == ["aggregated:pp_spotserve_replicated_kv_heads"]
     assert pp_policy_reasons({"policy": "pp_shrink_restart"}, pp, res(2)) == []
+
+
+def test_pp_policies_take_replace_at():
+    """The PP policies read replace_at (Rust policy::from_name), so a declared replace_at axis
+    multiplies them like drain; an undeclared one leaves their tables (and keys) unchanged."""
+    from tools.planner.plan.candidates import _policy_tables
+
+    pols = ["vllm_restart", "pp_shrink_restart", "pp_spotserve"]
+    tables = _policy_tables({"policy": pols, "replace_at": ["kill", "notice"], "aggregated": {}}, ["aggregated"])
+    assert sorted((t["policy"], t["replace_at"]) for t in tables) == sorted(
+        (p, at) for p in pols for at in ("kill", "notice"))
+    plain = _policy_tables({"policy": pols, "aggregated": {}}, ["aggregated"])
+    assert plain == [{"policy": p} for p in pols]

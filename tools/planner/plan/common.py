@@ -26,8 +26,11 @@ REPO = Path(__file__).resolve().parents[3]
 REPLACE_AT = ("kill", "notice")
 
 
+# Policies with a replace_at choice (run.v2 [candidate]). The PP policies read it too (Rust
+# policy::from_name; pp.md §6.4: notice reserves and boots the replacement ahead of the kill).
 REPLACE_AT_POLICIES = ("drain", "replay", "migrate_all", "jit_hybrid", "admission_hybrid",
-                       "oracle_admission", "overprovision_fallback")  # policies with a replace_at choice (run.v2 [candidate])
+                       "oracle_admission", "overprovision_fallback",
+                       "vllm_restart", "pp_shrink_restart", "pp_spotserve")
 
 
 
