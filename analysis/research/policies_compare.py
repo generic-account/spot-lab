@@ -118,8 +118,11 @@ def plot(agg: dict, out: Path) -> None:
                 x = [p[0][0] for p in pts]
                 y = [p[1][0] for p in pts]
                 xerr = [[p[0][0] - p[0][1] for p in pts], [p[0][2] - p[0][0] for p in pts]]
-                ax.errorbar(x, y, xerr=xerr, color=COLORS[c], marker=MARKERS[c], ms=7, lw=2, capsize=0,
-                            elinewidth=1, mec="white", mew=1.5, label=LABELS[arm])
+                # Slot 1 (SpotWeave-style) often coincides with the default routers: draw it on top, hollow.
+                hollow = dict(ms=11, mfc="none", mec=COLORS[c], mew=2, zorder=5) if c == 0 else \
+                    dict(ms=7, mec="white", mew=1.5)
+                ax.errorbar(x, y, xerr=xerr, color=COLORS[c], marker=MARKERS[c], lw=2, capsize=0,
+                            elinewidth=1, label=LABELS[arm], **hollow)
                 if c == 0:
                     for xx, yy, (_, _, ld) in zip(x, y, pts):
                         ax.annotate(f"load {ld:g}", (xx, yy), textcoords="offset points", xytext=(6, 6),
