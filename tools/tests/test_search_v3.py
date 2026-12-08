@@ -1215,6 +1215,12 @@ def test_spot_fraction_labels_with_one_realized_fleet_dedup():
     assert kept == [(1, 0.0), (1, 1.0), (2, 0.0), (2, 0.5), (2, 1.0)]
     dup = [l for l in log if l.startswith("spot_fraction_duplicate")]
     assert len(dup) == 1 and dup[0].split()[1] == cands[1].key
+    # A nonzero label that rounds to no spot instance (0.25 of one) is the all-on-demand fleet.
+    zero = [cand(1, 0.0), cand(1, 0.25)]
+    assert zero[1].spot_fleet() == 0
+    assert len(P.dedup_on_demand(zero)[0]) == 2
+    keep, log = P.dedup_on_demand(zero, dedup_realized_spot=True)
+    assert [c.key for c in keep] == [zero[0].key] and log[0].split()[1] == zero[1].key
 
 
 def test_dedup_on_demand_never_keeps_only_an_oracle():

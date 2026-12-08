@@ -62,10 +62,14 @@ def dedup_on_demand(cands: List[Candidate], drop_opf_without_standby: bool = Fal
             # the kill: identical to drain at the kill.
             log.append(f"opf_without_standby: {c.key}")
             continue
+        realized = dedup_realized_spot and all(r.layout is not None and r.layout.markets is not None
+                                               for r in c.results.values())
         if c.spot_fleet() == 0:
             # The fleet includes the engine identity (variant, scheduler profile: search-v3 §3.0).
-            fleet = canonical_json({r: c.table[r] for r in ("aggregated", "prefill", "decode", "variant",
-                                                             "scheduler_profile") if r in c.table}
+            # With realized dedup, a nonzero label that rounds to 0 spot is the same fleet as 0.0.
+            table = c.v3_table() if realized else c.table
+            fleet = canonical_json({r: table[r] for r in ("aggregated", "prefill", "decode", "variant",
+                                                           "scheduler_profile") if r in table}
                                    | {"pd_ratio": c.table.get("pd_ratio", ""), "spec": role_spec(c)})
             if fleet in seen:
                 log.append(f"on_demand_duplicate: {c.key} ({c.table['policy']}"
@@ -74,7 +78,7 @@ def dedup_on_demand(cands: List[Candidate], drop_opf_without_standby: bool = Fal
                     seen[fleet].scope = "all"
                 continue
             seen[fleet] = c
-        elif dedup_realized_spot and all(r.layout is not None and r.layout.markets is not None for r in c.results.values()):
+        elif realized:
             # v3_table() replaces each role's spot_fraction label with its realized market mix.
             fleet = canonical_json(c.v3_table() | {"pd_ratio": c.table.get("pd_ratio", ""), "spec": role_spec(c)})
             if fleet in seen_spot:

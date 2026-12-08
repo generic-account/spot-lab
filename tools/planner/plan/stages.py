@@ -136,10 +136,13 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
         # Lever 2 (search-v3 §3.10): static, part of the design, not a budget reduction.
         feasible, scope_log = apply_reduction(feasible, spec, [spec["search"]["policy_scope"]])
         reduction_log += [f"policy_scope {x}" for x in scope_log]
+    search = spec.get("search") or {}
+    if search.get("_dedup_realized_spot") and "spot_fraction" in json.dumps(reduction or []):
+        # A rule that drops one spot_fraction label could drop the twin the dedup keeps.
+        raise PlanError("[search]._dedup_realized_spot cannot be combined with spot_fraction reduction rules")
     if reduction:
         feasible, red_log = apply_reduction(feasible, spec, reduction)
         reduction_log += red_log
-    search = spec.get("search") or {}
     feasible, od_log = dedup_on_demand(feasible, bool(search.get("_drop_opf_without_standby", False)),
                                        bool(search.get("_dedup_realized_spot", False)))
     reduction_log += od_log
