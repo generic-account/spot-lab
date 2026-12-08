@@ -1542,9 +1542,23 @@ def _speed_edges(speeds=SPEED_GRID) -> np.ndarray:
     return np.concatenate([[s[0] ** 2 / mid[0]], mid, [s[-1] ** 2 / mid[-1]]])
 
 
+_SPEED_XMAX = [math.inf]  # charts 13-15: right end of the speed axis (set per model by shape_charts)
+
+
+def _speed_xmax(speeds: Iterable[float], pad_steps: int = 2) -> float:
+    """Right edge of the speed axis: ``pad_steps`` grid cells past the fastest budget with data."""
+    v = [float(x) for x in speeds if np.isfinite(float(x))]
+    e = _speed_edges()
+    if not v:
+        return float(e[-1])
+    i = int(np.argmin(np.abs(SPEED_GRID - max(v))))
+    return float(e[min(i + 1 + pad_steps, len(e) - 1)])
+
+
 def _speed_axis(ax, speeds=SPEED_GRID) -> None:
     from matplotlib.ticker import FixedLocator, NullFormatter, NullLocator
     e = _speed_edges(speeds)
+    e = np.r_[e[0], min(float(e[-1]), _SPEED_XMAX[0])]
     ax.set_xscale("log")
     ax.set_xlim(e[0], e[-1])
     ticks = [t for t in (2, 5, 10, 20, 50, 100, 200, 500) if e[0] <= t <= e[-1]]
@@ -1610,7 +1624,8 @@ def chart_shape_strip(ctx: Ctx, W: pd.DataFrame, ycol: str) -> dict:
     stats: dict = {}
     for i, a in enumerate(arms):
         y0 = len(arms) - 1 - i
-        ax.add_patch(Rectangle((edges[0], y0 + 0.06), edges[-1] - edges[0], 0.88, color=NO_FIT, lw=0, zorder=0))
+        xr = min(float(edges[-1]), _SPEED_XMAX[0])
+        ax.add_patch(Rectangle((edges[0], y0 + 0.06), xr - edges[0], 0.88, color=NO_FIT, lw=0, zorder=0))
         for g in _segments(W[W["arm"] == a]):
             x0, x1 = edges[g["i0"]], edges[g["i1"] + 1]
             ax.add_patch(Rectangle((x0, y0 + 0.06), x1 - x0, 0.88, facecolor=pal.get(g["key"][0], OTHER_TYPE),
@@ -1664,7 +1679,7 @@ def chart_shape_strip(ctx: Ctx, W: pd.DataFrame, ycol: str) -> dict:
         xm = math.sqrt(g["x0"] * g["x1"])
         (px0, py0), (px1, py1) = to_px((g["x0"], g["y0"] + 0.06)), to_px((g["x1"], g["y0"] + 0.94))
         w, h = px1 - px0, py1 - py0
-        two = txt.replace(" ×", "\n×", 1).replace(" / ", "\n", 1) if (" ×" in txt or " / " in txt) else txt
+        two = txt.replace(" / ", "\n", 1) if " / " in txt else txt.replace(" ×", "\n×", 1)
         for lab_, rot in ((txt, 0), (two, 0), (txt, 90)):
             t = ax.text(xm, g["y0"] + 0.5, lab_, ha="center", va="center", fontsize=6, color=INK, rotation=rot,
                         zorder=3, linespacing=1.1)
@@ -2056,6 +2071,7 @@ def shape_charts(ctx: Ctx, C: pd.DataFrame, QB: pd.DataFrame, headline_h: float)
     if ycol not in C:
         ycol = "usd_per_mtok"
     W = winners(C, QB, ctx.q_min, ycol)
+    _SPEED_XMAX[0] = _speed_xmax(W["speed"]) if len(W) else math.inf
     out: dict = {"cost_metric": ycol}
     out["shape_strip"] = chart_shape_strip(ctx, W, ycol)
     out["shape_size"] = chart_shape_size(ctx, W)
