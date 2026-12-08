@@ -866,7 +866,7 @@ def chart_frontier(ctx: Ctx, C: pd.DataFrame, name: str) -> pd.DataFrame:
     side = "upper" if sense == "max" else "lower"
     sub = f"{side} envelope per arm; faint = other configs; grey = saturated (survivor-biased speed)"
     if name.endswith("_norefund"):
-        sub += "; bill without the first-hour refund on provider kills"
+        sub += "; no first-hour refund"
     ctx.title(fig, CHART_TITLES[name], sub)
     ctx.save(fig, f"{_num(name)}_{name}", E[_env_cols(E, ycol)], rect=(0, 0, 1, top))
     return E
