@@ -235,6 +235,10 @@ def test_replay_pairs_status():
     assert T.loc["a", "d_q_pts"] == pytest.approx(-10.0)
     assert T.loc["b", "pct_tok_s_per_gpu"] == pytest.approx(20.0)  # the overload artefact: flagged, not hidden
     assert np.isnan(T.loc["c", "pct_tok_s_per_gpu"])
+    # pooled: a failure-free config with one replicate committing nothing is zero-output too
+    C["tok_s_per_gpu_lo"] = [5.0, 4.0, 0.0, 6.0, 0.0, 0.0]
+    T = FC.replay_pairs(C, "interactive", 0.95, "x").set_index("candidate_key")
+    assert list(T.status) == ["healthy", "zero-output", "zero-output"]
 
 
 def test_replay_end_to_end(results, tmp_path):

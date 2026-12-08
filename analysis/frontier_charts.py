@@ -1235,7 +1235,8 @@ def replay_pairs(C: pd.DataFrame, slo: str, min_completion: float, source: str) 
     qc = f"q_{slo}"
     ff = C[C["arm"] == "spot-ff"]
     ev = C[C["arm"].map(is_eviction_arm)]
-    cols = ["candidate_key", "load", "usd_per_mtok", "tok_s_per_gpu", "completion"] + ([qc] if qc in C else [])
+    cols = ["candidate_key", "load", "usd_per_mtok", "tok_s_per_gpu", "completion"] + ([qc] if qc in C else []) + \
+        (["tok_s_per_gpu_lo"] if "tok_s_per_gpu_lo" in C else [])
     m = ev.merge(ff[cols], on=["candidate_key", "load"], suffixes=("", "_ff"))
     if not len(m):
         return pd.DataFrame(columns=["source", "arm", "hazard", "status"] + [c for c, _ in REPLAY_METRICS])
@@ -1250,7 +1251,10 @@ def replay_pairs(C: pd.DataFrame, slo: str, min_completion: float, source: str) 
         "ff_completion": m["completion_ff"], "completion": m["completion"],
         "d_q_pts": 100 * (m[qc] - m[f"{qc}_ff"]) if qc in C else np.nan,
     })
+    # zero-output: the failure-free config (any replicate, where pooled) commits nothing
     zero = ~(tok_ff > 0)
+    if "tok_s_per_gpu_lo_ff" in m:
+        zero |= ~(m["tok_s_per_gpu_lo_ff"].astype(float) > 0)
     over = ~zero & ~(m["completion_ff"].astype(float) >= min_completion)
     out["status"] = np.where(zero, "zero-output", np.where(over, "overloaded", "healthy"))
     return out
@@ -1276,6 +1280,7 @@ def chart_replay(ctx: Ctx, C: pd.DataFrame, fitted: Optional[pd.DataFrame], slo:
     hz += [TRACE_FITTED_H[replay_az(a)] for a in arms if a.startswith("replay-") and replay_az(a) in TRACE_FITTED_H]
     lo, hi = (min(hz) / 1.6, max(hz) * 1.6) if hz else (0.3, 30.0)
     meds = []
+    off: dict = {}
     for ax, (col, lab) in zip(axes, REPLAY_METRICS):
         ax.axhline(0, color=AXIS, lw=0.8, zorder=1)
         bad = T[T["status"] == "overloaded"]
@@ -1302,6 +1307,14 @@ def chart_replay(ctx: Ctx, C: pd.DataFrame, fitted: Optional[pd.DataFrame], slo:
         ax.set_xscale("log")
         ST.plain_log(ax, "x")
         ax.set_xlim(lo, hi)
+        hv = T.loc[T["status"] == "healthy", col].astype(float)
+        hv = hv[np.isfinite(hv)]
+        if len(hv):  # scale to the healthy configs; overloaded outliers beyond are counted, not drawn
+            a_, b_ = float(min(hv.min(), 0.0)), float(max(hv.max(), 0.0))
+            pad = max(0.12 * (b_ - a_), 0.05)
+            ax.set_ylim(a_ - pad, b_ + pad)
+            ov = bad[col].astype(float)
+            off[col] = int(((ov < a_ - pad) | (ov > b_ + pad)).sum())
         ax.set_xlabel("Evictions per instance-day")
         ax.set_title(lab, loc="left", fontsize=8)
     extra = [Line2D([], [], color=INK2, ls=":", marker="|", lw=1.0, label="realised → fitted h of the same AZ"),
@@ -1319,11 +1332,12 @@ def chart_replay(ctx: Ctx, C: pd.DataFrame, fitted: Optional[pd.DataFrame], slo:
             h = arm_hazard(a)
             rel.append(f"{replay_az(a)} {h:.2g}/day" + (f" vs fitted {f:g} ({h / f:.2f}×)" if f else ""))
     has_fit = any(a.startswith("spot-h") for a in arms)
-    src = ("fitted arms from --compare-fitted, paired within that sweep" if fitted is not None else
-           "fitted arms from this sweep" if has_fit else "no fitted-hazard arms supplied (--compare-fitted)")
+    src = ("Fitted arms from --compare-fitted, paired within that sweep" if fitted is not None else
+           "Fitted arms from this sweep" if has_fit else "No fitted-hazard arms supplied (--compare-fitted)")
     cap = ("Realised hazard: " + "; ".join(rel) + ". " if rel else "") + \
-        (f"{n_zero} zero-output pairs dropped; {n_over} overloaded pairs ({gain} gain throughput: "
-         f"the drain sheds queued work). {src}.")
+        (f"{n_zero} zero-output configs (a no-eviction seed commits nothing) dropped; {n_over} overloaded "
+         f"configs ({gain} gain throughput: the drain sheds queued work; off-scale per panel: "
+         f"{', '.join(str(off.get(c, 0)) for c, _ in REPLAY_METRICS)}). {src}.")
     fig.text(0.01, 0.012, "\n".join(textwrap.wrap(cap, 165)), fontsize=6.6, color=INK2, ha="left", va="bottom")
     ctx.title(fig, "Trace replay vs fitted hazards: change vs no evictions",
               f"same candidate and load, replicate means; median and IQR over healthy configs; {slo} SLO")
