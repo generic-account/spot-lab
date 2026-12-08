@@ -427,7 +427,8 @@ def chart_decisions(ctx: FC.Ctx, D: pd.DataFrame, effect: str, form: str, q_min:
         ax.scatter(bad["speed"], bad["base_cost_actual"], s=22, facecolors="white", edgecolors=base_c, linewidths=1.2,
                    zorder=4)
         n = int(s["changed"].sum() + s["base_only"].sum())
-        ax.set_title(f"{ld:g}× load: {n} of {len(s)} budgets change", loc="left")
+        m = int((s["full_pick"].notna() | s["base_pick"].notna()).sum())  # same denominator as SUMMARY.md
+        ax.set_title(f"{ld:g}× load: {n} of {m} budgets change", loc="left")
         FC._log_axis(ax, "x")
         ax.set_xlabel("Required per-user speed (tok/s)")
     axes[0][0].set_ylabel("$ per million output tokens")
