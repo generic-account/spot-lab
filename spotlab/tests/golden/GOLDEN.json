@@ -52,9 +52,9 @@
       "wall_s": 0.23
     },
     "pd": {
-      "bytes": 73188,
-      "source_commit": "56c0ba48726ada4fd958e6a366fd6956f3053660",
-      "wall_s": 0.24
+      "bytes": 73159,
+      "source_commit": "e29c32340c635c22ee94fdfe0d3344876c32fa0f",
+      "wall_s": 0.22
     },
     "replay": {
       "bytes": 61288,
