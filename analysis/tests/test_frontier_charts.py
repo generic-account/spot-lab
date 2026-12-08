@@ -163,3 +163,24 @@ def test_multiple_results_dirs(results, tmp_path):
     out = tmp_path / "figs"
     assert FC.main([str(results), str(results), "--out", str(out), "--quiet"]) == 0
     assert (out / results.name / "findings.json").is_file()  # frontier-<model> dirs drop the prefix
+
+
+def test_review_fixes(loaded, results, tmp_path):
+    P, Q, C, QB = loaded
+    # a duplicate (config, rep) row (e.g. one on-demand sibling re-billed from two representatives)
+    # is not a replicate
+    dup = pd.concat([P, P[P.arm == "on-demand"].head(1)], ignore_index=True)
+    assert FC.pool(dup).n_reps.max() == 2 and len(FC.pool(dup)) == len(C)
+    # per-run $/Mtok parts (refund negative) sum to the run's $/Mtok
+    parts = P[[f"mtok_{p}" for p in FC.COST_PARTS + ("refunded",)]].sum(axis=1)
+    assert np.allclose(parts, P.usd_per_mtok)
+    # envelope completion floor: h=19 configs complete ~81 %, so none is eligible at 0.95
+    assert not (FC.envelope(C, "usd_per_mtok", "min", min_completion=0.95).arm == "spot-h19").any()
+    assert (FC.envelope(C, "usd_per_mtok", "min").arm == "spot-h19").any()
+    # non-finite values never reach findings.json (strict JSON)
+    assert FC._finite({"a": [math.inf, np.float64("nan"), 1.0]}) == {"a": [None, None, 1.0]}
+    out = tmp_path / "f"
+    FC.main([str(results), "--out", str(out), "--quiet", "--min-completion", "0"])
+    json.loads((out / "findings.json").read_text(), parse_constant=lambda c: pytest.fail(c))
+    cdf = pd.read_csv(out / "09_latency_cdfs.csv")
+    assert (cdf.n_counted > 0).all()

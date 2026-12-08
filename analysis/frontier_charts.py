@@ -71,10 +71,16 @@ Other charts
   completed share.
 * 10 winning shape along each arm's cost envelope: ``shapes.csv`` and an annotated chart.
 
-Pooling: replicates (``rep``) of a config are pooled by the mean of each per-run metric, with
-min / max as ``<metric>_lo`` / ``<metric>_hi`` (error bars on envelope points where n_reps > 1).
-Envelopes (`analysis.pareto.nondominated`): upper-right for throughput (max both), lower-right
-for cost (max speed, min cost), per arm, over the pooled configs; points are not SLO-filtered.
+Pooling: replicates (distinct ``rep``) of a config are pooled by the mean of each per-run metric,
+with min / max as ``<metric>_lo`` / ``<metric>_hi`` (error bars on envelope points where
+n_reps > 1); a second row with the same (config, rep), e.g. the same on-demand sibling re-billed
+from two representatives, is dropped. Envelopes (`analysis.pareto.nondominated`): upper-right
+for throughput (max both), lower-right for cost (max speed, min cost), per arm, over the pooled
+configs that complete at least ``--min-completion`` (default 0.95) of their counted requests:
+an overloaded fleet's speed comes from its surviving requests only. Every config is still drawn
+faintly. The SLO-budget charts need no such filter (unfinished requests fail the budget).
+``usd_per_request`` divides the window's cost by requests *released* in the window that complete,
+including those finishing in the tail after t_end, so it reads slightly low under overload.
 
 Caveats carried on every chart: absolute costs and speeds are "vLLM 0.32-class" (AISim
 calibrated timing, compute only: TTFT is optimistic); lead with relative comparisons.
@@ -172,8 +178,18 @@ def arm_style(arm: str) -> dict:
     else:
         h = arm_hazard(arm)
         hits = [j for j, x in enumerate(HEADLINE_HAZARDS) if abs(x - h) < 1e-9]
-        i = 2 + hits[0] if hits else 5 + (int(round(h * 1000)) % 3)
+        extra = [j for j, x in enumerate(_EXTRA_HAZARDS) if abs(x - h) < 1e-9]
+        i = 2 + hits[0] if hits else 5 + (extra[0] % 3 if extra else 0)
     return {"color": SLOTS[i], "marker": ARM_MARKERS[i], "ls": ARM_DASH[i]}
+
+
+_EXTRA_HAZARDS: List[float] = []
+
+
+def set_hazards(hazards: Iterable[float]) -> None:
+    """Fix the slots of non-headline hazards (6-8, in ascending order) for this invocation."""
+    _EXTRA_HAZARDS[:] = sorted({float(h) for h in hazards
+                                if not any(abs(float(h) - x) < 1e-9 for x in HEADLINE_HAZARDS)})
 
 
 def fleet_type(spot_fracs: Sequence[float]) -> str:
@@ -195,7 +211,7 @@ def discover(results_dir: Path) -> Tuple[List[Path], List[Path]]:
             runs.append(p)
         if "plan.jsonl" in files:
             plans.append(p)
-        if "manifest.json" in files or depth >= 3:
+        if "manifest.json" in files or "index.jsonl" in files or depth >= 3:
             subs[:] = []
         else:
             subs[:] = sorted(s for s in subs if s != "workloads")
@@ -266,7 +282,10 @@ def _runs(results_dir: Path) -> Tuple[pd.DataFrame, List[Path], List[Path]]:
         rt["runs_dir"] = str(rd)
         frames.append(rt)
     rt = pd.concat(frames, ignore_index=True, sort=False)
+    n0 = len(rt)
     rt = rt[(rt["status"] == "ok") & rt["planner_key"].notna() & rt["source_run_id"].notna()]
+    if len(rt) < n0:
+        _warn(f"{n0 - len(rt)} of {n0} index rows skipped (status not ok, or no data)")
     rt = rt.drop_duplicates("planner_key", keep="first").reset_index(drop=True)
     for c in (HAZ, LOAD, CONC):
         if c not in rt:
@@ -277,11 +296,24 @@ def _runs(results_dir: Path) -> Tuple[pd.DataFrame, List[Path], List[Path]]:
     rt["hazard"] = pd.to_numeric(rt[HAZ], errors="coerce")
     rt["fleet"] = [fleet_type(_role_vals(r, "spot_fraction")) for _, r in rt.iterrows()]
     rt["arm"] = [arm_key(f, m, h) for f, m, h in zip(rt["fleet"], rt["mode"], rt["hazard"])]
-    rt = rt[rt["arm"].notna()].reset_index(drop=True)
+    drop = rt["arm"].isna()
+    od_lh = drop & (rt["fleet"] == "on-demand") & (rt["mode"] == "long_horizon")
+    if (drop & ~od_lh).any():
+        _warn(f"{int((drop & ~od_lh).sum())} ok runs outside the frontier arms skipped "
+              f"(modes {sorted(rt.loc[drop & ~od_lh, 'mode'].astype(str).unique())}, or no hazard)")
+    if od_lh.any():
+        _warn(f"{int(od_lh.sum())} on-demand eviction runs skipped (the failure-free curve stands for them)")
+    rt = rt[~drop].reset_index(drop=True)
+    if not (rt["arm"] == "on-demand").any():
+        _warn("no on-demand configs (no ff_rebill siblings or on-demand runs found; is the plan dir present?)")
     rt["shape"] = [shape_label(r) for _, r in rt.iterrows()]
     rt["policy_label"] = [f"{r.get('policy') or ''}" + (f"@{r['replace_at']}" if isinstance(r.get("replace_at"), str)
                           and r.get("replace_at") else "") for _, r in rt.iterrows()]
     return rt, runs_dirs, plans
+
+
+def _warn(msg: str) -> None:
+    print(f"frontier_charts: warning: {msg}", file=sys.stderr)
 
 
 def _budget_q(req: pd.DataFrame, slo: Tuple[float, float, float, float], speeds=SPEED_GRID) -> np.ndarray:
@@ -325,6 +357,8 @@ def load_points(results_dir: Path, slo_name: str = "interactive", progress: bool
     speed, q)."""
     rt, runs_dirs, plans = _runs(Path(results_dir))
     pts, qs = [], []
+    q_cache: dict = {}
+    no_slo: List[str] = []
     plan_arg = plans or None
     for rd, sub in rt.groupby("runs_dir", sort=True):
         keys = list(sub["planner_key"])
@@ -349,16 +383,25 @@ def load_points(results_dir: Path, slo_name: str = "interactive", progress: bool
             cb["kills"] = w["kills"].sum()
             cb["iso_kill_t"] = pd.Series({k: _isolated_kill(g) for k, g in fl.groupby("planner_key")})
             fp = fp.merge(cb.reset_index(), on="planner_key", how="left")
+            tok = fp["committed_tokens"].where(fp["committed_tokens"] > 0) / 1e6
+            for part in COST_PARTS + ("refunded",):
+                fp[f"mtok_{part}"] = fp[f"cost_{part}_usd"] / tok * (-1 if part == "refunded" else 1)
             att = O.slo_attainment(req, slo_name)
             fp = fp.merge(att[["planner_key", "q"]].rename(columns={"q": f"q_{slo_name}"}), on="planner_key", how="left")
             pts.append(fp)
             for k, g in req.groupby("planner_key", sort=False):
-                d = run_dir.get(k) or by_src.get(src.get(k), "")
-                try:
-                    params = O.slo_params(d, slo_name)
-                except (KeyError, FileNotFoundError, TypeError):
-                    continue
-                qs.append(pd.DataFrame({"planner_key": k, "speed": SPEED_GRID, "q": _budget_q(g, params)}))
+                s = src.get(k)
+                if s not in q_cache:  # ff_rebill siblings share their representative's requests
+                    d = run_dir.get(k) or by_src.get(s, "")
+                    try:
+                        q_cache[s] = _budget_q(g, O.slo_params(d, slo_name))
+                    except (KeyError, FileNotFoundError, TypeError) as e:
+                        q_cache[s] = None
+                        no_slo.append(f"{k}: {e}")
+                if q_cache[s] is not None:
+                    qs.append(pd.DataFrame({"planner_key": k, "speed": SPEED_GRID, "q": q_cache[s]}))
+    if no_slo:
+        _warn(f"{len(no_slo)} runs without SLO {slo_name!r} have no SLO-budget curve, e.g. {no_slo[0]}")
     P = pd.concat(pts, ignore_index=True) if pts else pd.DataFrame(columns=["planner_key"])
     P = P.drop(columns=[c for c in ("run_id",) if c in P])
     keep = ["planner_key", "source_run_id", "run_dir", "runs_dir", "candidate_key", "mode", "rep", "arm", "fleet",
@@ -379,8 +422,11 @@ def pool(P: pd.DataFrame, slo_name: str = "interactive") -> pd.DataFrame:
     max, ``n_reps``, plus the config's descriptive columns."""
     if not len(P):
         return pd.DataFrame(columns=CONFIG)
-    ms = [m for m in list(METRICS) + [f"q_{slo_name}"] + [f"cost_{p}_usd" for p in COST_PARTS] + ["cost_refunded_usd"]
+    parts = list(COST_PARTS) + ["refunded"]
+    ms = [m for m in list(METRICS) + [f"q_{slo_name}"] + [f"cost_{p}_usd" for p in parts] + [f"mtok_{p}" for p in parts]
           if m in P]
+    if "rep" in P:
+        P = P.drop_duplicates(CONFIG + ["rep"], keep="first")
     g = P.groupby(CONFIG, dropna=False, sort=True)
     out = g[ms].mean()
     lo, hi = g[ms].min().add_suffix("_lo"), g[ms].max().add_suffix("_hi")
@@ -410,11 +456,14 @@ CHARTS = {  # name: (y column, sense, y label, log y)
 X = "user_tok_s_p50"
 
 
-def envelope(C: pd.DataFrame, y: str, sense: str, x: str = X) -> pd.DataFrame:
-    """The non-dominated configs per arm on (x max, y ``sense``), sorted by x."""
+def envelope(C: pd.DataFrame, y: str, sense: str, x: str = X, min_completion: float = 0.0) -> pd.DataFrame:
+    """The non-dominated configs per arm on (x max, y ``sense``), sorted by x, among configs
+    with ``completion ≥ min_completion``."""
     out = []
     for arm, g in C.groupby("arm", sort=False):
         g = g[np.isfinite(g[x].astype(float)) & np.isfinite(g[y].astype(float))]
+        if min_completion > 0 and "completion" in g:
+            g = g[g["completion"].astype(float) >= min_completion]
         if not len(g):
             continue
         m = nondominated(g[[x, y]].to_numpy(float), ["max", sense])
@@ -506,7 +555,11 @@ def penalty_table(C: pd.DataFrame, env_ff: pd.DataFrame) -> pd.DataFrame:
                          "pct_tpot_p90": 100 * (s["tpot_p90_s"] / f["tpot_p90_s"] - 1),
                          "ff_completion": f["completion"], "completion": s["completion"], "kills": s.get("kills"),
                          "n_reps": s["n_reps"]})
-    return pd.DataFrame(rows)
+    T = pd.DataFrame(rows)
+    if len(T):
+        nh = sh["arm"].nunique()
+        T["complete_match"] = T.groupby(["candidate_key", "load"])["hazard"].transform("nunique") == nh
+    return T
 
 
 # ------------------------------------------------------------------------------ plotting helpers
@@ -519,8 +572,9 @@ def _style() -> None:
 
 
 class Ctx:
-    def __init__(self, model: str, precision: str, out: Path, slo: str, q_min: float):
+    def __init__(self, model: str, precision: str, out: Path, slo: str, q_min: float, min_completion: float = 0.95):
         self.model, self.precision, self.out, self.slo, self.q_min = model, precision, out, slo, q_min
+        self.min_completion = min_completion
         self.written: List[str] = []
 
     @property
@@ -569,7 +623,7 @@ def chart_frontier(ctx: Ctx, C: pd.DataFrame, name: str) -> pd.DataFrame:
     ycol, sense, ylab, logy = CHARTS[name]
     fig, ax = plt.subplots(figsize=(6.6, 4.4))
     arms = arm_order(C["arm"].unique())
-    E = envelope(C, ycol, sense)
+    E = envelope(C, ycol, sense, min_completion=ctx.min_completion)
     for a in arms:
         st = arm_style(a)
         g = C[C["arm"] == a]
@@ -597,9 +651,8 @@ def chart_frontier(ctx: Ctx, C: pd.DataFrame, name: str) -> pd.DataFrame:
     ax.set_xlabel("Median per-user speed (tok/s, 1 / TPOT)")
     ax.set_ylabel(ylab)
     top = _arm_legend(fig, arms)
-    sub = {"throughput": "upper envelope per arm; faint = every config",
-           "cost_per_mtok": "lower envelope per arm; faint = every config",
-           "cost_per_request": "lower envelope per arm; faint = every config"}[name]
+    side = "upper" if sense == "max" else "lower"
+    sub = f"{side} envelope per arm over configs completing ≥ {ctx.min_completion:.0%}; faint = every config"
     ctx.title(fig, {"throughput": "Throughput per GPU vs per-user speed",
                     "cost_per_mtok": "Cost per million output tokens vs per-user speed",
                     "cost_per_request": "Cost per request vs per-user speed"}[name], sub)
@@ -723,7 +776,7 @@ def chart_penalty(ctx: Ctx, PEN: pd.DataFrame) -> None:
         for _, g in PEN.groupby(["candidate_key", "load"]):
             g = g.sort_values("hazard")
             ax.plot(np.r_[0, g["hazard"]], np.r_[0, g[col]], color=INK2, lw=0.6, alpha=0.35)
-        med = PEN.groupby("hazard")[col].median()
+        med = (PEN[PEN["complete_match"]] if PEN["complete_match"].any() else PEN).groupby("hazard")[col].median()
         for h, v in med.items():
             st = arm_style(f"spot-h{_hfmt(h)}")
             ax.plot([h], [v], marker=st["marker"], color=st["color"], ms=6, zorder=4, ls="none")
@@ -732,16 +785,17 @@ def chart_penalty(ctx: Ctx, PEN: pd.DataFrame) -> None:
         ax.set_xlabel("Hazard (evictions per instance-day)")
         ax.set_ylabel(lab)
         ax.set_xlim(left=-0.5)
-    extra = [Line2D([], [], color=INK, lw=1.6, label="median over configs"),
+    extra = [Line2D([], [], color=INK, lw=1.6, label="median (configs matched at every hazard)"),
              Line2D([], [], color=INK2, lw=0.6, alpha=0.5, label="one cost-envelope config")]
     axes[0].legend(handles=extra, loc="upper left", frameon=False)
     ctx.title(fig, "Eviction penalty for the failure-free cost-frontier configs",
-              "same candidate and load, matched by hazard; markers = arm colours")
+              "same candidate and load at each hazard; realized kills per run in the CSV; markers = arm colours")
     ctx.save(fig, "06_eviction_penalty", PEN)
 
 
 def _pick_anatomy(P: pd.DataFrame, headline: Optional[pd.Series], headline_h: float) -> Optional[pd.Series]:
-    """An eviction run to dissect, by preference: an isolated kill (`_isolated_kill`), ``full``
+    """An eviction run to dissect, by preference: an isolated kill (`_isolated_kill`), ≥ 90 %
+    completion (not an overloaded fleet), ``full``
     outputs, the headline config (candidate, then load), the hazard nearest the headline hazard,
     most completed requests."""
     c = P[(P["mode"] == "long_horizon") & (P["kills"].fillna(0) > 0)]
@@ -749,16 +803,17 @@ def _pick_anatomy(P: pd.DataFrame, headline: Optional[pd.Series], headline_h: fl
         return None
     hc = headline["candidate_key"] if headline is not None else None
     hl = headline["load"] if headline is not None else None
-    c = c.assign(_iso=c["iso_kill_t"].notna().astype(int), _full=(c["level"] == "full").astype(int),
+    c = c.assign(_iso=c["iso_kill_t"].notna().astype(int), _ok=(c["completion"] >= 0.9).astype(int), _full=(c["level"] == "full").astype(int),
                  _head=c["candidate_key"].eq(hc).astype(int), _hl=(c["candidate_key"].eq(hc) & c["load"].eq(hl)).astype(int),
                  _dh=-(c["hazard"] - headline_h).abs())
-    return c.sort_values(["_iso", "_full", "_head", "_hl", "_dh", "n_completed"], ascending=False).iloc[0]
+    return c.sort_values(["_iso", "_ok", "_full", "_head", "_hl", "_dh", "n_completed"], ascending=False).iloc[0]
 
 
 def chart_anatomy(ctx: Ctx, P: pd.DataFrame, headline: Optional[pd.Series], plans,
                   headline_h: float = 9.8) -> Optional[dict]:
     row = _pick_anatomy(P, headline, headline_h)
-    fig, axes = plt.subplots(4, 1, figsize=(6.6, 7.4), sharex=True)
+    fig, axes = plt.subplots(5, 1, figsize=(6.6, 8.6), sharex=True,
+                             gridspec_kw={"height_ratios": [1, 1, 1, 0.7, 1]})
     if row is None:
         for ax in axes:
             ST.insufficient(ax, "no eviction run with a kill in the window")
@@ -770,9 +825,7 @@ def chart_anatomy(ctx: Ctx, P: pd.DataFrame, headline: Optional[pd.Series], plan
     fl = O.load_timeseries(rd, "fleet", [pk], plan_dir=pa_)
     ev = O.load_events(rd, [pk], kinds=["kill", "notice"], plan_dir=pa_)
     w0, w1 = float(fl.loc[fl.in_window, "t_lo"].min()), float(fl.loc[fl.in_window, "t_hi"].max())
-    kills = ev[(ev["kind"] == "kill") & (ev["source"] == "action") & ev["t_s"].between(w0, w1)]
-    if not len(kills):
-        kills = ev[(ev["kind"] == "kill") & ev["t_s"].between(w0, w1)]
+    kills = ev[(ev["kind"] == "kill") & ev["t_s"].between(w0, w1)].drop_duplicates("t_s")
     # the isolated kill (its interval) when there is one, else the first kill with a full context
     # inside the window, else the first
     tk = np.sort(kills["t_s"].astype(float).to_numpy())
@@ -780,8 +833,9 @@ def chart_anatomy(ctx: Ctx, P: pd.DataFrame, headline: Optional[pd.Series], plan
     good = tk[(tk >= iso) & (tk < iso + 60)] if iso is not None and np.isfinite(iso) else \
         tk[(tk + ANATOMY_WINDOW[0] >= w0) & (tk + ANATOMY_WINDOW[1] <= w1)]
     if not len(tk):
-        tk = np.array([float(iso)])
+        tk = np.array([float(iso) if iso is not None and np.isfinite(iso) else w0 - ANATOMY_WINDOW[0]])
     t0 = float(good[0] if len(good) else tk[0])
+    isolated = iso is not None and np.isfinite(iso) and len(good) > 0
     lo, hi = t0 + ANATOMY_WINDOW[0], t0 + ANATOMY_WINDOW[1]
     f = fl[(fl["t_lo"] >= lo) & (fl["t_hi"] <= hi)].copy()
     f["m"] = (f["t_lo"] - t0) / 60
@@ -802,13 +856,19 @@ def chart_anatomy(ctx: Ctx, P: pd.DataFrame, headline: Optional[pd.Series], plan
         ax.set_ylabel(lab + "\nby release")
         ax.set_ylim(bottom=0)
         ax.legend(loc="upper left", frameon=False, ncol=2)
+    rc = r[r["counted"].astype(bool)]
+    un = 100 * (rc["status"] != "completed").groupby(rc["b"]).mean()
+    if len(un):
+        axes[3].plot(un.index, un.to_numpy(), color=INK, lw=1.2, drawstyle="steps-post")
+    axes[3].set_ylabel("Unfinished\n% by release")
+    axes[3].set_ylim(0, max(5.0, float(un.max()) * 1.15 if len(un) else 5.0))
     for c, lab, col in NIC_CLASSES:
         if c in f:
-            axes[3].plot(f["m"], f[c].astype(float) / dt, color=col, lw=1.2, drawstyle="steps-post", label=lab)
-    axes[3].set_ylabel("NIC-busy s / s")
-    axes[3].set_ylim(bottom=0)
-    axes[3].legend(loc="upper left", frameon=False, ncol=3)
-    axes[3].set_xlabel("Minutes from the kill")
+            axes[4].plot(f["m"], f[c].astype(float) / dt, color=col, lw=1.2, drawstyle="steps-post", label=lab)
+    axes[4].set_ylabel("NIC-busy s / s")
+    axes[4].set_ylim(bottom=0)
+    axes[4].legend(loc="upper left", frameon=False, ncol=3)
+    axes[4].set_xlabel("Minutes from the kill")
     notices = ev[(ev["kind"] == "notice")]["t_s"].astype(float)
     for ax in axes:
         for t in kills["t_s"].astype(float):
@@ -819,11 +879,12 @@ def chart_anatomy(ctx: Ctx, P: pd.DataFrame, headline: Optional[pd.Series], plan
                 ax.axvline((t - t0) / 60, color=INK2, lw=0.8, ls=":")
     axes[0].text(0.99, 0.95, "solid = kill, dotted = notice", transform=axes[0].transAxes, fontsize=6.5, ha="right",
                  color=INK2, va="top")
-    ctx.title(fig, "Anatomy of one eviction",
+    ctx.title(fig, "Anatomy of one eviction" if isolated else "Around a kill (other kills nearby)",
               f"{row['shape']} at {row['load']:g}× load, {arm_label(row['arm'])}; 10 s series, 30 s request bins")
     f["t_rel_s"] = f["t_lo"] - t0
     ctx.save(fig, "07_eviction_anatomy", f.drop(columns=["m"]))
-    return {"planner_key": pk, "shape": row["shape"], "arm": row["arm"], "load": float(row["load"]), "kill_t_s": t0}
+    return {"planner_key": pk, "shape": row["shape"], "arm": row["arm"], "load": float(row["load"]), "kill_t_s": t0,
+            "isolated": bool(isolated)}
 
 
 def chart_cost_breakdown(ctx: Ctx, envs: pd.DataFrame) -> pd.DataFrame:
@@ -834,11 +895,9 @@ def chart_cost_breakdown(ctx: Ctx, envs: pd.DataFrame) -> pd.DataFrame:
         if len(e) > 6:
             e = e.iloc[np.unique(np.linspace(0, len(e) - 1, 6).round().astype(int))]
         for _, r in e.iterrows():
-            tok = r["committed_tokens"] / 1e6
             d = {"arm": a, "shape": r["shape"], "load": r["load"], X: r[X], "usd_per_mtok": r["usd_per_mtok"]}
-            for p in COST_PARTS:
-                d[p] = r.get(f"cost_{p}_usd", 0.0) / tok if tok > 0 else np.nan
-            d["refunded"] = -r.get("cost_refunded_usd", 0.0) / tok if tok > 0 else np.nan
+            for p in COST_PARTS + ("refunded",):  # replicate means of per-run $/Mtok parts: sum = usd_per_mtok
+                d[p] = r.get(f"mtok_{p}", np.nan)
             rows.append(d)
     T = pd.DataFrame(rows)
     fig, axes = plt.subplots(1, max(len(arms), 1), figsize=(max(6.6, 1.55 * len(arms) + 1.5), 4.2), sharey=True,
@@ -847,30 +906,40 @@ def chart_cost_breakdown(ctx: Ctx, envs: pd.DataFrame) -> pd.DataFrame:
     for ax, a in zip(axes, arms):
         t = T[T["arm"] == a].reset_index(drop=True)
         x = np.arange(len(t))
+        gross = t[list(COST_PARTS)].fillna(0).clip(lower=0).sum(axis=1).to_numpy()
+        gross = np.where(gross > 0, gross, np.nan)
         pos = np.zeros(len(t))
         for p in COST_PARTS:
-            v = t[p].fillna(0).to_numpy()
-            if np.any(v > 0):
+            v = 100 * t[p].fillna(0).to_numpy() / gross
+            if np.any(np.nan_to_num(v) > 0):
                 ax.bar(x, v, bottom=pos, color=PART_COLORS[p], width=0.72, edgecolor="white", linewidth=0.8, label=p)
-                pos += v
-        v = t["refunded"].fillna(0).to_numpy()
-        if np.any(v < 0):
+                pos += np.nan_to_num(v)
+        v = 100 * t["refunded"].fillna(0).to_numpy() / gross
+        if np.any(np.nan_to_num(v) < 0):
             ax.bar(x, v, color=PART_COLORS["refunded"], width=0.72, edgecolor="white", linewidth=0.8,
                    label="refunded")
+        for xi, tot in zip(x, t["usd_per_mtok"]):
+            ax.text(xi, 102, f"${tot:.3g}", ha="center", va="bottom", fontsize=6, color=INK2, rotation=90)
         ax.set_xticks(x)
         ax.set_xticklabels([f"{s:.0f}" for s in t[X]], fontsize=6.5)
-        ax.set_title(arm_label(a), fontsize=8, loc="left", color=INK)
+        ax.set_title(arm_label(a), fontsize=8, loc="left", color=INK, pad=12)
         ax.axhline(0, color=AXIS, lw=0.8)
         ax.grid(axis="x", visible=False)
     if not arms:
         ST.insufficient(axes[0], "no envelope configs")
-    axes[0].set_ylabel("$ per million output tokens")
+    else:
+        g = T[list(COST_PARTS)].fillna(0).clip(lower=0).sum(axis=1)
+        rmin = float(np.nanmin(np.r_[100 * T["refunded"].fillna(0) / g.where(g > 0), 0]))
+        axes[0].set_ylim(min(-5.0, rmin - 5), 130)
+        axes[0].set_yticks(np.arange(20 * math.ceil((min(-5.0, rmin - 5)) / 20), 101, 20))
+    axes[0].set_ylabel("Share of the gross bill (%)")
     fig.supxlabel("Envelope configs by median per-user speed (tok/s)", fontsize=8, color=INK)
     hs, ls_ = ST.unique_legend(axes)
     order = [p for p in COST_PARTS + ("refunded",) if p in ls_]
     fig.legend([hs[ls_.index(p)] for p in order], order, loc="upper right", bbox_to_anchor=(1.0, 0.95),
                ncol=len(order), frameon=False, fontsize=7)
-    ctx.title(fig, "Cost breakdown of the cost-frontier configs", "bill categories per committed token, by arm")
+    ctx.title(fig, "Cost breakdown of the cost-frontier configs",
+              "bill categories as % of the gross bill; net $ per million output tokens above each bar")
     fig.tight_layout(rect=(0, 0.02, 1, ctx.top(fig) - 0.06))
     ctx.written += ST.save(fig, ctx.out, "08_cost_breakdown")
     T.to_csv(ctx.out / "08_cost_breakdown.csv", index=False)
@@ -909,16 +978,18 @@ def chart_cdfs(ctx: Ctx, P: pd.DataFrame, head: Optional[pd.Series], plans) -> p
         r = req[req["counted"].astype(bool)]
         n = len(r)
         st = arm_style(a)
+        done = (r["status"] == "completed").to_numpy()
         for ax, col, scale in ((axes[0], "ttft_s", 1.0), (axes[1], "tpot_s", 1000.0)):
-            v = np.where(r["status"] == "completed", r[col].astype(float).fillna(np.nan), np.inf) * scale
-            v = v[~np.isnan(v)]
+            # one value per counted request: unfinished = +inf; a completed request without a TPOT
+            # (one output token) = 0, as in the SLO check
+            v = np.where(done, r[col].astype(float).fillna(0.0).to_numpy(), np.inf) * scale
             v.sort()
-            y = np.arange(1, len(v) + 1) / max(n, 1)
+            y = np.arange(1, n + 1) / max(n, 1)
             fin = np.isfinite(v)
             ax.plot(v[fin], y[fin], color=st["color"], ls=st["ls"], lw=1.3, label=arm_label(a))
-            for qq in (0.5, 0.9, 0.99):
-                rows.append({"arm": a, "metric": col, "quantile": qq,
-                             "value": float(np.quantile(v, qq, method="lower")) / scale if len(v) else np.nan, "n_counted": n})
+            for qq in (0.5, 0.9, 0.99):  # the same basis as the curve: the ceil(q·n)-th value
+                val = v[max(math.ceil(qq * n) - 1, 0)] / scale if n else np.nan
+                rows.append({"arm": a, "metric": col, "quantile": qq, "value": float(val), "n_counted": n})
     for ax, lab in ((axes[0], "TTFT (s)"), (axes[1], "TPOT (ms)")):
         ax.set_xscale("log")
         ST.plain_log(ax, "x")
@@ -984,7 +1055,7 @@ def chart_shapes(ctx: Ctx, envs: pd.DataFrame, headline_h: float) -> pd.DataFram
 
 # ------------------------------------------------------------------------------ driver
 def run(results_dir: Path, out: Path, slo: str = "interactive", q_min: float = 0.95,
-        headline_h: float = 9.8, progress: bool = True) -> dict:
+        headline_h: float = 9.8, progress: bool = True, min_completion: float = 0.95) -> dict:
     """Load one model's results, write every chart and CSV into ``out``; returns findings."""
     _style()
     out.mkdir(parents=True, exist_ok=True)
@@ -993,7 +1064,8 @@ def run(results_dir: Path, out: Path, slo: str = "interactive", q_min: float = 0
         raise SystemExit(f"{results_dir}: no ok frontier runs")
     plans = discover(results_dir)[1]
     model, prec = _model_of(Path(P["run_dir"].dropna().iloc[0]))
-    ctx = Ctx(model, prec, out, slo, q_min)
+    ctx = Ctx(model, prec, out, slo, q_min, min_completion)
+    set_hazards(P["hazard"].dropna().unique())
     C = pool(P, slo)
     QB = pool_budget(Q, P)
     P.to_csv(out / "points_runs.csv", index=False)
@@ -1025,9 +1097,22 @@ def run(results_dir: Path, out: Path, slo: str = "interactive", q_min: float = 0
     F = findings(C, env_cost, BT, XT, PH, PEN, SH, head, anat, CDF, slo, q_min)
     F.update(model=model, precision=prec, n_runs=int(len(P)), n_configs=int(len(C)),
              arms={a: int((C["arm"] == a).sum()) for a in arm_order(C["arm"].unique())})
-    (out / "findings.json").write_text(json.dumps(F, indent=1, sort_keys=True, default=_jsonable))
+    F["min_completion"] = min_completion
+    (out / "findings.json").write_text(json.dumps(_finite(F), indent=1, sort_keys=True, default=_jsonable,
+                                                  allow_nan=False))
     ctx.written.append("findings.json")
     return F
+
+
+def _finite(v):
+    """Non-finite floats (NaN, ±inf) → None, recursively, so findings.json is valid JSON."""
+    if isinstance(v, dict):
+        return {str(k): _finite(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_finite(x) for x in v]
+    if isinstance(v, (float, np.floating)):
+        return float(v) if np.isfinite(v) else None
+    return v
 
 
 def _jsonable(v):
@@ -1079,6 +1164,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--slo", default="interactive")
     ap.add_argument("--q-min", type=float, default=0.95)
     ap.add_argument("--headline-hazard", type=float, default=9.8)
+    ap.add_argument("--min-completion", type=float, default=0.95,
+                    help="envelope configs must complete this share of counted requests (default 0.95)")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
     for rd in a.results_dirs:
@@ -1086,7 +1173,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if len(a.results_dirs) > 1:
             out = a.out / (rd.name[len("frontier-"):] if rd.name.startswith("frontier-") else rd.name)
         print(f"{rd} -> {out}", file=sys.stderr)
-        F = run(rd, out, a.slo, a.q_min, a.headline_hazard, progress=not a.quiet)
+        F = run(rd, out, a.slo, a.q_min, a.headline_hazard, progress=not a.quiet, min_completion=a.min_completion)
         print(json.dumps({k: F[k] for k in ("model", "n_runs", "n_configs", "arms")}, default=_jsonable))
     return 0
 
