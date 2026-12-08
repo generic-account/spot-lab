@@ -114,5 +114,8 @@ discount = [0.6]
 
 [runs]
 seed_base = 20261201
-n_selection = 3                        # 3 seeds = 3 trace windows per arm
+# 24 seeds = 24 trace windows per arm. Sized before any replay result from the traces' window
+# occupancy (P(>= 1 event in the costed 2 h) = 0.35 / 0.17 / 0.40, so ~8 / 4 / 10 hit windows
+# per arm) and the pilot's 16 s per run (about 5 GCE worker-hours in total).
+n_selection = 24
 n_heldout = 0
