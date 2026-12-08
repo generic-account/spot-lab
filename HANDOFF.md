@@ -105,7 +105,7 @@ The simulator is done (§1). Finishing items and performance are closed; the own
    - **F3/F4 migration and network sweep:** migrate vs recompute vs drain across hazard, NIC tier, sharing mode, notice length; Mooncake and AgentX/DeepSeek-V4. The smarter migration policies `jit_hybrid`, `admission_hybrid`, `oracle_admission` are implemented (`docs/design/migration.md` §4).
    - **PP experiment 1** (`docs/design/pp-exp1.md`; Llama-70B on cheap PP replicas vs single instances, with detection-delay sensitivity). Its ladder passed.
    - **Big-model PP arms** (`pp-big-models.md` §6 lists the ready shapes) and the **DeepSeek-V4 aggregated sweep** (~171 CPU-h). FP8-dynamic Llama is a separate later experiment.
-   - **Availability:** the Stage-1 experiment (br-stage1; kept per the owner) is in `experiments/avail_bracket/` (specs, `RUNBOOK.md`, curve scripts). The model's pre-declared runs and decision rule are in `availability.md` §6.
+   - **Availability:** the Stage-1 experiment (br-stage1; kept per the owner) is in `experiments/avail_bracket/` (specs, `RUNBOOK.md`, curve scripts); its results (7.3 GB, gitignored) are in `data/runs/avail-bracket/` (the runbook's `R=results/avail-bracket` points there now). The model's pre-declared runs and decision rule are in `availability.md` §6.
    - **Gates** for any engine change made along the way: `tools/burst/gates/README.md`.
 2. **Real-hardware PP test on AWS.** It would give the first independent check of PP timing and recovery. Needs the owner's spend confirmation first.
 3. **Then the report and README.**
