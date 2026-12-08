@@ -489,6 +489,7 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
                                                      S3.as_list(s.get("standby", [0]))):
                     make({"aggregated": _v3_role_choice(sh, rep, sf, sb)}, {"aggregated": sh}, None, "all", {})
         else:
+            coupling = search.get("spot_fraction_coupling", "same")
             for ratio in (S3.as_list(search.get("pd_ratio", [])) or [None]):
                 for p, d in itertools.product(by_role["prefill"], by_role["decode"]):
                     if not S3.pair_allowed(spec, p, d):
@@ -497,6 +498,10 @@ def enumerate_v3(spec: dict, ctx: Context, shapes: List[S3.Shape], sizing: Optio
                     for rp, sfp, sbp, rd, sfd, sbd in itertools.product(
                             S3.as_list(ps["replicas"]), S3.as_list(ps.get("spot_fraction", [0.0])), S3.as_list(ps.get("standby", [0])),
                             S3.as_list(ds["replicas"]), S3.as_list(ds.get("spot_fraction", [0.0])), S3.as_list(ds.get("standby", [0]))):
+                        # Coupled spot fractions (search-v3 §3.7, the default): both roles take the
+                        # same declared fraction, as in the headroom branch below.
+                        if coupling == "same" and sfp != sfd:
+                            continue
                         pc, dc = _v3_role_choice(p, rp, sfp, sbp), _v3_role_choice(d, rd, sfd, sbd)
                         if ratio is not None and not _pd_ok(pc, dc, ratio):
                             continue

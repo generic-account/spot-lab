@@ -756,6 +756,35 @@ policy = ["drain"]
 """
 
 
+PD_REPLICAS = """[search.prefill]
+instance_types = ["p5.48xlarge"]
+tp = [4]
+ep = [1]
+replicas = [2, 4]
+spot_fraction = [0.0, 0.5, 1.0]
+
+[search.decode]
+instance_types = ["p5.48xlarge"]
+tp = [4]
+ep = [1]
+replicas = [2, 4]
+spot_fraction = [0.0, 0.5, 1.0]
+"""
+
+
+def test_pd_explicit_replicas_honor_spot_coupling(tmp_path):
+    """Explicit replica grids couple the roles' spot fractions by default, like headroom fleets."""
+    for coupling, n_pairs in (("same", 3), ("independent", 9)):
+        p = spec(tmp_path, roles=PD_REPLICAS, search_extra=f'pd_ratio = ["1:1"]\nspot_fraction_coupling = "{coupling}"',
+                 name=f"pdr_{coupling}.toml", modes='["failure_free"]')
+        P.plan(p, opts(tmp_path / coupling))
+        c = pd.read_parquet(tmp_path / coupling / "candidates.parquet")
+        pairs = set(zip(c["prefill_spot_fraction"], c["decode_spot_fraction"]))
+        assert len(pairs) == n_pairs
+        if coupling == "same":
+            assert all(a == b for a, b in pairs)
+
+
 def test_pd_units_and_pairs():
     packed = RoleLayout.on_instance(4, 1, 1, 8)
     single = RoleLayout.on_instance(8, 1, 1, 8)
