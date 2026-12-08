@@ -7,7 +7,7 @@
 #   val    AISim consistency: IL side of the 52 request-form consistency cases (join: tools/burst/gates/README.md)
 set -uo pipefail
 part=${1:?part}
-repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd -P)
 here=$repo/tools/burst/gates
 cd "$repo"
 # GCE images ship without a C toolchain (Colab has one); rustc needs `cc` to link.
