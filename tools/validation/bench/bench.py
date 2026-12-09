@@ -104,13 +104,14 @@ def tuple_key(p: dict) -> str:
     return f"{p['model']}{q}_{p['gpu']}_tp{p['tp']}"
 
 
-def prepare_tuple(p: dict) -> dict:
+def prepare_tuple(p: dict, *, cached_only: bool = False) -> dict:
     """Compile (cached) and size KV for one (model, quant, GPU, TP) point. KV is AISim's
     estimate_num_gpu_blocks unless the point names a tools/kv_sizing profile (``kv_sizing``);
-    ``kv_sizing`` / ``kv_sizing_fallback`` record what was used."""
+    ``kv_sizing`` / ``kv_sizing_fallback`` record what was used. ``cached_only``: read-only
+    (see `aisim_tuple`)."""
     from tools import kv_sizing as K
 
-    info = aisim_tuple(p)
+    info = aisim_tuple(p, cached_only=cached_only)
     name = K.check_name(p.get("kv_sizing", "aisim"))
     if name == "aisim":
         return dict(info, kv_sizing="aisim")
@@ -150,20 +151,25 @@ def vllm_kv(p: dict, info: dict, prof) -> dict:
             "aisim_kv_blocks": info["kv_blocks"], "aisim_kv_tokens": info["kv_tokens"]}
 
 
-def aisim_tuple(p: dict) -> dict:
-    """Compile (cached) the AISim spec and AISim's own KV estimate for one (model, quant, GPU, TP)."""
+def aisim_tuple(p: dict, *, cached_only: bool = False) -> dict:
+    """Compile (cached) the AISim spec and AISim's own KV estimate for one (model, quant, GPU, TP).
+    ``cached_only``: write nothing; FileNotFoundError when the tuple was never compiled."""
     hf, _, block, moe = MODELS[p["model"]]
     key = tuple_key(p)
-    SPECS.mkdir(parents=True, exist_ok=True)
     cache = SPECS / f"{key}.kv.json"
     if p["model"] == "dsv4-flash-fp8":
         spec, blocks = DSV4_FIXED[(p["gpu"], p["tp"])]
         info = {"spec": str(spec), "kv_blocks": blocks, "kv_tokens": blocks * block,
                 "note": "spec and kv_blocks of ff-dsv4-flash-fp8-h100-vllm-tp8 (content-only)"}
-        cache.write_text(json.dumps(info, indent=1) + "\n")
+        if not cached_only:
+            SPECS.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps(info, indent=1) + "\n")
         return info
     if cache.exists():
         return json.loads(cache.read_text())
+    if cached_only:
+        raise FileNotFoundError(cache)
+    SPECS.mkdir(parents=True, exist_ok=True)
     spec = SPECS / f"{key}_kv{block}.bin"
     t = {"hf": hf, "system": p["gpu"], "tp": p["tp"], "block": block,
          "gemm_quant_mode": p.get("gemm_quant_mode"),
@@ -452,9 +458,11 @@ def stale_reason(run: Path, p: dict) -> str | None:
     if have != {k: v for k, v in p.items() if k != "tuple"}:
         return "point_changed"
     if (SPECS / f"{tuple_key(p)}.kv.json").exists() or p["model"] == "dsv4-flash-fp8":
-        if prepare_tuple(p).get("kv_blocks") != tup.get("kv_blocks"):
+        if prepare_tuple(p, cached_only=True).get("kv_blocks") != tup.get("kv_blocks"):
             return "kv_sizing_changed"
     cfg = run / ("run.toml" if p["load"]["type"] == "closed" else "il.toml")
+    if not cfg.exists():
+        return "not_prepared"
     outs = [run / "il" / ("requests.jsonl.zst" if p["load"]["type"] == "closed" else "requests.jsonl"),
             run / "aisim/requests.jsonl"]
     if any(o.exists() and o.stat().st_mtime < cfg.stat().st_mtime for o in outs):
