@@ -1215,14 +1215,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p = sub.add_parser("index", help="write RUNS/outputs_index.parquet (files, rows, footer statistics)")
     p.add_argument("runs", type=Path)
     p.add_argument("--out", type=Path)
-    p.add_argument("--plan", type=Path)
+    p.add_argument("--plan", type=Path, action="append", default=[],
+                   help="plan dir the runs are scoped to (repeatable: base + extension plans); default: auto")
     c = sub.add_parser("compact", help="hive-partitioned copy of the tables for heavy scans")
     c.add_argument("runs", type=Path)
     c.add_argument("--out", type=Path, required=True)
     c.add_argument("--tables", help=f"comma-separated subset of {','.join(S.TABLES)}")
     c.add_argument("--no-legacy", action="store_true", help="skip legacy runs (default: converted)")
-    c.add_argument("--plan", type=Path)
+    c.add_argument("--plan", type=Path, action="append", default=[],
+                   help="plan dir the runs are scoped to (repeatable: base + extension plans); default: auto")
     a = ap.parse_args(list(argv) if argv is not None else None)
+    a.plan = (a.plan[0] if len(a.plan) == 1 else a.plan) or None
     if a.cmd == "index":
         out = write_index(a.runs, a.out, a.plan)
         print(f"{pq.read_metadata(out).num_rows} rows -> {out}")

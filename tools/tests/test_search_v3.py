@@ -1136,6 +1136,22 @@ def test_ledger_cli_takes_plan(tmp_path, monkeypatch):
     assert seen == [tmp_path / "a", [tmp_path / "a", tmp_path / "b"], None]
 
 
+def test_outputs_cli_plan_is_repeatable(tmp_path, monkeypatch):
+    from analysis import outputs as O
+
+    seen = []
+    out = tmp_path / "idx.parquet"
+    pd.DataFrame({"x": [1]}).to_parquet(out)
+    monkeypatch.setattr(O, "write_index", lambda runs, o, plan: seen.append(("index", plan)) or out)
+    monkeypatch.setattr(O, "compact", lambda runs, o, t, legacy, plan_dir: seen.append(("compact", plan_dir)) or {})
+    a, b = tmp_path / "a", tmp_path / "b"
+    O.main(["index", str(tmp_path), "--plan", str(a), "--plan", str(b)])
+    O.main(["index", str(tmp_path), "--plan", str(a)])
+    O.main(["compact", str(tmp_path), "--out", str(tmp_path / "c"), "--plan", str(a), "--plan", str(b)])
+    O.main(["compact", str(tmp_path), "--out", str(tmp_path / "c")])
+    assert seen == [("index", [a, b]), ("index", a), ("compact", [a, b]), ("compact", None)]
+
+
 # ----------------------------------------------------------------- §3.12 reporting
 def _synthetic_ledger():
     rows = []
