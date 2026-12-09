@@ -42,11 +42,24 @@ def binary_run_fn(bin_path: Path, work: Path, cwd: Optional[Path] = None) -> Cal
     return run
 
 
+_ENGINE_PATHS = ("model", "spec", "systems")
+
+
 def serving_digest(cfg: dict) -> str:
     """Digest of a run config's serving side: [engine] (KV capacity, scheduler, routers),
     [candidate], [roles] and [placement]. A calibration is valid only for the reference
-    candidate's serving config it was measured on."""
+    candidate's serving config it was measured on. Host-portable: the [engine] file paths
+    (IL model TOML, content-addressed AISim spec, systems root) enter by file name only, so a
+    calibration made in one checkout or on a burst worker is reused in another."""
+
+    def portable(eng):
+        if not isinstance(eng, dict):
+            return eng
+        return {k: (Path(v).name if k in _ENGINE_PATHS and isinstance(v, str) else portable(v))
+                for k, v in eng.items()}
+
     part = {k: cfg.get(k) for k in ("engine", "candidate", "roles", "placement")}
+    part["engine"] = portable(part["engine"])
     return hashlib.sha256(json.dumps(part, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 

@@ -202,5 +202,31 @@ def test_calibration_reused_only_for_its_serving_config(experiment):
     assert rows and all(cfg["workload"]["composition"]["rate"] == pytest.approx(4.0 * row["meta"]["frontier"]["value"])
                         for row, cfg in rows)
     cal.write_text(json.dumps({"lambda_s": 4.0, "serving_digest": "measured-on-other-kv"}))
+    caller = P.Options(**opts.__dict__)
     with pytest.raises(P.PlanError, match="calibrate"):
-        P.plan(path, P.Options(**opts.__dict__))
+        P.plan(path, caller)
+    assert caller.calibrated_rate is None, "a rejected rate never reaches the caller's options"
+
+
+def test_serving_digest_is_host_portable(experiment):
+    """The same serving config resolved under two checkouts (absolute [engine] paths differ)
+    digests the same; a KV-capacity change still changes it."""
+    import copy
+
+    from tools.planner.calibrate import serving_digest
+
+    spec, opts, write = experiment
+    sp = P.load_spec(write(), ROOT)
+    cand = next(c for c in P.enumerate_candidates(sp, P.build_context(sp, opts)) if c.feasible)
+    cfg = {"engine": P.engine_section(sp, cand, opts), "candidate": {"k": 1}}
+    cfg["engine"].update(spec="/a/timing/0123.bin", systems="/a/systems")
+    cfg["engine"]["prefill"] = {"spec": "/a/timing/0123.bin", "kv_blocks": 7}
+    other = copy.deepcopy(cfg)
+    for e in (other["engine"], other["engine"]["prefill"]):
+        for k in ("model", "spec", "systems"):
+            if k in e:
+                e[k] = "/elsewhere/worktree/" + Path(e[k]).name
+    assert other["engine"]["model"] != cfg["engine"]["model"]
+    assert serving_digest(other) == serving_digest(cfg)
+    other["engine"]["prefill"]["kv_blocks"] = 8
+    assert serving_digest(other) != serving_digest(cfg)

@@ -612,6 +612,22 @@ def test_size_end_to_end_with_fake_runs(tmp_path):
     assert probe_keys & main_ff, "probes coinciding with main failure-free runs share their planner_key"
 
 
+def test_stale_calibration_rejected_before_shapes_and_sizing(tmp_path):
+    """calibration.json measured on another serving config (e.g. another KV capacity) is
+    validated before the shapes stage returns and before `size` probes: never applied."""
+    p = _audit_spec(tmp_path, 8)
+    out = tmp_path / "o"
+    out.mkdir()
+    (out / "calibration.json").write_text(json.dumps({"lambda_s": 4.0, "serving_digest": "other-kv"}))
+    o = opts(out, stage="shapes")
+    doc = P.plan(p, o)
+    assert o.calibrated_rate is None and doc["options"]["calibrated_rate"] is None
+    assert any("not reused" in w for w in doc["warnings"])
+    o = opts(out)
+    SZ.size(p, o, _audit_sizing_run_fn(bad_n=None))
+    assert o.calibrated_rate is None
+
+
 def _audit_sizing_run_fn(bad_n, status="error"):
     """1 tok/s per tp4 instance, demand 5: the true N_min is 5. Probes at ``bad_n`` fail to execute."""
     def run_fn(probes):
