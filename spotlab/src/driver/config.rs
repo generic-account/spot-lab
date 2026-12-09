@@ -778,7 +778,10 @@ impl EngineConfig {
         let mut scheduler: inference_lab::config::SchedulerConfig = toml::Value::Table(sched)
             .try_into()
             .map_err(|e| format!("[engine] role {role} scheduler: {e}"))?;
-        // One spelling per behaviour (run identity): sync is unset, async carries its stop rule.
+        // Field checks on the knobs as written (an explicit `false` beside
+        // `[scheduler.pipeline]` is refused), then one spelling per behaviour (run identity):
+        // sync is unset, async carries its stop rule.
+        scheduler.validate_async().map_err(|e| format!("[engine] role {role}: {e}"))?;
         scheduler.normalize_async();
         Ok(RoleEngine {
             hardware,

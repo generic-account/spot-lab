@@ -103,28 +103,35 @@ pub(in crate::driver) fn without_zero_detect(mut raw: Value) -> Value {
     // `SchedulerConfig::normalize_async` (v3 identity hashes the parsed struct): an explicit
     // `async_scheduling = false` is the default (unset), and `async_scheduling = true` carries
     // its resolved stop rule, so equal behaviour has one v2 id.
+    // As for `[policy]`, a scheduler table left empty by removing an explicit `false` goes too
+    // (an empty table and an absent one configure the same engine); tables that were already
+    // empty are left as written.
+    fn normal(s: &mut toml::map::Map<String, Value>) -> bool {
+        match s.get("async_scheduling") {
+            Some(Value::Boolean(false)) => {
+                s.remove("async_scheduling");
+                return s.is_empty();
+            }
+            Some(Value::Boolean(true)) if !s.contains_key("async_stop") => {
+                s.insert("async_stop".into(), Value::String("eos".into()));
+            }
+            _ => {}
+        }
+        false
+    }
     if let Some(Value::Table(engine)) = raw.get_mut("engine") {
-        let mut tables: Vec<&mut toml::map::Map<String, Value>> = Vec::new();
-        for (key, value) in engine.iter_mut() {
-            match (key.as_str(), value) {
-                ("scheduler", Value::Table(s)) => tables.push(s),
-                ("prefill" | "decode", Value::Table(role)) => {
-                    if let Some(Value::Table(s)) = role.get_mut("scheduler") {
-                        tables.push(s);
-                    }
-                }
-                _ => {}
+        if let Some(Value::Table(s)) = engine.get_mut("scheduler") {
+            if normal(s) {
+                engine.remove("scheduler");
             }
         }
-        for s in tables {
-            match s.get("async_scheduling") {
-                Some(Value::Boolean(false)) => {
-                    s.remove("async_scheduling");
+        for role in ["prefill", "decode"] {
+            if let Some(Value::Table(r)) = engine.get_mut(role) {
+                if let Some(Value::Table(s)) = r.get_mut("scheduler") {
+                    if normal(s) {
+                        r.remove("scheduler");
+                    }
                 }
-                Some(Value::Boolean(true)) if !s.contains_key("async_stop") => {
-                    s.insert("async_stop".into(), Value::String("eos".into()));
-                }
-                _ => {}
             }
         }
     }

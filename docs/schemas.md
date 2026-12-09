@@ -795,10 +795,11 @@ reduction_rules = [{ keep_first = "headroom", n = 2 }, { fix = "variant", value 
   single-stage async scheduling (`max_concurrent_batches = 2`;
   docs/design/ttft-async-scheduling.md). Aggregated, single-stage, non-DP-attention,
   non-speculative engines without KV tiers only; anything else is refused, never run sync.
-  Exclusive with `[engine.scheduler.pipeline] runner` and `overlap_schedule`. Ids: `false` hashes
-  like unset, `true` like `true` with `async_stop = "eos"` (v2 and v3). The manifest's engine
-  entry gains `scheduling` (`mode`, `requested`, `queue_depth`, `async_stop`, `label`) only when
-  opted in; `--mode ff` accepts the same keys.
+  Any spelling (even `false`) is exclusive with every `[engine.scheduler.pipeline]` key; `true` is
+  exclusive with `overlap_schedule`. Ids: `false` hashes like unset (a scheduler table it leaves
+  empty is dropped), `true` like `true` with `async_stop = "eos"` (v2 and v3). The manifest's
+  engine entry gains `scheduling` (`mode`, `requested`, `queue_depth`, `async_stop`, `label`) only
+  when opted in; `--mode ff` accepts the same keys and writes the same top-level `scheduling`.
 
 ### 5.2 Pipeline parallelism in the planner (docs/design/pp.md §7, package 6)
 
@@ -1560,12 +1561,12 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `pool` | u8 | no | - | IL pool of the pass |
 | `worker` | u32 | no | - | IL global worker id (leader) that ran the pass |
 | `replica_id` | u64 | no | - | logical replica of that worker (joins replica_events) |
-| `start_s` | f64 | no | s (abs) | pass start: its submission (under `async_scheduling`, while the previous pass computes, so before its compute start; `step` is null there) |
+| `start_s` | f64 | no | s (abs) | pass start: its submission (under `async_scheduling`, while the previous pass computes: before its `pass_stages` compute start) |
 | `end_s` | f64 | no | s (abs) | pass end: its retirement (passes lost in flight with their worker are absent) |
 | `entries` | u16 | no | requests | pass_entries rows of the pass (saturates) |
 | `rows` | u32 | no | tokens | positions computed: sum of the entries' num_tokens (saturates) |
 | `seq` | u64 | no | - | batch submission sequence on the worker |
-| `step` | u64 | yes | - | async runner: the scheduler step that formed the pass (zero-row steps form no pass: gaps); null under the sync runner |
+| `step` | u64 | yes | - | async runner (`async_v2` or `async_scheduling`): the scheduler step that formed the pass (zero-row steps form no pass: gaps); null under the sync runner |
 
 **`pass_entries.parquet` (`pass_entries.v1`, `--passes` only): one row per entry of a pass.** Row order: pass non-decreasing, entries in batch order.
 

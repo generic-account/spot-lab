@@ -1345,3 +1345,37 @@ fn run_v2_refuses_fit_v3_and_placement_at_identify() {
     let err = identify(&norm, repo(), &mut cache).unwrap_err();
     assert!(err.contains("require run.v3"), "{err}");
 }
+
+/// ttft-async-scheduling.md §2: v3 ids hash the parsed scheduler in normal form, so an explicit
+/// `async_scheduling = false` is the default and `true` equals `true` with `async_stop = "eos"`;
+/// `max_tokens` is a different run, and async on a P/D candidate is refused.
+#[test]
+fn async_scheduling_spellings_share_v3_ids() {
+    let f = fixture();
+    let root = Scratch::new("async-sched");
+    let text = materialize(&f, "ec", &[], &root.0);
+    let with = |extra: &str| {
+        let mut cfg: Value = toml::from_str(&text).unwrap();
+        let sched = cfg["engine"]["scheduler"].as_table_mut().unwrap();
+        for (k, v) in toml::from_str::<toml::Table>(extra).unwrap() {
+            sched.insert(k, v);
+        }
+        identify(&toml::to_string(&cfg).unwrap(), &root.0, &mut ContentCache::default())
+    };
+    let ids = |extra: &str| {
+        let r = with(extra).unwrap();
+        (r.run_id, r.candidate_id, r.env_id)
+    };
+    let plain = ids("");
+    assert_eq!(ids("async_scheduling = false"), plain);
+    let on = ids("async_scheduling = true");
+    assert_ne!(on.0, plain.0);
+    assert_eq!(on, ids("async_scheduling = true\nasync_stop = \"eos\""));
+    assert_ne!(ids("async_scheduling = true\nasync_stop = \"max_tokens\"").0, on.0);
+    assert!(with("async_stop = \"eos\"").is_err());
+    let pd = materialize(&f, "pd", &[], &root.0.join("pd"));
+    let pd = pd.replacen("[engine.scheduler]\n", "[engine.scheduler]\nasync_scheduling = true\n", 1);
+    assert!(pd.contains("async_scheduling = true"));
+    let err = identify(&pd, &root.0.join("pd"), &mut ContentCache::default()).unwrap_err();
+    assert!(err.contains("P/D"), "{err}");
+}
