@@ -2,7 +2,7 @@
 
 Follow-up to `docs/design/ttft-diagnosis.md`. That document left three gaps unexplained. This one covers only those three; KV-cache sizing and vLLM async scheduling are out of scope and are handled elsewhere.
 
-Binary: the main checkout's `bin/spotlab-run` (Dec 7), which reproduces the stored results (MLPerf H100 Server: TTFT mean 50.5 ms; gpt-oss TP1 c32: TTFT p50 681 ms, TPOT 23.05 ms). No SpotLab code changed: none of the three gaps comes from a simulator bug.
+Binary: the main checkout's `bin/spotlab-run` (Dec 7), which reproduces the stored results (MLPerf H100 Server: TTFT mean 50.5 ms; gpt-oss TP1 c32: TTFT p50 681 ms, TPOT 23.05 ms). No SpotLab code changed: no simulator bug was found for any of the three gaps.
 
 Scratch scripts and runs are in `/tmp/claude-1001/-home-agent-workspace-spot-lab/58217ccd-7513-5307-bba4-d16a28d31bc3/scratchpad/resid/`:
 
@@ -19,13 +19,15 @@ The MLPerf submission files are under `mlperf/closed/RedHat/`. They come from th
 
 ## Summary
 
-| Gap | Confirmed cause | Residual after correction |
-|---|---|---|
-| 1. MLPerf v5.1 Llama-3.1-8B Server, H100: TTFT 359 ms published vs 50 ms simulated | Wrong harness inputs plus knee amplification. **(a) The submission's vLLM flags:** `--max-num-batched-tokens 1024 --max-num-seqs 512 --long-prefill-token-threshold 256`; we used the defaults 8192/1024/0. **(b) Real CNN/DM input lengths:** mean 871, CV 0.49; we used a fixed 778. **(c) The operating point:** MLPerf Server runs at the largest QPS that keeps p99 TTFT ≤ 2 s (published p99 is 1.91 s), so TTFT sits on the queueing knee, where a few percent of capacity error moves the mean by multiples | With (a) and (b): 141 ms (−61%). A uniform 7.0% step-time slowdown also matches published TPOT (23.1 ms) and brings the mean to 272 ms. 8.5% gives 355 ms. The same corrections bring offline throughput to +4.3%, so the residual is a ~4–8% capacity over-prediction that the knee amplifies, not a TTFT mechanism. L40S: same story; see §1.6 |
-| 2. gpt-oss-120b TP1 8k/1k c32/c64: E2E +12–16%, TPOT +14/+17.5% | **AISim's TP1 step prices**, not SpotLab's batch composition and not harness inputs. SpotLab's TPOT is within 1% of AISim's own replay. It also follows exactly from AISim's per-step prices: TPOT = D(B) + (c−1)·P_marg / 1023. The published data cannot say which AISim op is off. The reading consistent with the saturated points: decode steps at B = 32/64 are 17%/22% too expensive at TP1; TP4 is within −4…+12% | Limitation (no AISim refit, per policy); numbers in §2 |
-| 3. gpt-oss TP4 8k c2: TTFT 141 ms published vs 90 ms simulated | **Frontend.** vLLM tokenizes the 8k-token prompt (~2.46 µs/token, ~20 ms) and adds ~5 ms of fixed overhead. In a closed loop this delay also **changes the clients' phase**: with c = 2 the two clients lock together and one waits for the other's prefill. AISim's 8k prefill price is **not** fast: TP8 c1 8k, which has no interference, is matched exactly after the frontend term | 149 ms vs 141 (+6%) with the frontend modeled as a client-side delay. 1k: 38.4 vs 37.7 ms |
+Revision 2 addresses an adversarial review (Codex). Verdicts were: gap 1 plausible, gap 2 not supported as a root cause, gap 3 plausible. Claims below are graded **confirmed** (direct evidence), **consistent** (fits the data, other explanations not excluded) or **open**.
 
-A finding that matters beyond these three gaps (§3.3): adding the same frontend delay to the closed-loop harness moves TP4 8k c16/c32 TTFT from −52%/−53% to +13%/+9%, and TP1 c32 from −36% to −15%. SpotLab has no frontend model, and its deterministic closed loop settles into a perfect stagger. Real clients get phase-locked by the frontend delay. Whoever works on async scheduling should weigh this mechanism against the one-step async term before attributing the closed-loop TTFT plateau to async.
+| Gap | What is established | Status after correction |
+|---|---|---|
+| 1. MLPerf v5.1 Llama-3.1-8B Server, H100: TTFT 359 ms published vs 50 ms simulated | **Confirmed input errors.** (a) The submission's documented vLLM flags are 1024 batched tokens / 512 seqs / prefill threshold 256; we used 8192/1024/0. (b) Real CNN/DM prompt lengths have mean 871 and CV 0.49; we used a fixed 778. **Consistent:** (c) the run sits on the queueing knee by construction (p99 TTFT 1.91 s vs the 2 s limit), so a few percent of capacity error moves the mean TTFT by multiples | A vLLM 0.32-class replay with the submitted flags and the length distribution gives 141–143 ms (−60%). **The remaining gap (mean and tail) is open.** A uniform step-slowdown sweep (§1.5) is a sensitivity only. Simulated max passing target QPS is about 43–44 vs 39.5 submitted (one workload, 3 seeds) |
+| 2. gpt-oss-120b TP1 8k/1k c32/c64: E2E +12–16%, TPOT +14/+17.5% | **Confirmed:** a 14–17.5% TPOT discrepancy, which SpotLab shares with AISim's own replay (within 1%). So the integration is consistent; the discrepancy sits in AISim timing, in the scheduling assumptions both share (budget, composition), or in both. **Not established:** which. Decode-only over-pricing is one reading, conditional on assumptions the published medians cannot check (§2.3) | Open; limitation text in §2.3 |
+| 3. gpt-oss TP4 8k c2: TTFT 141 ms published vs 90 ms simulated | **Confirmed:** the client TTFT clock includes server-side text tokenization of the 8k prompt. **Consistent:** a two-point residual fit of `5 ms + 2.46 µs × ISL` (TP8 c1) has a plausible per-token slope. AISim's 8k prefill price needs no correction on the TP8 c1 points | At TP4 c2 several mechanisms fit about equally well: frontend as pre-admission delay 149 ms; a 16k budget alone 146 ms; published 141 ms (§3.2). Which one is at work is **not identifiable** from published data |
+
+The closed-loop TTFT plateau is not identifiable from published data either (§3.3). A pre-admission frontend delay, a larger batched-token budget and async scheduling each move closed-loop TTFT by amounts comparable to the gap, mostly through the clients' phase. They have to be evaluated jointly, with engine admission and step traces, before any of them is called the cause.
 
 ## 1. MLPerf v5.1 Llama-3.1-8B Server (Red Hat, vLLM 0.10.0)
 
@@ -48,7 +50,11 @@ A finding that matters beyond these three gaps (§3.3): adding the same frontend
   - 26,736 queries (2 × 13,368) over 674 s;
   - `sample_concatenate_permutation = 1`, so each sample is used twice.
   - Our harness used rate 39.875 (from 5103.99/128) and n = 13,368.
-- **Output length:** 5103.99 / 39.56 = 129.0 tokens per sample. The harness sends `max_tokens 128`, `min_tokens 1`, no `ignore_eos`, and appends EOS on `finish_reason == "length"`, so virtually every sample generates 128 tokens.
+- **Output length (assumption):** 5103.99 / 39.56 = 129.0 reported tokens per sample. The harness sends `max_tokens 128`, `min_tokens 1` and no `ignore_eos`. It reports tokens by re-tokenizing the response text and appends EOS on `finish_reason == "length"`. So 129 does not establish the generated-length distribution. All replays here use a fixed output of 128 tokens. That stays an explicit assumption until per-query counts are available.
+- **Documented flags vs effective LoadGen settings:**
+  - The engine flags come from the README linked from the measurement directory (§1.2).
+  - The measurement-directory `user.conf` says `target_qps = 0.5`, `min_duration = 120000`. The executed run differs: the command line passes `--target-qps 39.5`, and the code-directory `user.conf` sets 600 s.
+  - The executed detail log is authoritative: `effective_target_qps` 39.5, scheduled 39.64/s, `effective_min_duration_ms` 600000.
 - **Operating point:** the submitter picks the QPS. MLPerf Server reports the highest QPS that still meets the p99 constraints, and here p99 TTFT is 1.91 s against a 2 s limit. The run therefore sits, by construction, at the knee of the TTFT-vs-load curve.
 
 ### 1.2 Actual vLLM flags and harness
@@ -86,10 +92,23 @@ python3 SUT_VLLM_SingleReplica_Server.py ... --target-qps 39.5 --api-server-url 
 
 - **Check:** the maximum, 2540, plus 128 output tokens is exactly the L40S `--max-model-len 2668`. That confirms the tokenization.
 - **Our input:** `points.json:12` uses a fixed `isl` of 778, which matches the median, not the mean. The mean is 12% higher and highly variable.
+- **Round trip:** the reviewer re-derived all 13,368 lengths independently and confirmed that the harness's detokenize/retokenize round trip keeps every length with this tokenizer.
 
-### 1.4 Reproduction with corrected inputs (H100 Server)
+### 1.4 Length-distribution replay with the submitted flags (H100 Server)
 
-Setup: spotlab-run `--mode ff`; Poisson arrivals with seed 1; ISL drawn from the 13,368 measured lengths; 26,736 requests. Block 16 runs use `kv_blocks` × 4, so capacity is unchanged. Block size alone changes nothing: 140.6 ms with block 64 or 16.
+This is a **vLLM 0.32-class replay with the submitted flag values and the CNN/DM prompt-length distribution**. It is not a reproduction of the vLLM 0.10.0 engine or of the exact LoadGen query sequence.
+
+**Setup:**
+- spotlab-run `--mode ff`;
+- Poisson arrivals, seed 1, at the scheduled 39.64/s;
+- 26,736 requests;
+- fixed output of 128 tokens.
+
+**Prompt lengths, two variants:**
+- *iid*: lengths drawn with replacement from the 13,368 measured lengths.
+- *perm*: two back-to-back random permutations of the set, as LoadGen's `sample_concatenate_permutation` issues them. The permutation is not LoadGen's own RNG stream. Its seeds are in the detail log, but the LoadGen generator is not reproduced here.
+
+**KV:** block 16 runs use `kv_blocks` × 4, so capacity is unchanged. Block size alone changes nothing: 140.6 ms with block 64 or 16.
 
 | Variant | TTFT mean | p50 | p90 | p99 | TPOT mean | Note |
 |---|---:|---:|---:|---:|---:|---|
@@ -102,37 +121,66 @@ Setup: spotlab-run `--mode ff`; Poisson arrivals with seed 1; ISL drawn from the
 | ┗ `max_num_batched_tokens` 1024 alone | 48.8 | 41.3 | 83.3 | 145.8 | 14.8 | |
 | CNN ISL + threshold 256 | 166.9 | 147.1 | 288.7 | 455.7 | 30.9 | |
 | CNN ISL + 1024 / 512 (no threshold) | 84.8 | 66.1 | 170.9 | 313.1 | 17.1 | |
-| **CNN ISL + all flags (corrected inputs)** | **140.6** | 120.6 | 250.3 | 418.8 | 19.6 | −61% |
+| **CNN ISL (iid) + all flags** | **140.6** | 120.6 | 250.3 | 418.8 | 19.6 | −61% |
+| **CNN ISL (perm) + all flags** | **143.3** | 122.4 | 252.3 | 457.3 | 19.6 | −60% |
 
-- **Why the threshold matters:** it caps every prompt at 256 tokens per step (vLLM V1; SpotLab models it in `src/scheduler/scheduler.rs:1787`). A 870-token prompt therefore prefills over about 4 steps instead of 1. That alone takes TTFT from 49 to 121 ms.
+- **Why the threshold matters:** it limits a prompt to 256 tokens per step, so an 870-token prompt prefills over about 4 steps instead of 1. That alone takes TTFT from 49 to 121 ms.
 - **Interaction:** the 1024 budget then shortens the steps, and the ISL variance adds queueing.
+- **Version semantics of the cap:**
+  - vLLM 0.10.0 applies the cap unconditionally (`vllm/v1/core/sched/scheduler.py`, v0.10.0).
+  - SpotLab follows vLLM 0.32, which skips it when at most one request is running or waiting (`src/scheduler/scheduler.rs:1787`).
+  - **Quantified:** in the replay, only the first of 26,736 arrivals finds the engine empty. At the 1st percentile, an arriving request finds 56 others in the system. The cap is therefore applied to every request but one in both versions, and this difference is negligible here: about 1 request in 26,736.
+  - Other 0.10-vs-0.32 differences (kernels, CPU step overhead, and sync scheduling, which 0.10 runs by default) are not priced separately. They are part of what §1.5 leaves open.
 
-### 1.5 The remaining gap is knee amplification of a few-percent capacity error
+### 1.5 The remaining gap: open, with a slowdown sensitivity
 
-- **Capacity under the Server flags:** all requests offered at t = 0 give 5693 tok/s, i.e. 44.5 req/s. The published 39.64 req/s is 89% of SpotLab's capacity.
-- **Time dilation:** slowing every step by a factor k at a fixed arrival rate λ is exactly equivalent to running at rate kλ and multiplying all times by k. The same exponential draws are scaled, and the ISL draws come from an independent RNG.
+**Capacity:** under the Server flags, offering all requests at t = 0 gives 5693 tok/s, i.e. 44.5 req/s. The published 39.64 req/s is 89% of SpotLab's capacity.
+
+**Step-slowdown sensitivity.** This sweep only shows how steep the knee is; it is not an explanation. AISim prices stay fixed, and no value of k is claimed to be the physical slowdown.
+
+- **Method:** slowing every step by a factor k at a fixed arrival rate λ is exactly equivalent to running at rate kλ and multiplying all times by k. This holds for this compute-only replay: the same exponential draws are scaled, and the lengths come from an independent RNG.
 
 | k (uniform step slowdown) | TTFT mean | p50 | p90 | p99 | TPOT mean |
 |---:|---:|---:|---:|---:|---:|
 | 1.000 | 140.6 | 120.6 | 250.3 | 418.8 | 19.6 |
-| 1.043 (the offline gap, below) | 196.4 | 161.0 | 373.8 | 623.1 | 21.8 |
-| **1.070** | 272.3 | 217.6 | 539.3 | 896.1 | **23.2** (published 23.1) |
+| 1.043 | 196.4 | 161.0 | 373.8 | 623.1 | 21.8 |
+| 1.070 | 272.3 | 217.6 | 539.3 | 896.1 | 23.2 |
 | 1.080 | 320.3 | 255.9 | 635.1 | 1104 | 23.7 |
-| **1.085** | **355.2** (published 359.3) | 287.1 | 707.1 | 1256 | 24.0 |
+| 1.085 | 355.2 | 287.1 | 707.1 | 1256 | 24.0 |
 | 1.090 | 396.2 | 320.8 | 789.9 | 1422 | 24.2 |
+| Published | 359.3 | 223.6 | 809 | 1911 | 23.1 |
 
-- **Independent capacity check:** H100 Offline with the submission's own Offline flags (`--max-num-batched-tokens 4096 --max-num-seqs 1024 --kv-cache-dtype fp8`; KV × 2 for FP8; CNN ISL) gives SpotLab 6049 tok/s vs 5777 published, i.e. **+4.3%**. The stored result, with fixed 778 and LLM-class defaults, was +2.7%. With the CNN ISL and the stored defaults it is 5547 (−4.0%); the published offline value depends on the flags as well.
-- **Interpretation:**
-  - The real H100 is about 4–8% slower per unit of work than AISim's vLLM 0.32-class prices. Published TPOT pins it near 7%. Plausible contributors are vLLM 0.10 (no async scheduling, so CPU step overhead is exposed) and the VM. I can't decompose this further without server logs.
-  - At the knee, dTTFT/dk is about +10% of TTFT per 1% of k.
-  - So the −86% TTFT error is not a TTFT-model error: a 7–8.5% step-time error and the two input fixes account for it.
-- **Shape mismatch:**
-  - The published distribution is more dispersed than SpotLab's at the matching mean: at k = 1.085, p50 287 vs 224 published and p99 1256 vs 1911.
-  - The extra dispersion comes from something SpotLab does not model (run-to-run jitter, the Python per-thread harness, GC). It is unquantified.
-- **Better metric:** the right capacity comparison for MLPerf Server is the highest QPS that meets p99 TTFT ≤ 2 s.
-  - SpotLab: about 44.0 req/s (rate 43.8 gives p99 1.76 s; 44.0 gives 1.96 s).
-  - Published: 39.5.
-  - SpotLab over-predicts Server capacity by about **+11%**.
+- **No single k matches all metrics:**
+  - At k = 1.07, mean TPOT matches, but mean TTFT is 272 vs 359 and p99 is 0.90 vs 1.91 s.
+  - At k = 1.085, mean TTFT matches, but p50 is 287 vs 224 and p99 is 1.26 vs 1.91 s.
+- **What the sweep shows:** the knee is steep, about +10% of mean TTFT per 1% of k. It does not show that a uniform step-time error is the mechanism. The published distribution also has a different shape: lower median and heavier tail. That points to something this replay lacks, such as engine-version behavior, harness jitter or arrival-sequence details. It is unquantified.
+- **Offline is not independent evidence of a Server step-time error.** H100 Offline with the submission's Offline flags gives SpotLab 6049 tok/s vs 5777 published, **+4.7%**. But that run differs from the Server run in:
+  - flags (4096 batched tokens, 1024 seqs);
+  - KV precision (FP8 KV approximated as 2× BF16 capacity, so attention is priced as BF16);
+  - request count (13,368 simulated vs 40,104 in the submission).
+
+  The stored offline result, with fixed 778 and LLM-class defaults, was +2.7%. With the CNN ISL and stored defaults it is 5547 (−4.0%). The offline comparison is flag-sensitive at the ±5% level.
+
+**Max passing target QPS: a one-workload comparison against the submitted target.** MLPerf Server requires p99 TTFT ≤ 2 s and p99 TPOT ≤ 100 ms, each with LoadGen's finite-sample early-stopping check. The submission reports a *passing target* of 39.5. That is a lower bound on the real system's capacity, not its ceiling.
+
+SpotLab replay, 26,736 requests. TPOT p99 is 23.2 ms everywhere (constraint 100 ms), so TTFT decides:
+
+| Target QPS | Lengths, seed | TTFT > 2 s (of 26,736) | p99 TTFT (ms) | Pass? |
+|---:|---|---:|---:|---|
+| 43.0 | perm, seeds 1 / 2 / 3 | 0 / 0 / 0 | 994 / 1280 / 1707 | pass ×3 |
+| 43.5 | perm, seeds 1 / 2 / 3 | 0 / 270 / 967 | 1194 / 2005 / 2451 | pass, fail, fail |
+| 43.8 | iid, seed 1 | 2 | 1762 | pass |
+| 44.0 | iid, seed 1 | 195 | 1963 | pass (p99 under 2 s; 195 < 1% of queries) |
+| 44.0 | perm, seeds 1 / 2 / 3 | 0 / 2858 / 5876 | 1537 / 3107 / 3970 | pass, fail, fail |
+| 44.2 | iid, seed 1 | 2014 | 2315 | fail |
+| 44.2 | perm, seed 1 | 12 | 1825 | pass |
+| 44.4 | perm, seed 1 | 5915 | 2796 | fail |
+
+The "pass" labels check p99 only; LoadGen's early-stopping bound is slightly stricter.
+
+- **Bracket:** the simulated passing target is about **43.0–44.0** QPS, depending on seed and on whether lengths are iid or permuted. That is **+9 to +11%** over the submitted 39.5.
+- **Seed sensitivity:** at the knee, one seed is not enough. At 44.0, the pass/fail outcome flips with the arrival seed.
+- **Caveat:** this is a capacity comparison under a vLLM 0.32-class replay. A benchmark-equivalent estimate would need LoadGen's own query sequence, its early-stopping computation, and the vLLM 0.10 engine.
 
 ### 1.6 L40S Server (published TTFT mean 123.7 ms, TPOT 48.3 ms)
 
@@ -142,14 +190,14 @@ Setup: spotlab-run `--mode ff`; Poisson arrivals with seed 1; ISL drawn from the
 | Stored SpotLab (fixed 778) | 83.0 | 68.9 | 127.2 | 216.2 | 27.9 |
 | + rate 9.37 (scheduled), n 13,368 | 82.5 | 68.5 | 126.2 | 215.8 | 27.6 |
 | + CNN ISL (block 16, FP8 KV × 2: no change) | 99.1 | 84.1 | 175.5 | 291.0 | 31.2 |
-| + k = 1.12 | 128.2 | 107.8 | 233.5 | 383.2 | 42.0 |
+| + k = 1.12 (sensitivity) | 128.2 | 107.8 | 233.5 | 383.2 | 42.0 |
 
 - **Load:** utilization is lower here: 1185 of 1847 tok/s, i.e. 64% of SpotLab's saturated capacity. The ISL fix alone recovers half the TTFT gap.
 - **The TPOT gap is large:** −35%, against −15% on H100.
 - **Offline with the real L40S flags** (`--max-num-batched-tokens 16384 --max-num-seqs 512 --long-prefill-token-threshold 256`, FP8 KV, CNN ISL): 1711 tok/s vs 1642 published, i.e. +4.2%. The stored number was +16%.
 - **Interpretation:**
-  - L40S capacity is about 4% over-predicted, as on H100.
-  - The large Server TPOT gap matches neither that nor a uniform k (k = 1.12 matches the TTFT distribution well but gives TPOT 42 vs 48).
+  - Offline is +4.2% under the submission's flags, with the same caveats as H100 (FP8 KV approximated as capacity only).
+  - The large Server TPOT gap matches no uniform slowdown: k = 1.12 matches the TTFT distribution but gives TPOT 42 vs 48.
   - The leading candidate is FP8 KV attention: FlashInfer with FP8 KV on Ada is not priced by AISim, since the spec is BF16 KV. This is unverified.
 
 ### 1.7 Ruled out (MLPerf)
@@ -164,138 +212,165 @@ Setup: spotlab-run `--mode ff`; Poisson arrivals with seed 1; ISL drawn from the
 
 ## 2. gpt-oss-120b TP1 8k/1k at c32/c64: E2E slower while TTFT is lower
 
-### 2.1 Not SpotLab batch composition
+### 2.1 Observed discrepancy, and what SpotLab/AISim agreement does and doesn't show
 
-- **Agreement with AISim replay:** SpotLab and AISim's own replay, which runs its own vLLM scheduler emulation, agree within 1%:
+- **Observed:** relative to the published hub numbers, simulated TPOT p50 is +14.4% (c32) and +17.5% (c64), and E2E is +12% and +16%.
+- **Agreement with AISim replay:** SpotLab and AISim's own replay agree within 1%:
   - TPOT 23.05 vs 23.26 ms (c32) and 38.60 vs 38.80 ms (c64);
   - throughput within 0.1% (`results.json`).
-- **Step-price reconstruction:** with AISim's step prices (`steps.py`), the closed-loop identity explains SpotLab's numbers exactly:
+- **What the agreement shows:** the integration is consistent. Both run on the same timing tables and similar scheduling assumptions: the bench's 8192-token budget, sync scheduling, fixed lengths. So the agreement **does not** show that those shared assumptions match the hub's real runs.
+- **Bookkeeping check:** SpotLab's own TPOT is reproduced by this identity, given AISim's step prices (`steps.py`):
 
   ```
-  (OSL−1)·TPOT = (OSL−1)·D(B) + (c−1)·P_marg
+  (OSL−1)·TPOT ≈ (OSL−1)·D(B) + (c−1)·P_marg
   ```
 
-  - D(B) is AISim's decode-only step at B running requests and mean context 8704.
-  - P_marg is the extra cost of a step that also carries one 8k prefill chunk.
-  - Each request's 1023 decode steps contain the prefills of the other c − 1 clients once each.
-- **The prices:**
-  - D(32) = 17.07 ms, D(64) = 26.58 ms;
-  - isolated 8k prefill: 213.8 ms.
-  - Note that AISim's Operations dispatch prices a mixed step as one forward pass. The decode rows ride inside the prefill GEMMs; it is not additive.
-- **Solving SpotLab's TPOT for P_marg:**
-  - c32: 197 ms;
-  - c64: 195 ms;
-  - expected 213.8 − D ≈ 197, so it matches.
-- **Conclusion:** the composition (one 8k chunk of 8161 tokens alongside the decodes, then a 31-token tail) is what AISim's replay also forms. The cost comes entirely from the per-step prices.
+  - D(B) is AISim's decode-only step at B = c running and mean context 8704.
+  - P_marg is the extra cost of a step that carries one 8k chunk.
+  - **Prices:** D(32) = 17.07 ms, D(64) = 26.58 ms, isolated 8k prefill 213.8 ms. AISim's Operations dispatch prices a mixed step as one forward pass, not additively.
+  - **Solved for P_marg from SpotLab's TPOT:** c32 197 ms, c64 195 ms, as expected (213.8 − D).
+  - **Scope:** this is a check of SpotLab's own accounting. It assumes a fixed decode batch and exactly one mixed-prefill contribution per other client. Those assumptions hold in SpotLab's steady stagger; they are unverified for the real runs.
 
-### 2.2 Not harness inputs
+### 2.2 Inputs checked; the budget is material and unknown
 
-- **Workload shape:** fixed 8192/1024, `random` (hub totals are exact multiples), closed loop.
-- **n:** n = 5C (first pass; p50 unchanged).
-- **max_num_seqs:** 1024, not binding.
-- **KV:** not binding at c32/c64 (32 or 64 × 9.2k tokens ≪ 1.9 M).
-- **Budget:** the only unknown input is the hub's `max_num_batched_tokens`.
-  - At c32, 16384 gives TPOT 22.13 (−4%) and 32768 gives 21.07 (−9%), because AISim's MoE cost per token is sublinear at 16k tokens.
-  - Neither closes the TPOT gap without overshooting TTFT (1440 ms at 32768 vs 1062).
-- **Routing distribution:** AISim prices the gpt-oss MoE with `workload_distribution = "power_law_1.2"` (spec JSON). Switching the spec to `balanced` makes things worse: TPOT 34.2 ms at c32, because D(32) becomes 29.9 ms. `power_law_1.01` is within 1–5% of the default. Routing is not the lever.
+| Input | Finding |
+|---|---|
+| Lengths | Fixed 8192/1024, `random`; hub totals are exact multiples |
+| n | 5C (first pass; p50 unchanged) |
+| `max_num_seqs` | 1024, not binding |
+| KV capacity | Not binding at c32/c64 |
+| Routing | AISim prices the gpt-oss MoE with `workload_distribution = "power_law_1.2"` (spec JSON). With `balanced` it gets worse: c32 TPOT 34.2 ms, D(32) 29.9 ms. `power_law_1.01` is within 1–5% of the default. Routing is not the lever |
 
-### 2.3 The residual is in AISim's TP1 step prices
+- **Budget: material and unknown.** At c32 the hub's `max_num_batched_tokens` changes TPOT by 4–9% in SpotLab:
+  - 16384: TPOT 22.13 ms, TTFT 1011 ms;
+  - 32768: TPOT 21.07 ms, TTFT 1440 ms;
+  - published: TPOT 20.15 ms, TTFT 1062 ms.
+- **Consequence:** batch composition (chunking, how many prefills share a step) is therefore not pinned down, and §2.3 cannot treat it as known.
+
+### 2.3 Where the discrepancy sits: not localized
 
 - **Published inputs to the identity:**
   - c32: 1023 · 20.15 ms = 20.61 s;
-  - c64: 1023 · 32.85 ms = 33.60 s;
-  - saturated c256 (B = throughput × TPOT = 177 rows per step, 2.226 req/s, 12.89 steps/s).
-- **Two readings** of the identity are consistent with these points:
+  - c64: 1023 · 32.85 ms = 33.60 s.
+- **Two readings,** each **conditional** on the real runs having SpotLab's composition: fixed B = c and one 8k chunk per other client per lifetime, with the 8192 budget.
 
-| Reading | Implied real | vs AISim |
+| Reading | Implied | vs AISim |
 |---|---|---|
-| (a) Decode priced right, prefill too expensive | P_marg = 101.6 ms (c32) and 101.7 ms (c64) | −48% |
-| (b) Prefill priced right (P_marg ≈ 197 ms), decode too expensive | D(32) = 14.2 ms; D(64) = 20.7 ms; D(177) = 43.6 ms; 1k/1k c512: D(512) = 52.0 ms | −17%; −22%; −1%; −9.5% |
+| (a) Decode priced right | P_marg = 101.6 ms (c32), 101.7 ms (c64) | −48% |
+| (b) Mixed-prefill cost priced right (P_marg ≈ 197 ms) | D(32) = 14.2 ms, D(64) = 20.7 ms | −17%, −22% |
 
-- **Reading (a) is ruled out:**
-  - It needs the saturated point's P_marg to be about 190 ms, not 102.
-  - It would make a TP1 8k prefill (~120 ms) faster than published TP4/TP8 TTFTs allow: TP8 c1 8k is 82.9 ms, of which ~58 ms is GPU prefill (§3).
-- **Reading (b) is consistent with everything**, but it localizes the error to TP1 decode at small batch.
-  - The same identity at **TP4** (D(16) = 5.00, D(32) = 6.27, D(64) = 8.96 ms; P8k 83.4 ms) gives implied real decode steps of +6.5% (c16), −2% (c32) and −4% (c64).
-  - TP4 is therefore fine, and the issue is specific to the TP1 tables.
-- **Where the cost sits:**
-  - In AISim's TP1 B = 32 decode step, the MoE is 12.36 of 17.07 ms (36 layers × 0.343 ms, measured "silicon", kernel `vllm_gptossmxfp4moe_triton_oaitritonmxfp4expertsmonolithic`).
-  - The measured TP1 MoE curve jumps from 0.343 ms (32 tokens) to 0.514 ms (48 tokens) and 0.527 ms (64 tokens).
-  - The same shape appears in the vLLM 0.19, 0.24, 0.25, 0.30 and 0.32 data (±10%), so it is not a version artifact of the pin.
+- **Evidence that leans toward (b):**
+  - The saturated c256 point is consistent with P_marg ≈ 194 ms and D within ~1% of AISim. This uses B ≈ throughput × median TPOT = 177 rows. That is an occupancy proxy, not an observed batch size or step clock, so this is weak evidence.
+  - The same identity at TP4 implies decode within −4…+6.5% of AISim (c16–c64).
+- **Why neither reading is established:**
+  - Published medians reveal neither the batch composition nor the step clock.
+  - The budget alone moves c32 TPOT by 4–9%.
+  - A ~120 ms TP1 8k prefill is **not** excluded by the TP8 numbers. TP8 TTFT does not bound TP1 prefill tightly enough.
+  - The earlier claim that reading (a) is ruled out is withdrawn.
+- **AISim op detail, for whoever follows this up:**
+  - In AISim's TP1 B = 32 decode step, the MoE is 12.36 of 17.07 ms (36 × 0.343 ms, "silicon", kernel `vllm_gptossmxfp4moe_triton_oaitritonmxfp4expertsmonolithic`).
+  - The TP1 MoE table jumps from 0.343 ms (32 tokens) to 0.514 ms (48) and 0.527 ms (64). The jump appears in the vLLM 0.19–0.32 data alike (±10%).
+- **Measurement that would localize it:** on one H200 at TP1, using the hub's actual vLLM version, budget and scheduler settings, record per-step wall times (vLLM step-level timing or an nsys trace) for:
+  1. decode-only steps at B = 32 and 64, context ~8.7k;
+  2. mixed steps at the same B carrying one 8161-token chunk (and the 31-token tail);
+  3. a pure 8k prefill.
+
+  These are matched row counts, contexts and chunk sizes, compared against `steps.py` prices. In addition, the engine admission log for the c32/c64 runs would give the real batch composition.
 - **Limitation statement (no AISim refit, by policy):**
 
-  > For gpt-oss-120b at TP1 on H200, AISim (pin c231f32b, vLLM 0.32 op data) over-prices closed-loop decode TPOT by 14–17.5% at 32–64 concurrent 8k/1k requests. That puts end-to-end latency 12–16% high and throughput 9–14% low. The published aggregates are consistent with AISim's 8k prefill price and with decode steps that cost 17–22% less than AISim's at batch 32–64 (within ~1% at batch ~180). TP4 is within −4…+12%. SpotLab reproduces AISim's own replay within 1%, so this is an AISim calibration limit, not a SpotLab effect. Treat TP1 gpt-oss latency at low-to-mid concurrency as pessimistic by ~15%.
-
-- **What is still open:**
-  - which op (MoE GEMM tile choice at M = 32–64, or attention) is off;
-  - the published aggregates can't separate them, and separating them needs per-step timings from a real run.
+  > For gpt-oss-120b at TP1 on H200, SpotLab (like AISim's own replay, pin c231f32b, vLLM 0.32 op data) gives closed-loop 8k/1k TPOT 14–17.5% above the published NVIDIA hub values at 32–64 concurrent requests. That is end-to-end latency 12–16% high and throughput 9–14% low. The cause is not localized: AISim step prices (decode or mixed-prefill), the hub's unknown scheduler budget, and batch composition are all candidates. TP4 points are within −10…+7% on TPOT. Treat TP1 gpt-oss latency at low-to-mid concurrency as possibly pessimistic by ~15%.
 
 ## 3. gpt-oss 8k prefill at low concurrency (TP4 c2: 90 vs 141 ms)
 
-### 3.1 AISim's 8k prefill price is consistent once the frontend is counted
+### 3.1 The TTFT clock includes the frontend; its size is a fitted estimate
 
-| Point (published) | 1k TTFT | 8k TTFT | AISim prefill 1k / 8k | Gap 1k / 8k |
+- **Clock (confirmed):** for streaming text completions, `vllm bench serve` acquires its concurrency slot, starts the timer just before the POST, and stops it on the first qualifying SSE chunk (`vllm/benchmarks/lib/endpoint_request_func.py`). Server-side text tokenization of the prompt is therefore inside client TTFT. Dataset preparation and semaphore wait are outside it.
+
+| Point (published) | 1k TTFT | 8k TTFT | AISim prefill 1k / 8k | Residual 1k / 8k |
 |---|---:|---:|---:|---:|
-| TP8 c1 (no other client) | 22.4 | 82.9 | 14.9 / 57.8 | 7.5 / 25.1 |
-| TP4 c2 (SpotLab c2: 30.8 / 90.5) | 37.7 | 140.8 | 22.2 / 83.4 | 7.2 (vs SpotLab) / 50.3 |
+| TP8 c1 | 22.4 | 82.9 | 14.9 / 57.8 | 7.5 / 25.1 |
+| TP4 c2 (SpotLab c2: 30.8 / 90.5) | 37.7 | 140.8 | 22.2 / 83.4 | 6.9 / 50.3 (vs SpotLab) |
 
-- **TP8 slope:** going from 1k to 8k at TP8 c1 widens the gap by 17.6 ms over 7168 tokens, i.e. **2.46 µs/token**, with a fixed part of ~5.0 ms. Two independent sources match this slope:
-  - AISim's own host-cost evidence (`third_party/aisim/benchmarks/evidence/host-cost-tokenization-20261118/README.md`): vLLM tokenization plus block hashing costs 1.53–1.89 µs/token on B300 hosts, and H200 hosts run 1.01–1.60× slower (median 1.26), so ~1.9–2.4 µs/token.
-  - My measurement of the gpt-oss tokenizer on a vLLM-bench-style random prompt (random token IDs decoded to text): 25.8 ms for 8192 tokens (3.06 µs/token) and 2.6 ms for 1k, on this box's slower Skylake VM.
-- **Frontend estimate:** vLLM's frontend therefore costs 5 ms + 2.46 µs × ISL: 7.5 ms at 1k and 25.2 ms at 8k.
-  - At TP8 c1, AISim prefill plus this frontend reproduces both points. The fit has two points and two parameters, but the slope is independently confirmed.
-  - At TP4 c2 1k: 30.8 + 7.5 = 38.3 vs 37.7 ms (independent check).
-- **No MoE-specific prefill bias:** this matches the first pass's Llama-70B observation (1k −3%, 20k +11%).
-- **Coverage:** `ctxops.py` shows the TP4 8k prefill as MoE 49.8 ms ("silicon", measured) + 2 × 8.6 ms MoE dispatch ("silicon") + attention 6.7 ms ("mixed": partly measured, partly interpolated) + small GEMMs. MoE is 60% of the step, and it is measured at exactly 8192 tokens, so no extrapolation is involved. AISim's per-op coverage fractions are not populated (`[0.0, 0.0]`).
+- **Frontend fit (two-point residual fit):** two TP8 c1 residuals and two parameters give `5.0 ms + 2.46 µs × ISL`. That is 7.5 ms at 1k and 25.2 ms at 8k. A two-point fit has no degrees of freedom left: it reproduces TP8 c1 by construction.
+- **Uncertainty:**
+  - **Slope:** independent sources support only its order of magnitude:
+    - AISim's host-cost evidence: ~1.9–2.4 µs/token for vLLM on H200 hosts, but idle, single-thread, on AgentX chat text;
+    - my measurement of the gpt-oss tokenizer on random-token text: 3.06 µs/token at 8k, but on a slower Skylake VM, not the hub's host.
+    - A plausible range is ~1.9–3.1 µs/token, i.e. **±6 ms** at 8k.
+  - **Intercept:** it absorbs everything else that differs at 1k, so it is uncertain by several ms.
+  - **Data quality:** the TP8 c1 1k record is weak. It reports only 4,755 input tokens over 5 requests (nominal 5,120), so its residual carries extra error.
+  - **Overall:** the 8k frontend term is **~25 ± 8 ms**.
+- **AISim's 8k prefill:** with this term, AISim's 8k prefill needs no correction at TP8 c1, which has no other client. The TP4 8k prefill breakdown (`ctxops.py`):
+  - MoE 49.8 ms (measured at exactly 8192 tokens);
+  - 2 × 8.6 ms MoE dispatch;
+  - attention 6.7 ms (partly measured, partly interpolated);
+  - small GEMMs.
 
-### 3.2 The TP4 c2 residual is closed-loop phase locking caused by the frontend delay
+  AISim's per-op coverage fractions are not populated. The "AISim prefill is fast at 8k" hypothesis (R3 of the first pass) is not supported, but it is not excluded either within the ±8 ms frontend uncertainty.
 
-- **Naive sum:** SpotLab c2 + frontend = 90.5 + 25.2 = 115.7 ms, which leaves 25 ms.
-- **Published hint:** TP8 c1 → c2 adds 26.5 ms, roughly half a prefill (57.8 / 2).
-- **Mechanism:**
-  - In SpotLab's deterministic closed loop with zero client gap, the two clients settle into a stagger of one prefill step and never collide again (per-request trace: TTFT 90.3 / 90.7 ms every cycle).
-  - With a real frontend delay (> one 3 ms decode step), a finishing request's successor reaches the engine only after the other client's last decode step.
-  - The two clients therefore finish one decode step apart and re-arrive together, and one waits for the other's prefill each cycle: mean ≈ frontend + 1.5 P.
-- **Reproduction in SpotLab:** setting the session gap to 25.2 ms (`closed_var.py gap=0.0252`) and adding it back to TTFT gives:
-  - TP4 c2 8k: 123.9 + 25.2 = **149 ms** vs 140.8 published (+6%);
-  - TP4 c2 1k: 30.8 + 7.5 = 38.3 vs 37.7.
-- **Conclusion:** frontend tokenization (~20 ms) plus fixed frontend cost (~5 ms), together with the phase effect it causes (~33 ms), explain the 51 ms gap. AISim's 8k prefill pricing is not the cause.
+### 3.2 TP4 c2: consistent with several mechanisms
 
-### 3.3 The same mechanism at higher concurrency (for the async-scheduling work)
+- **Modeling convention (revised):** the frontend time is **pre-admission service**. It starts when the client sends, and it runs while the request already holds its client slot. So it belongs inside both TTFT and E2E. In the closed-loop harness it is represented as a deterministic predecessor gap of 25.2 ms, with release delayed by the gap, and the gap is added back to TTFT and to E2E.
+- **Response-side delays are excluded on purpose:** detokenization, SSE delivery and client parsing come after the request's last engine step. They delay the successor and are not part of this term. Shifting them into pre-admission time would change batching. They are not modeled here, and they should be modeled separately if at all.
 
-TTFT p50 in ms. The "+ frontend" column is the closed loop with the frontend delay as client gap, plus that delay added back.
+TP4 8k c2, TTFT p50:
 
-| Point | Published | SpotLab (stored) | + frontend |
-|---|---:|---:|---:|
-| TP4 8k c16 | 547 | 261 | 617 |
-| TP4 8k c32 | 560 | 261 | 608 |
-| TP4 8k c64 | 567 | 260 | 433 |
-| TP1 8k c32 | 1062 | 681 | 907 |
-| TP1 8k c64 | 1060 | 681 | 682 |
-| TP4 1k c16 | 207 | 104 | 125 |
-| TP4 1k c64 | 290 | 161 | 161 |
-| TP4 1k c256 | 308 | 163 | 163 |
+| Variant | Engine p50 | Client p50 |
+|---|---:|---:|
+| Published | | **140.8** |
+| SpotLab, zero gap, budget 8192 (stored) | 90.5 | 90.5 (115.7 with the frontend added but no phase effect) |
+| SpotLab, frontend as pre-admission gap 25.2 ms, budget 8192 | 123.9 | **149.1** |
+| SpotLab, zero gap, budget **16384** | 146.4 | **146.4** |
+| SpotLab, 1k c2 with gap 7.5 ms | 30.8 | 38.3 (published 37.7) |
 
-- **What it shows:** the frontend's phase effect is large where prompts are long and concurrency is low to medium. It is idealized here: SpotLab is deterministic, and real jitter partly unlocks clients.
-- **Caveat:** it is not additive with the first pass's async-scheduling estimate; both act through the closed loop's phase.
-- **Separate observation:** `max_num_batched_tokens = 16384` alone (budget pairs of 8k prompts) also reproduces the TP1 c32 plateau (1011 vs 1062 ms) and slightly lowers TPOT. The hub's budget is unknown.
-- **Recommendation:** before attributing the plateau to async scheduling, the async model should be evaluated together with a frontend delay of `5 ms + 2.46 µs × ISL` (gpt-oss, vLLM, H200 host). That expression is the TP8-fitted value above.
+- **What the runs show:**
+  - With the 8192 budget and zero gap, SpotLab's two clients settle into a stagger of one prefill step and never collide (per-request trace: 90.3 / 90.7 ms every cycle).
+  - A pre-admission gap longer than a decode step makes them re-arrive together, so one waits for the other's prefill.
+  - A 16k budget instead prefills both in one step.
+  - Both variants land within 4–6% of the published value, and async scheduling (out of scope here) is a third candidate.
+  - Published TP8 c1 → c2 adds 26.5 ms, roughly half an 8k prefill. That is consistent with any mechanism in which the two clients' prefills collide.
+- **Conclusion:** the gap is consistent with frontend time inside the TTFT clock plus a client-collision mechanism. Pre-admission phase shift, a larger budget and async scheduling are all candidates. Distinguishing them needs engine-admission timestamps and step traces from a real run. **Phase locking is not established as the cause.**
+
+### 3.3 Higher concurrency (for the async-scheduling work)
+
+TTFT p50 in ms. "+ frontend" is the closed loop with a 25.2 ms (8k) or 7.5 ms (1k) pre-admission gap, added back to TTFT. "16k budget" uses zero gap.
+
+| Point | Published | SpotLab (stored) | + frontend | 16k budget | First-pass async estimate |
+|---|---:|---:|---:|---:|---:|
+| TP4 8k c16 | 547 | 261 | 617 | 302 | ~350 |
+| TP4 8k c32 | 560 | 261 | 608 | | ~350 |
+| TP4 8k c64 | 567 | 260 | 433 | 452 | ~350 |
+| TP1 8k c32 | 1062 | 681 | 907 | 1011 | ~907 |
+| TP1 8k c64 | 1060 | 681 | 682 | 1189 | ~907 |
+| TP4 1k c16 | 207 | 104 | 125 | | |
+| TP4 1k c64 | 290 | 161 | 161 | | |
+| TP4 1k c256 | 308 | 163 | 163 | | |
+
+- **Effect sizes:** each mechanism moves some points by amounts comparable to the gap, and none fits all points. The frontend phase effect is idealized: SpotLab is deterministic, and real jitter partly unlocks clients.
+- **Interaction:** the mechanisms interact through the closed loop's phase, so they are not additive.
+- **Recommendation:** evaluate budget, async scheduling and a pre-admission frontend delay jointly, with uncertainty on the delay (`5 ms + 2.46 µs × ISL`, ±8 ms at 8k). Before attributing the plateau to any one of them, check against engine-admission and step traces where available.
 
 ## 4. Recommended changes (not made here)
 
 1. **MLPerf points (`tools/validation/bench/points.json:12,23`):**
-   - Use the CNN/DM ISL distribution (generate it with `cnn_isl.py`; store it under `data/`), rate = scheduled QPS, and n = 26,736 (H100) / 13,368 (L40S).
-   - For the H100 Server point, use `max_num_batched_tokens 1024`, `max_num_seqs 512` and `long_prefill_token_threshold 256`. Today `bench.py:212` hard-codes the threshold to 0, so it needs a per-scenario override.
-   - For the offline points, use the submission's own flags and FP8 KV.
-   - Add "max QPS at p99 TTFT ≤ 2 s" as the Server metric next to mean TTFT, and label mean TTFT at the knee as capacity-sensitive.
+   - Replay the CNN/DM length distribution (lengths from `cnn_isl.py`, issued as back-to-back permutations, stored under `data/`), with rate = scheduled QPS and n = 26,736 (H100) / 13,368 (L40S).
+   - For the H100 Server point, use `max_num_batched_tokens 1024`, `max_num_seqs 512`, `long_prefill_token_threshold 256`. `bench.py:212` hard-codes the threshold to 0, so it needs a per-scenario override.
+   - For the offline points, use the submission's own flags.
+   - Label these replays "vLLM 0.32-class with submitted flags; fixed OSL 128".
+   - Report the simulated max passing target QPS (both constraints, several seeds) next to mean TTFT, and label mean TTFT at the knee as capacity-sensitive.
 2. **Closed-loop hub points:**
-   - Model frontend time as a per-request client-side delay (`gap_s` = frontend time, added back to TTFT) of `5 ms + 2.46 µs × ISL`, as a labeled sensitivity.
-   - A frontend model in SpotLab proper (tokenization queue before admission) is a design change. It needs review first, and must be coordinated with the async-scheduling work.
+   - Add the frontend as a labeled pre-admission sensitivity, inside TTFT and E2E, with its uncertainty, next to budget and async variants.
+   - A frontend model in SpotLab proper is a design change. It needs review first and coordination with the async-scheduling work.
 3. **Limitation text** for gpt-oss TP1: §2.3.
 
 ## 5. Still open
 
-- **H100 Server's remaining ~7% step-time gap:** vLLM 0.10 vs 0.32-class prices, sync scheduling, VM. Its wider TTFT tail (p99 1.9 s vs 1.26 s at the same mean) is also open.
+- **H100 Server:** the remaining mean and tail gap. Simulated 141–143 ms vs 359 ms; p99 0.42–0.46 s vs 1.91 s. Candidates:
+  - vLLM 0.10.0 engine behavior (sync scheduling, kernels);
+  - the VM;
+  - harness jitter;
+  - generated-length distribution;
+  - LoadGen's exact query sequence.
 - **L40S Server TPOT (−35% after corrections):** FP8 KV attention is suspected but unverified.
-- **Which AISim TP1 op over-prices decode at batch 32–64:** this needs per-step timings from real hardware.
-- **Real-system jitter:** how much of §3.3's phase locking survives it, and how it combines with async scheduling.
+- **gpt-oss TP1:** which of AISim decode pricing, AISim mixed-prefill pricing, budget or composition produces the 14–17.5% TPOT gap. The measurement that would settle it is in §2.3.
+- **Closed-loop TTFT:** the joint attribution among frontend pre-admission time, scheduler budget and async scheduling.
