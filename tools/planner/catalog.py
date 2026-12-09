@@ -107,6 +107,10 @@ class ILModel:
     hidden_dim: int = 0
     # Bytes per attention-projection weight (the first weight stream's precision).
     attn_weight_precision: float = 2.0
+    # Block-scale bytes of block-quantized weight streams (`scale = { group = g, bytes = b }`: one
+    # b-byte scale per g parameters, b = 1 by default as in the Rust BlockScale), not in
+    # `weight_bytes`; vLLM loads them (`load_bytes_per_rank`).
+    scale_bytes: float = 0.0
 
     def mla_kv_bytes_per_token_per_rank(self, dcp: int = 1) -> float:
         """Average rank-local bytes per logical token across a complete DCP stripe.
@@ -151,6 +155,11 @@ class ILModel:
                 b += count * 2 * self.hidden_dim * hd * self.attn_weight_precision * (1.0 - kvh / tp)
         return b
 
+    def load_bytes_per_rank(self, tp: int) -> float:
+        """Weight bytes vLLM loads on one of ``tp`` ranks: `weight_bytes_per_rank` plus the
+        block scales."""
+        return self.weight_bytes_per_rank(tp) + self.scale_bytes / tp
+
     def weight_bytes_per_rank(self, tp: int) -> float:
         """Resident weight bytes on one of ``tp`` ranks: an even share plus the replicated K/V
         projections (`kv_proj_replicated_bytes`)."""
@@ -160,9 +169,13 @@ class ILModel:
 def load_il_model(path: Path) -> ILModel:
     d = tomllib.loads(Path(path).read_text())
     wb = 0.0
+    scales = 0.0
     experts = None
     for w in d.get("weights", []):
         wb += float(w.get("resident_params", 0)) * BYTES_PER.get(w.get("precision", "bf16"), 2.0)
+        sc = w.get("scale") or {}
+        if sc.get("group"):  # Rust BlockScale { group, bytes = 1.0 }
+            scales += float(w.get("resident_params", 0)) * float(sc.get("bytes", 1.0)) / int(sc["group"])
         r = w.get("routing")
         if r and r.get("routed_experts"):
             experts = int(r["routed_experts"])
@@ -193,7 +206,7 @@ def load_il_model(path: Path) -> ILModel:
             if "heads" in layer:
                 heads.append(int(layer["heads"]))
     return ILModel(d.get("name", Path(path).stem), int(d["max_seq_len"]), wb, heads, kvh, experts, kvl, other,
-                   attn_wb, mla_kv, sum(int(layer.get("count", 1)) for layer in layers), hidden, wprec)
+                   attn_wb, mla_kv, sum(int(layer.get("count", 1)) for layer in layers), hidden, wprec, scales)
 
 
 def il_gpus_per_node(root: Path, il_hw: str) -> Optional[int]:

@@ -542,7 +542,10 @@ def budget_report(lines: List[dict], index: Dict[str, dict], runs_dir: Path, cpu
     done_s = sum(((_timing(runs_dir, e) or {}).get("wall_s") or 0.0) for e in index.values() if e.get("status") == "ok")
     remaining_s = 0.0
     unknown = 0
-    bad = ff_infeasible(index)
+    # Only this plan's failure-free results gate its failure runs (as in Runner._skip_infeasible):
+    # a shared runs_dir may hold another plan's run of the same candidate and cell.
+    bad = ff_infeasible({l["planner_key"]: index[l["planner_key"]] for l in lines
+                         if l["mode"] == "failure_free" and l["planner_key"] in index})
     for l in lines:
         if l["status"] != "planned" or is_done(index.get(l["planner_key"]), retry_errors=False):
             continue
@@ -618,6 +621,11 @@ class Runner:
                                      lambda: default_data_root(self.root), ".")
         self.prefixes = path_prefixes(po, self.root, self.data_root, Path(opts.plan_dir).resolve())
         self.relocated = any(old != new for old, new in self.prefixes)
+        # planner_keys of the current plan's failure-free runs (set by `run`): the only index
+        # entries that may gate this plan's failure runs. The index outlives plans; an entry
+        # another plan wrote (another serving config, e.g. KV capacity, hence another
+        # planner_key) must not skip a run of this one.
+        self._plan_ff_keys: Optional[set] = None
 
     def _needs_relocation(self, lines: List[dict]) -> bool:
         """Whether any planned run config holds a path that relocation rewrites."""
@@ -651,8 +659,8 @@ class Runner:
             # planner key / run id: reduce where the plan was made (or run --ignore-budget).
             raise BudgetExceeded("over budget, and the plan was made on another host: apply the reduction "
                                  "rules there (python -m tools.planner run/budget) or pass --ignore-budget")
-        failure_seen = any(e.get("status") == "ok" and (e.get("meta") or {}).get("mode") != "failure_free"
-                           for e in index.values())
+        failure_seen = any(index[l["planner_key"]].get("status") == "ok"
+                           for l in lines if l["mode"] != "failure_free" and l["planner_key"] in index)
         if failure_seen:
             raise BudgetExceeded("over budget and failure results exist: reduction rules can no longer be applied")
         rules = self._budget().get("reduction_rules") or []
@@ -795,7 +803,9 @@ class Runner:
         meta = line["meta"]
         if meta["mode"] == "failure_free" or "frontier" in meta:
             return False
-        for e in index.values():
+        for k, e in index.items():
+            if self._plan_ff_keys is not None and k not in self._plan_ff_keys:
+                continue
             em = e.get("meta") or {}
             ff_cands = [em.get("candidate_key")] + [s.get("candidate_key") for s in em.get("ff_siblings") or []]
             if (em.get("mode") == "failure_free" and meta["candidate_key"] in ff_cands
@@ -839,6 +849,7 @@ class Runner:
             key = line["planner_key"]
             if key in index and _stale_field(line, index[key]):
                 del index[key]
+        self._plan_ff_keys = {l["planner_key"] for l in lines if l["mode"] == "failure_free"}
         sharded = self.o.shard is not None and self.o.shard[1] > 1
         if self.o.only not in (None, "failure_free", "failure"):
             raise ValueError(f"only must be 'failure_free' or 'failure', not {self.o.only!r}")

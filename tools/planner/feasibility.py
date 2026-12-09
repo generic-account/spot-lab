@@ -211,6 +211,101 @@ def vllm_batch_defaults(ctx: Context, gpu: str, *, max_model_len: int, dp_attent
     return {"max_num_seqs": seqs, "max_num_batched_tokens": tokens, "batch_tier": tier, "vllm_version": ver}
 
 
+# [timing].kv_sizing: KV pool per replica on the coverage path. "aisim" (default) keeps the
+# coverage tuple's aisim.capacity.estimate_num_gpu_blocks figure. A tools/kv_sizing.PROFILES
+# name ("vllm_le_0.19", "vllm_0.32") is an OPT-IN sensitivity that follows vLLM's startup sizing
+# (docs/design/ttft-kv-sizing.md); its reserve constants are empirical (fitted to startup logs).
+DEFAULT_KV_SIZING = "aisim"
+
+
+def kv_sizing_name(tm: dict) -> str:
+    from tools import kv_sizing as K
+
+    return K.check_name(str(tm.get("kv_sizing", DEFAULT_KV_SIZING)))
+
+
+def _needs_defaults(rc: RoleChoice, tm: dict) -> bool:
+    return (VLLM_DEFAULT in (tm.get("max_num_seqs", VLLM_DEFAULT), tm.get("max_batched_tokens", VLLM_DEFAULT))
+            or rc.scheduler_profile == KV_DERIVED)
+
+
+def scheduler_inputs(rc: RoleChoice, ctx: Context, gpu: str, model: ILModel) -> dict:
+    """The scheduler limits the run config emits for this role, BEFORE any `kv_derived` cap:
+    v2 the [timing] values as given (run_config.scheduler_section: defaults 256 / 8192); v3 the
+    integer [timing] overrides, else vLLM's per-hardware defaults (``vllm_batch_defaults``,
+    whose KeyError propagates)."""
+    tm = ctx.timing
+    if not ctx.v3:
+        return {"max_num_seqs": int(tm.get("max_num_seqs", 256)),
+                "max_num_batched_tokens": int(tm.get("max_batched_tokens", 8192))}
+    out: dict = {}
+    if _needs_defaults(rc, tm):
+        out = vllm_batch_defaults(ctx, gpu, max_model_len=model.max_seq_len, dp_attention=rc.dp_attention,
+                                  ep=rc.ep, tp=rc.tp)
+    if tm.get("max_num_seqs", VLLM_DEFAULT) != VLLM_DEFAULT:
+        out["max_num_seqs"] = int(tm["max_num_seqs"])
+    if tm.get("max_batched_tokens", VLLM_DEFAULT) != VLLM_DEFAULT:
+        out["max_num_batched_tokens"] = int(tm["max_batched_tokens"])
+    return out
+
+
+def _vllm_kv_pool(rc: RoleChoice, ctx: Context, t: InstanceType, model: ILModel, var: "Variant", cov,
+                  der: dict):
+    """vLLM's startup KV pool per rank for this role (tools/kv_sizing.py), or None with
+    ``der["kv_sizing_fallback"]`` set when a profile was asked for but does not apply (the
+    coverage figure is kept). Inputs: the emitted scheduler limits (``scheduler_inputs``; a
+    `kv_derived` cap is applied later to those limits, so the pool is sized at the uncapped
+    max_num_seqs: the larger sampler reserve, i.e. conservative). Loaded weights: logged for
+    (profile, checkpoint label, GPU, TP, EP) when the role runs the checkpoint's precision; else
+    the IL TOML's bytes (weights + block scales) when the IL TOML is that precision (checkpoint,
+    or a named variant with its own TOML); else the coverage tuple's AISim per-rank weights
+    (runtime quantization of a checkpoint TOML)."""
+    from tools import kv_sizing as K
+
+    tm = ctx.timing
+    name = kv_sizing_name(tm)
+    if name == "aisim":
+        return None
+    prof = K.PROFILES[name]
+    entry = ctx.model_entry
+    vocab = entry.get("vocab_size") or (entry.get("pp") or {}).get("vocab_size")
+    tp = max(rc.tp, 1)
+    why = None
+    sched = None
+    if int(tm.get("kv_blocks", 0) or 0) > 0:
+        why = "explicit_kv_blocks"  # [timing].kv_blocks wins: the profile is not applied
+    elif model.has_non_attention_kv or model.mla_kv_bytes_per_stored_token is not None:
+        why = "kv_layout_not_gqa"
+    elif not vocab:
+        why = "no_vocab_size"
+    elif tm.get("backend", "vllm") != "vllm":
+        why = f"backend:{tm.get('backend')}"
+    else:
+        try:
+            sched = scheduler_inputs(rc, ctx, t.gpu, model)
+        except KeyError:
+            why = "no_scheduler_defaults"
+    if why is None:
+        why = prof.unsupported(t.gpu, tp, sched["max_num_batched_tokens"])
+    checkpoint = var.coverage_precision == "checkpoint"
+    if checkpoint or var.name:
+        fallback = K.Weights(model.load_bytes_per_rank(tp), "il_toml")
+    elif cov.weights_gib_per_rank is not None:
+        fallback = K.Weights(float(cov.weights_gib_per_rank) * GIB, "aisim_coverage")
+    else:
+        why = why or f"no_weights_for_precision:{var.coverage_precision}"
+    if why is not None:
+        der["kv_sizing_fallback"] = why
+        return None
+    w = K.resolve_weights(prof, var.coverage_label if checkpoint else None, t.gpu, tp, rc.ep, fallback)
+    big = 10 * model.max_seq_len  # past every window: the per-token growth is the full-attention bytes
+    full = model.kv_bytes_per_rank(big + 1, tp) - model.kv_bytes_per_rank(big, tp)
+    return K.size_pool(prof, total_gib=K.DEVICE_TOTAL_GIB[t.gpu], weights=w, max_num_seqs=sched["max_num_seqs"],
+                       max_num_batched_tokens=sched["max_num_batched_tokens"], vocab=int(vocab),
+                       full_bytes_per_token=full, block_size=max(int(tm.get("kv_block_size", 16)), 16),
+                       overrides=K.Overrides.from_timing(tm))
+
+
 def _il_hardware(t: InstanceType, ctx: Context, der: dict, reasons: List[str]) -> None:
     """IL hardware. "auto": spotlab-run derives it (GPU spec must exist). Explicit hardware: the
     IL hardware's gpus_per_node must equal the instance's GPUs."""
@@ -345,6 +440,8 @@ def check_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
         free = hbm * (1 - ctx.workspace_frac) - (model.weight_bytes
                                                   + (tp - 1) * model.attn_weight_bytes) / tp
         der["fit_source"] = "il_toml_dp_attention"
+        if kv_sizing_name(tm) != "aisim":
+            der["kv_sizing_fallback"] = "dp_attention"
         per_tok = model.kv_bytes(1)
         der["kv_tokens_per_replica"] = tp * int(max(free, 0) / per_tok) if per_tok > 0 else 0
         need = model.kv_bytes(max_unit)
@@ -355,15 +452,27 @@ def check_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
     elif cov is not None and cov.kv_tokens_per_replica is not None:
         if cov.fits is False:
             reasons.append("hbm_fit:weights")
-        der["kv_tokens_per_replica"] = int(cov.kv_tokens_per_replica)
-        der["fit_source"] = "coverage"
-        if cov.kv_tokens_per_replica < max_unit:
-            reasons.append(f"hbm_fit:kv_one_max_unit:{cov.kv_tokens_per_replica}<{max_unit}")
+        pool = _vllm_kv_pool(rc, ctx, t, model, var, cov, der)
+        if pool is None:
+            kv_tok = int(cov.kv_tokens_per_replica)
+            der["fit_source"] = "coverage"
+        else:
+            kv_tok = pool.tokens  # per rank = per replica: each rank holds every token for its heads
+            der["fit_source"] = f"coverage+{pool.profile}"
+            der["kv_tokens_aisim"] = int(cov.kv_tokens_per_replica)
+            der.update(pool.meta())
+            if kv_tok <= 0 and "hbm_fit:weights" not in reasons:
+                reasons.append("hbm_fit:weights")
+        der["kv_tokens_per_replica"] = kv_tok
+        if kv_tok < max_unit:
+            reasons.append(f"hbm_fit:kv_one_max_unit:{kv_tok}<{max_unit}")
     else:
         tp = max(rc.tp, 1)
         # K/V projections are replicated with the KV heads (vLLM), not sharded.
         free = hbm * (1 - ctx.workspace_frac) - model.weight_bytes_per_rank(tp)
         der["fit_source"] = "il_toml"
+        if kv_sizing_name(tm) != "aisim":
+            der["kv_sizing_fallback"] = "no_coverage"
         if model.kv_replicated(tp):
             # Fewer KV heads than ranks: each rank holds a whole head (vLLM replication).
             need = model.kv_bytes_per_rank(max_unit, tp)
@@ -409,21 +518,15 @@ def _scheduler_limits(rc: RoleChoice, ctx: Context, gpu: str, model: ILModel, de
     """experiment.v3 scheduler limits per shape (search-v3 §3.1): integer [timing] overrides,
     else vLLM's per-hardware defaults; `kv_derived` caps max_num_seqs at KV capacity / the mean
     reserved footprint (input + output tokens per request, vLLM full-sequence admission)."""
-    tm = ctx.timing
-    seqs_t = tm.get("max_num_seqs", VLLM_DEFAULT)
-    tok_t = tm.get("max_batched_tokens", VLLM_DEFAULT)
-    d = None
-    if VLLM_DEFAULT in (seqs_t, tok_t) or rc.scheduler_profile == KV_DERIVED:
-        try:
-            d = vllm_batch_defaults(ctx, gpu, max_model_len=model.max_seq_len, dp_attention=rc.dp_attention,
-                                    ep=rc.ep, tp=rc.tp)
-        except KeyError as e:
-            reasons.append(f"vllm_default:{e.args[0]}")
-            return
-        der["batch_tier"] = d["batch_tier"]
-        der["vllm_version"] = d["vllm_version"]
-    seqs = d["max_num_seqs"] if seqs_t == VLLM_DEFAULT else int(seqs_t)
-    tokens = d["max_num_batched_tokens"] if tok_t == VLLM_DEFAULT else int(tok_t)
+    try:
+        lim = scheduler_inputs(rc, ctx, gpu, model)
+    except KeyError as e:
+        reasons.append(f"vllm_default:{e.args[0]}")
+        return
+    if "batch_tier" in lim:
+        der["batch_tier"] = lim["batch_tier"]
+        der["vllm_version"] = lim["vllm_version"]
+    seqs, tokens = lim["max_num_seqs"], lim["max_num_batched_tokens"]
     if rc.scheduler_profile == KV_DERIVED:
         foot = ctx.workload.get("mean_unit_tokens")
         if not foot:
@@ -558,6 +661,8 @@ def check_pp_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
         pp_layout = pl
         if pl is not None:
             der["fit_source"] = "pp_stage_layout"
+            if kv_sizing_name(tm) != "aisim":
+                der["kv_sizing_fallback"] = "pp_stage_layout"
             der["pp_stage_layers"] = ",".join(str(e - s) for s, e in (st.layers for st in pl.stages))
             der["pp_kv_heads_per_rank"] = pl.kv_heads_per_rank
             der["pp_kv_head_copies"] = pl.kv_head_copies

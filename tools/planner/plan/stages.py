@@ -6,7 +6,7 @@ import json
 from dataclasses import replace
 from functools import cache
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import tomli_w
 
@@ -93,14 +93,40 @@ def resolve_run_identities(runs: Dict[str, PlannedRun], opts: Options) -> None:
             r.inputs = snapshot_inputs(r.config, opts.root, cache)
 
 
+def _check_calibration(spec: dict, opts: Options, calibration: dict) -> Tuple[Optional[float], List[str]]:
+    """The rate to reuse from calibration.json, and warnings. Reused only for the serving config
+    it was measured on: the reference candidate's resolved [engine]/[candidate]/[roles]/
+    [placement] (KV capacity included), rebuilt exactly as `calibrate` builds it (``spec``/
+    ``opts``: the spec and options before any frontier rewrite). On a mismatch the rate is
+    None (run_config then asks for `calibrate`)."""
+    from ..calibrate import reference_run_config, serving_digest
+
+    rate = float(calibration["lambda_s"])
+    want = calibration.get("serving_digest")
+    if want is None:
+        return rate, ["calibration.json has no serving_digest (made before Dec 2026): reused unchecked"]
+    try:
+        cands = enumerate_candidates(spec, build_context(spec, opts))
+        have = serving_digest(reference_run_config(spec, opts, cands, rate), opts.root)
+    except PlanError:
+        have = None
+    if have != want:
+        return None, [f"calibration.json is for another serving config of the reference candidate "
+                      f"({want} != {have}): not reused"]
+    return rate, []
+
+
 def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = None) -> dict:
     """Plans an experiment into ``opts.out``. Returns the plan summary (also written)."""
     spec = load_spec(spec_path, opts.root)
     cal = Path(opts.out) / "calibration.json"
+    cal_warnings: List[str] = []
     if opts.calibrated_rate is None and cal.exists():
         calibration = json.loads(cal.read_text())
         if calibration.get("router_overrides", {}) == router_overrides(spec):
-            opts.calibrated_rate = calibration["lambda_s"]
+            # Validated before any stage uses it; ``opts`` (the caller's: `size` reads it back)
+            # only ever receives a rate whose serving digest matches.
+            opts.calibrated_rate, cal_warnings = _check_calibration(spec, replace(opts), calibration)
     if opts.stage not in ("main", "shapes", "frontier"):
         raise PlanError(f"stage {opts.stage!r}: 'shapes' | 'main' | 'frontier'")
     frontier = None
@@ -111,7 +137,7 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
     ctx = build_context(spec, opts)
     out = Path(opts.out)
     out.mkdir(parents=True, exist_ok=True)
-    warnings: List[str] = []
+    warnings: List[str] = list(cal_warnings)
     if ctx.coverage is None:
         warnings.append("no coverage data found: silicon coverage and AISim memory checks skipped (IL TOML fit only)")
     v3 = bool(spec.get("_v3"))

@@ -176,3 +176,95 @@ def test_concurrency_fits_u32(experiment):
         P.plan(write(), opts)
     spec["frontier"] = {"concurrency": [U32_MAX]}
     assert [p.value for p in Frontier.read(spec).points] == [U32_MAX]
+
+
+def test_calibration_reused_only_for_its_serving_config(experiment):
+    """calibration.json carries the reference candidate's serving digest ([engine] incl. KV
+    capacity, [candidate], ...); plan() reuses the rate only when it still matches."""
+    from tools.planner.calibrate import reference_run_config, serving_digest
+
+    spec, opts, write = experiment
+    spec["frontier"] = {}
+    sp = P.load_spec(write(), ROOT)
+    ref = next(c.key for c in P.enumerate_candidates(sp, P.build_context(sp, opts)) if c.feasible)
+    spec["workload"] = {"form": "session", "file": spec["workload"]["file"],
+                        "composition": {"op": "sessions", "rate": "calibrate", "reference_candidate": ref,
+                                        "horizon_s": 500}}
+    path = write()
+    sp = P.load_spec(path, ROOT)
+    cands = P.enumerate_candidates(sp, P.build_context(sp, opts))
+    digest = serving_digest(reference_run_config(sp, opts, cands, 4.0))
+    opts.out.mkdir(parents=True)
+    cal = opts.out / "calibration.json"
+    cal.write_text(json.dumps({"lambda_s": 4.0, "serving_digest": digest}))
+    P.plan(path, P.Options(**opts.__dict__))
+    rows = configs(opts)
+    assert rows and all(cfg["workload"]["composition"]["rate"] == pytest.approx(4.0 * row["meta"]["frontier"]["value"])
+                        for row, cfg in rows)
+    cal.write_text(json.dumps({"lambda_s": 4.0, "serving_digest": "measured-on-other-kv"}))
+    caller = P.Options(**opts.__dict__)
+    with pytest.raises(P.PlanError, match="calibrate"):
+        P.plan(path, caller)
+    assert caller.calibrated_rate is None, "a rejected rate never reaches the caller's options"
+
+
+def test_serving_digest_is_host_portable(experiment, tmp_path):
+    """The same serving config resolved under two checkouts (absolute [engine] paths differ)
+    digests the same: existing files enter by content, synthetic ones and the systems pin by
+    name. Editing the model TOML, renaming the systems pin or a KV-capacity change changes it;
+    the systems content (burst stages a subset) does not."""
+    import copy
+    import shutil
+
+    from tools.planner.calibrate import serving_digest
+
+    spec, opts, write = experiment
+    sp = P.load_spec(write(), ROOT)
+    cand = next(c for c in P.enumerate_candidates(sp, P.build_context(sp, opts)) if c.feasible)
+    base = {"engine": P.engine_section(sp, cand, opts), "candidate": {"k": 1}}
+
+    def checkout(name):
+        r = tmp_path / name
+        (r / "systems/h100").mkdir(parents=True)
+        (r / "systems/h100/gpu.yaml").write_text("bw: 1\n")
+        (r / "timing").mkdir()
+        (r / "timing/0123.bin").write_bytes(b"spec")
+        shutil.copy(base["engine"]["model"], r / "model.toml")
+        cfg = copy.deepcopy(base)
+        cfg["engine"].update(model=str(r / "model.toml"), spec=str(r / "timing/0123.bin"), systems=str(r / "systems"),
+                             hardware=str(r / "hw.toml"))  # synthetic: file name only
+        cfg["engine"]["prefill"] = {"spec": str(r / "timing/0123.bin"), "kv_blocks": 7}
+        return r, cfg
+
+    (ra, a), (rb, b) = checkout("a"), checkout("b")
+    assert a["engine"]["model"] != b["engine"]["model"]
+    assert serving_digest(a) == serving_digest(b)
+    (rb / "systems/h100/gpu.yaml").write_text("bw: 2\n")
+    (rb / "systems/extra.yaml").write_text("")
+    assert serving_digest(a) == serving_digest(b)
+    (rb / "systems").rename(rb / "systems-other-pin")
+    b["engine"]["systems"] = str(rb / "systems-other-pin")
+    assert serving_digest(a) != serving_digest(b)
+    b["engine"]["systems"] = str(rb / "systems")
+    assert serving_digest(a) == serving_digest(b)
+    # The local <sha>.bin alias is a symlink to the spec: same content, same digest.
+    (rb / "timing").rename(rb / "timing-link-target")
+    (rb / "timing").mkdir()
+    (rb / "timing/0123.bin").symlink_to(rb / "timing-link-target/0123.bin")
+    assert serving_digest(a) == serving_digest(b)
+    # Not a regular file (here a directory): by name, like a path that does not exist.
+    (rb / "timing/0123.bin").unlink()
+    (rb / "timing/0123.bin").mkdir()
+    d = copy.deepcopy(b)
+    for e in (d["engine"], d["engine"]["prefill"]):
+        e["spec"] = "/nowhere/0123.bin"
+    assert serving_digest(b) == serving_digest(d) != serving_digest(a)
+    # An edited model TOML (here in a, whose spec is a regular file) changes it.
+    (ra / "model.toml").write_text((ra / "model.toml").read_text() + "\n# edited\n")
+    assert serving_digest(a) != serving_digest(checkout("c")[1])
+    c = copy.deepcopy(a)
+    c["engine"]["prefill"]["kv_blocks"] = 8
+    assert serving_digest(c) != serving_digest(a)
+    rel = copy.deepcopy(a)
+    rel["engine"]["model"] = "model.toml"  # relative: resolved against the planner root
+    assert serving_digest(rel, ra) == serving_digest(a)
