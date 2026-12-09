@@ -144,3 +144,26 @@ def test_est_rss_and_spsh_defaults():
     assert R.est_spsh(m, "a", None) == 3.0 and R.est_spsh(m, "z", None) == 10.0 and R.est_spsh({}, "z", 7.0) == 7.0
     assert R.classify_failure("x does not fit in HBM", "failure_free") == "infeasible(oom)"
     assert R.classify_failure("x does not fit in HBM", "long_horizon") == "error"
+
+
+def test_foreign_failure_free_infeasibility_does_not_gate_this_plan(tmp_path, fake_bin):
+    """Mixed-index resume: the runs index outlives plans. A failure-free entry written by another
+    plan (another serving config, e.g. KV capacity, so another planner_key) for the same candidate
+    and cell must not skip this plan's failure runs; only this plan's own failure-free runs gate."""
+    spec = _spec(tmp_path, 100.0)
+    P.plan(spec, P.Options(root=ROOT, data_root=tmp_path / "nodata", out=tmp_path / "plan", coverage=[],
+                           shape_paths=SHAPES))
+    lines = R.load_plan(tmp_path / "plan")
+    lh = next(l for l in lines if l["mode"] == "long_horizon" and l["status"] == "planned"
+              and l["meta"].get("ff_cell") is not None and l["meta"]["rep"] != 3)
+    ff = next(l for l in lines if l["mode"] == "failure_free"
+              and l["meta"]["candidate_key"] == lh["meta"]["candidate_key"]
+              and l["meta"].get("cell") == lh["meta"]["ff_cell"])
+    (tmp_path / "runs").mkdir()
+    R.append_index(tmp_path / "runs", {"planner_key": "old-plan-ff", "meta": ff["meta"], "run_id": None, "dir": None,
+                                       "status": "infeasible(oom)", "reason": "old capacity"})
+    _runner(tmp_path, fake_bin).run()
+    idx = R.read_index(tmp_path / "runs")
+    assert idx[ff["planner_key"]]["status"] == "ok"
+    assert idx[lh["planner_key"]]["status"] == "ok"
+    assert idx["old-plan-ff"]["status"] == "infeasible(oom)"  # kept in the index, not consulted

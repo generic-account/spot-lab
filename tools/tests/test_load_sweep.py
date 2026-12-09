@@ -176,3 +176,31 @@ def test_concurrency_fits_u32(experiment):
         P.plan(write(), opts)
     spec["frontier"] = {"concurrency": [U32_MAX]}
     assert [p.value for p in Frontier.read(spec).points] == [U32_MAX]
+
+
+def test_calibration_reused_only_for_its_serving_config(experiment):
+    """calibration.json carries the reference candidate's serving digest ([engine] incl. KV
+    capacity, [candidate], ...); plan() reuses the rate only when it still matches."""
+    from tools.planner.calibrate import reference_run_config, serving_digest
+
+    spec, opts, write = experiment
+    spec["frontier"] = {}
+    sp = P.load_spec(write(), ROOT)
+    ref = next(c.key for c in P.enumerate_candidates(sp, P.build_context(sp, opts)) if c.feasible)
+    spec["workload"] = {"form": "session", "file": spec["workload"]["file"],
+                        "composition": {"op": "sessions", "rate": "calibrate", "reference_candidate": ref,
+                                        "horizon_s": 500}}
+    path = write()
+    sp = P.load_spec(path, ROOT)
+    cands = P.enumerate_candidates(sp, P.build_context(sp, opts))
+    digest = serving_digest(reference_run_config(sp, opts, cands, 4.0))
+    opts.out.mkdir(parents=True)
+    cal = opts.out / "calibration.json"
+    cal.write_text(json.dumps({"lambda_s": 4.0, "serving_digest": digest}))
+    P.plan(path, P.Options(**opts.__dict__))
+    rows = configs(opts)
+    assert rows and all(cfg["workload"]["composition"]["rate"] == pytest.approx(4.0 * row["meta"]["frontier"]["value"])
+                        for row, cfg in rows)
+    cal.write_text(json.dumps({"lambda_s": 4.0, "serving_digest": "measured-on-other-kv"}))
+    with pytest.raises(P.PlanError, match="calibrate"):
+        P.plan(path, P.Options(**opts.__dict__))
