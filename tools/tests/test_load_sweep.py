@@ -208,25 +208,41 @@ def test_calibration_reused_only_for_its_serving_config(experiment):
     assert caller.calibrated_rate is None, "a rejected rate never reaches the caller's options"
 
 
-def test_serving_digest_is_host_portable(experiment):
+def test_serving_digest_is_host_portable(experiment, tmp_path):
     """The same serving config resolved under two checkouts (absolute [engine] paths differ)
-    digests the same; a KV-capacity change still changes it."""
+    digests the same: existing paths enter by content, synthetic ones by file name. Editing the
+    model TOML, switching the systems pin or a KV-capacity change changes it."""
     import copy
+    import shutil
 
     from tools.planner.calibrate import serving_digest
 
     spec, opts, write = experiment
     sp = P.load_spec(write(), ROOT)
     cand = next(c for c in P.enumerate_candidates(sp, P.build_context(sp, opts)) if c.feasible)
-    cfg = {"engine": P.engine_section(sp, cand, opts), "candidate": {"k": 1}}
-    cfg["engine"].update(spec="/a/timing/0123.bin", systems="/a/systems")
-    cfg["engine"]["prefill"] = {"spec": "/a/timing/0123.bin", "kv_blocks": 7}
-    other = copy.deepcopy(cfg)
-    for e in (other["engine"], other["engine"]["prefill"]):
-        for k in ("model", "spec", "systems"):
-            if k in e:
-                e[k] = "/elsewhere/worktree/" + Path(e[k]).name
-    assert other["engine"]["model"] != cfg["engine"]["model"]
-    assert serving_digest(other) == serving_digest(cfg)
-    other["engine"]["prefill"]["kv_blocks"] = 8
-    assert serving_digest(other) != serving_digest(cfg)
+    base = {"engine": P.engine_section(sp, cand, opts), "candidate": {"k": 1}}
+
+    def checkout(name):
+        r = tmp_path / name
+        (r / "systems/h100").mkdir(parents=True)
+        (r / "systems/h100/gpu.yaml").write_text("bw: 1\n")
+        (r / "timing").mkdir()
+        (r / "timing/0123.bin").write_bytes(b"spec")
+        shutil.copy(base["engine"]["model"], r / "model.toml")
+        cfg = copy.deepcopy(base)
+        cfg["engine"].update(model=str(r / "model.toml"), spec=str(r / "timing/0123.bin"), systems=str(r / "systems"),
+                             hardware=str(r / "hw.toml"))  # synthetic: file name only
+        cfg["engine"]["prefill"] = {"spec": str(r / "timing/0123.bin"), "kv_blocks": 7}
+        return r, cfg
+
+    (_, a), (rb, b) = checkout("a"), checkout("b")
+    assert a["engine"]["model"] != b["engine"]["model"]
+    assert serving_digest(a) == serving_digest(b)
+    (rb / "systems/h100/gpu.yaml").write_text("bw: 2\n")
+    assert serving_digest(a) != serving_digest(b)
+    (rb / "systems/h100/gpu.yaml").write_text("bw: 1\n")
+    (rb / "model.toml").write_text((rb / "model.toml").read_text() + "\n# edited\n")
+    assert serving_digest(a) != serving_digest(b)
+    c = copy.deepcopy(a)
+    c["engine"]["prefill"]["kv_blocks"] = 8
+    assert serving_digest(c) != serving_digest(a)

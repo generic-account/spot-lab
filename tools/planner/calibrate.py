@@ -23,6 +23,7 @@ from typing import Callable, Optional
 import tomli_w
 
 from . import plan as P
+from .ids import content_id
 from .plan.common import router_overrides
 
 
@@ -42,21 +43,31 @@ def binary_run_fn(bin_path: Path, work: Path, cwd: Optional[Path] = None) -> Cal
     return run
 
 
-_ENGINE_PATHS = ("model", "spec", "systems")
+# [engine] path keys -> content kind (tools/planner/ids.content_id). `hardware` only when a TOML.
+_ENGINE_PATHS = {"model": "file", "spec": "file", "systems": "dir", "hardware": "file", "hardware_file": "file"}
+
+
+def _portable(k: str, v):
+    """A path value as its content ID when it exists here, else its file name (synthetic paths);
+    any other value unchanged."""
+    if not isinstance(v, str) or k not in _ENGINE_PATHS or (k == "hardware" and not v.endswith(".toml")):
+        return v
+    p = Path(v)
+    return content_id(p, _ENGINE_PATHS[k]) if p.exists() else p.name
 
 
 def serving_digest(cfg: dict) -> str:
     """Digest of a run config's serving side: [engine] (KV capacity, scheduler, routers),
     [candidate], [roles] and [placement]. A calibration is valid only for the reference
     candidate's serving config it was measured on. Host-portable: the [engine] file paths
-    (IL model TOML, content-addressed AISim spec, systems root) enter by file name only, so a
-    calibration made in one checkout or on a burst worker is reused in another."""
+    (IL model TOML, AISim spec, systems root, hardware TOML) enter by content, so a
+    calibration made in one checkout or on a burst worker is reused in another, and an edited
+    model TOML or another systems pin invalidates it."""
 
     def portable(eng):
         if not isinstance(eng, dict):
             return eng
-        return {k: (Path(v).name if k in _ENGINE_PATHS and isinstance(v, str) else portable(v))
-                for k, v in eng.items()}
+        return {k: portable(_portable(k, v)) for k, v in eng.items()}
 
     part = {k: cfg.get(k) for k in ("engine", "candidate", "roles", "placement")}
     part["engine"] = portable(part["engine"])
