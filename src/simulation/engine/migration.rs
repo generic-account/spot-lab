@@ -288,7 +288,11 @@ impl Engine {
 
     /// SPOTLAB: patch 8. Bytes a migration of `req_id` would move now
     /// (`sequence_transfer_bytes` at its current context on its worker);
-    /// `None` unless it is running on a live worker.
+    /// `None` unless it is running on a live worker. The context is the
+    /// scheduled frontier: it counts rows of batches still in flight, which
+    /// retire before any freeze. `two_phase` phase 1 copies only the retired
+    /// frontier (`start_phase1`) and the delta the rest, so with a batch in
+    /// flight phase 1 can be one block less than this estimate.
     pub fn migration_bytes(&self, req_id: &str) -> Option<u64> {
         let (pool, slot) = self.find_running(req_id)?;
         let w = self.topology.pools[pool].worker(slot);
@@ -1417,7 +1421,8 @@ impl Engine {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeldRequest {
     pub id: String,
-    /// Positions resident.
+    /// Positions resident or being computed: the scheduled frontier (rows of
+    /// batches still in flight included, as [`Engine::migration_bytes`]).
     pub context_tokens: u32,
     pub output_tokens: u32,
     pub max_output_tokens: u32,

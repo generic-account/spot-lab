@@ -671,6 +671,14 @@ impl Driver {
     /// never changes the simulation.
     pub fn set_record_passes(&mut self, dir: Option<&std::path::Path>) -> Result<(), String> {
         self.pass_sink = dir.map(passes::PassSink::new).transpose()?;
+        // ttft-async-scheduling.md §6: single-stage async passes carry their engine stage times
+        // (compute start after the submission, the forming `step`), so `passes.step` is set
+        // under async as schemas §6.7.9 documents. Sync passes stay as before.
+        let asynch = (0..self.engine.num_pools())
+            .any(|p| self.engine.pool_scheduler(p).is_some_and(|s| s.async_scheduling == Some(true)));
+        if asynch {
+            self.engine.set_record_pass_stages(dir.is_some());
+        }
         Ok(())
     }
 

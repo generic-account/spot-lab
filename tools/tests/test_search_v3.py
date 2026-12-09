@@ -612,6 +612,22 @@ def test_size_end_to_end_with_fake_runs(tmp_path):
     assert probe_keys & main_ff, "probes coinciding with main failure-free runs share their planner_key"
 
 
+def test_stale_calibration_rejected_before_shapes_and_sizing(tmp_path):
+    """calibration.json measured on another serving config (e.g. another KV capacity) is
+    validated before the shapes stage returns and before `size` probes: never applied."""
+    p = _audit_spec(tmp_path, 8)
+    out = tmp_path / "o"
+    out.mkdir()
+    (out / "calibration.json").write_text(json.dumps({"lambda_s": 4.0, "serving_digest": "other-kv"}))
+    o = opts(out, stage="shapes")
+    doc = P.plan(p, o)
+    assert o.calibrated_rate is None and doc["options"]["calibrated_rate"] is None
+    assert any("not reused" in w for w in doc["warnings"])
+    o = opts(out)
+    SZ.size(p, o, _audit_sizing_run_fn(bad_n=None))
+    assert o.calibrated_rate is None
+
+
 def _audit_sizing_run_fn(bad_n, status="error"):
     """1 tok/s per tp4 instance, demand 5: the true N_min is 5. Probes at ``bad_n`` fail to execute."""
     def run_fn(probes):
@@ -1068,6 +1084,72 @@ def test_ledger_rejoins_meta_and_drops_sizing_rows(tmp_path):
     runs.mkdir()
     (runs / "index.jsonl").write_text("".join(json.dumps(dict(e, plan_dir=str(plan))) + "\n" for e in entries))
     assert L.find_plan_dir(runs, L.read_index(runs)) == plan
+
+
+def test_ledger_is_scoped_to_its_plan(tmp_path):
+    """A runs dir shared by two plans of the same candidate/cell/rep (e.g. another KV capacity,
+    so other planner keys): the ledger keeps only its plan's keys (named, or the one plan found
+    from the index), and the other plan's run dirs are not picked up as unindexed runs either.
+    Index entries of several existing plans and no named plan raise; a named plan without
+    plan.jsonl raises."""
+    meta = {"mode": "failure_free", "candidate_key": "c1", "cell": "main", "rep": 0}
+    plans = {}
+    for name, key in (("plan", "new"), ("plan_old", "old")):
+        plans[key] = tmp_path / name
+        plans[key].mkdir()
+        (plans[key] / "plan.jsonl").write_text(json.dumps({"planner_key": key, "meta": meta}) + "\n")
+    runs = tmp_path / "runs"
+    for k in ("new", "old"):
+        (runs / k).mkdir(parents=True)
+        (runs / k / "manifest.json").write_text(json.dumps({"run_id": k}))
+
+    def index(plan_of):
+        (runs / "index.jsonl").write_text("".join(
+            json.dumps({"planner_key": k, "status": "ok", "dir": k, "run_id": k, "meta": meta,
+                        "plan_dir": str(plan_of[k])}) + "\n" for k in ("old", "new")))
+
+    def keys(plan_dir):
+        return [(e and e["planner_key"], d.name) for e, d in L._discover_runs(runs, plan_dir)]
+
+    index({"old": plans["new"], "new": plans["new"]})  # re-planned in place: one plan recorded
+    assert keys(plans["new"]) == [("new", "new")]
+    assert keys(None) == [("new", "new")]
+    index({"old": tmp_path / "worker/plan", "new": plans["new"]})  # a burst worker's path: not here
+    assert keys(None) == [("new", "new")]
+    index(plans)  # two plans recorded
+    with pytest.raises(L.MultiplePlansError, match="--plan"):
+        keys(None)
+    assert keys(plans["old"]) == [("old", "old")]
+    with pytest.raises(FileNotFoundError, match="plan.jsonl"):
+        keys(tmp_path / "missing")
+
+
+def test_ledger_cli_takes_plan(tmp_path, monkeypatch):
+    from analysis.__main__ import main as analysis_main
+
+    seen = []
+    monkeypatch.setattr(L, "build", lambda runs, plan_dir=None: seen.append(plan_dir) or pd.DataFrame())
+    monkeypatch.setattr(L, "write", lambda df, path: None)
+    analysis_main(["ledger", str(tmp_path), "--plan", str(tmp_path / "a")])
+    analysis_main(["ledger", str(tmp_path), "--plan", str(tmp_path / "a"), "--plan", str(tmp_path / "b")])
+    analysis_main(["ledger", str(tmp_path)])
+    assert seen == [tmp_path / "a", [tmp_path / "a", tmp_path / "b"], None]
+
+
+def test_outputs_cli_plan_is_repeatable(tmp_path, monkeypatch):
+    from analysis import outputs as O
+
+    seen = []
+    out = tmp_path / "idx.parquet"
+    pd.DataFrame({"x": [1]}).to_parquet(out)
+    monkeypatch.setattr(O, "write_index", lambda runs, o, plan: seen.append(("index", plan)) or out)
+    monkeypatch.setattr(O, "compact", lambda runs, o, t, legacy, plan_dir: seen.append(("compact", plan_dir)) or {})
+    a, b = tmp_path / "a", tmp_path / "b"
+    O.main(["index", str(tmp_path), "--plan", str(a), "--plan", str(b)])
+    O.main(["index", str(tmp_path), "--plan", str(a)])
+    O.main(["compact", str(tmp_path), "--out", str(tmp_path / "c"), "--plan", str(a), "--plan", str(b)])
+    O.main(["compact", str(tmp_path), "--out", str(tmp_path / "c")])
+    assert seen == [("index", [a, b]), ("index", a), ("compact", [a, b]), ("compact", None)]
 
 
 # ----------------------------------------------------------------- §3.12 reporting

@@ -103,6 +103,13 @@ def test_budget_reduction_infeasible_skip_errors_and_resume(tmp_path, fake_bin):
     assert len(errors) == 4 and all(e["meta"]["rep"] == 3 for e in errors)  # 2 cands × 2 cells; panics are errors
     assert (tmp_path / "runs/failed" / errors[0]["planner_key"] / "status.json").exists()
     assert res["budget"]["fits"]
+    # Candidates the reduction dropped are out of the plan for the (auto-scoped) ledger too, as
+    # for every plan reader; their finished failure-free runs stay in the index and on disk.
+    from analysis import ledger as L
+
+    plan_keys = {l["planner_key"] for l in R.load_plan(tmp_path / "plan")}
+    assert set(idx) - plan_keys, "the reduction dropped finished runs"
+    assert set(L.build(tmp_path / "runs", rebill=False)["planner_key"]) == plan_keys & set(idx)
     ok = [e for e in idx.values() if e["status"] == "ok"]
     for e in ok:
         assert (tmp_path / "runs" / e["run_id"] / "manifest.json").exists() and "warning" not in e
@@ -144,3 +151,63 @@ def test_est_rss_and_spsh_defaults():
     assert R.est_spsh(m, "a", None) == 3.0 and R.est_spsh(m, "z", None) == 10.0 and R.est_spsh({}, "z", 7.0) == 7.0
     assert R.classify_failure("x does not fit in HBM", "failure_free") == "infeasible(oom)"
     assert R.classify_failure("x does not fit in HBM", "long_horizon") == "error"
+
+
+def test_foreign_failure_free_infeasibility_does_not_gate_this_plan(tmp_path, fake_bin):
+    """Mixed-index resume: the runs index outlives plans. A failure-free entry written by another
+    plan (another serving config, e.g. KV capacity, so another planner_key) for the same candidate
+    and cell must not skip this plan's failure runs; only this plan's own failure-free runs gate."""
+    spec = _spec(tmp_path, 100.0)
+    P.plan(spec, P.Options(root=ROOT, data_root=tmp_path / "nodata", out=tmp_path / "plan", coverage=[],
+                           shape_paths=SHAPES))
+    lines = R.load_plan(tmp_path / "plan")
+    lh = next(l for l in lines if l["mode"] == "long_horizon" and l["status"] == "planned"
+              and l["meta"].get("ff_cell") is not None and l["meta"]["rep"] != 3)
+    ff = next(l for l in lines if l["mode"] == "failure_free"
+              and l["meta"]["candidate_key"] == lh["meta"]["candidate_key"]
+              and l["meta"].get("cell") == lh["meta"]["ff_cell"])
+    (tmp_path / "runs").mkdir()
+    R.append_index(tmp_path / "runs", {"planner_key": "old-plan-ff", "meta": ff["meta"], "run_id": None, "dir": None,
+                                       "status": "infeasible(oom)", "reason": "old capacity"})
+    _runner(tmp_path, fake_bin).run()
+    idx = R.read_index(tmp_path / "runs")
+    assert idx[ff["planner_key"]]["status"] == "ok"
+    assert idx[lh["planner_key"]]["status"] == "ok"
+    assert idx["old-plan-ff"]["status"] == "infeasible(oom)"  # kept in the index, not consulted
+
+
+def test_budget_report_ignores_foreign_plan_entries(tmp_path):
+    """Mixed index: another plan's infeasible failure-free run of the same candidate and cell
+    does not hide this plan's failure runs from the projection; this plan's own does. Another
+    plan's failure results do not block reduction either."""
+    spec = _spec(tmp_path, 100.0)
+    P.plan(spec, P.Options(root=ROOT, data_root=tmp_path / "nodata", out=tmp_path / "plan", coverage=[],
+                           shape_paths=SHAPES))
+    lines = R.load_plan(tmp_path / "plan")
+    lh = next(l for l in lines if l["mode"] == "long_horizon" and l["status"] == "planned"
+              and l["meta"].get("ff_cell") is not None)
+    ff = next(l for l in lines if l["mode"] == "failure_free"
+              and l["meta"]["candidate_key"] == lh["meta"]["candidate_key"]
+              and l["meta"].get("cell") == lh["meta"]["ff_cell"])
+    runs = tmp_path / "runs"
+    runs.mkdir()
+
+    def remaining(index):
+        return R.budget_report(lines, index, runs, None, 1.0)["remaining_est_s"]
+
+    base = remaining({})
+    foreign = {"old-plan-ff": {"planner_key": "old-plan-ff", "meta": ff["meta"], "status": "infeasible(oom)"},
+               "old-plan-lh": {"planner_key": "old-plan-lh", "meta": lh["meta"], "status": "ok"}}
+    assert remaining(foreign) == pytest.approx(base)
+    own = {ff["planner_key"]: dict(foreign["old-plan-ff"], planner_key=ff["planner_key"])}
+    assert remaining(own) < base - ff["horizon_s"] / 3600.0 + 1e-9  # its failure runs are skipped too
+
+    r = _runner(tmp_path, None)
+    r.check_budget = lambda lines, index: {"fits": False, "done_s": 0.0, "remaining_est_s": 1.0,
+                                           "unmeasured_runs": 0, "budget_s": 0.0}
+    r._needs_relocation = lambda lines: False
+    r._budget = lambda: {"reduction_rules": []}
+    with pytest.raises(R.BudgetExceeded, match="after all 0 reduction rules"):
+        r.reduce_if_needed(lines, foreign)
+    with pytest.raises(R.BudgetExceeded, match="failure results exist"):
+        r.reduce_if_needed(lines, {lh["planner_key"]: dict(foreign["old-plan-lh"], planner_key=lh["planner_key"])})

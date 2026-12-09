@@ -9,6 +9,22 @@ pub fn rep_seed(seed_base: u64, rep: u64) -> u64 {
     key_hash(seed_base, &[KeyPart::S("rep"), KeyPart::U(rep)])
 }
 
+/// ttft-async-scheduling.md §6: the manifest's single-stage `scheduling` entry (run manifests'
+/// engine entries and `--mode ff`), only when the engine opted in to async scheduling; `None`
+/// otherwise, so sync manifests stay byte-identical. Requested = effective: unsupported
+/// requests are refused at validation, never downgraded.
+pub fn scheduling_manifest(s: &inference_lab::config::SchedulerConfig) -> Option<Value> {
+    (s.async_scheduling == Some(true)).then(|| {
+        json!({
+            "mode": "async", "requested": "async", "queue_depth": 2,
+            "async_stop": s.async_stop().name(),
+            "label": "vLLM 0.32-class async scheduling (max_concurrent_batches = 2): a request \
+                      that misses a formation waits for the batch already queued; compute only, \
+                      zero-time host launch",
+        })
+    })
+}
+
 /// Sorted-key JSON of a TOML value (the canonical form hashed into ids, schemas §5).
 pub fn canonical_json(v: &toml::Value) -> String {
     fn conv(v: &toml::Value) -> Value {
@@ -302,5 +318,37 @@ draft_checkpoint = "x"
         assert_ne!(d5.0, plain.0);
         assert_eq!(d5.1, plain.1);
         assert_ne!(d5.2, plain.2);
+    }
+
+    /// ttft-async-scheduling.md §6: v2 ids see the async knobs in normal form: an explicit
+    /// `async_scheduling = false` hashes like an absent key, `true` like `true` with
+    /// `async_stop = "eos"`; `max_tokens` is a different run.
+    #[test]
+    fn async_scheduling_spellings_share_v2_ids() {
+        use crate::driver::config::without_zero_detect;
+        let ids = |sched: &str| {
+            let text = format!("[engine]\nmodel = \"m\"\n[engine.scheduler]\nmax_num_seqs = 8\n{sched}{CAND}");
+            let raw: toml::Value = toml::from_str(&text).unwrap();
+            super::legacy_ids(&without_zero_detect(raw))
+        };
+        assert_eq!(ids("async_scheduling = false\n"), ids(""));
+        let on = ids("async_scheduling = true\n");
+        assert_ne!(on.0, ids("").0);
+        assert_eq!(on, ids("async_scheduling = true\nasync_stop = \"eos\"\n"));
+        assert_ne!(on.0, ids("async_scheduling = true\nasync_stop = \"max_tokens\"\n").0);
+        // A scheduler table emptied by dropping an explicit `false` goes too (as `[policy]`);
+        // one that was already empty stays as written.
+        let role = |extra: &str| {
+            let text = format!("[engine]\nmodel = \"m\"\n[engine.scheduler]\nmax_num_seqs = 8\n{extra}{CAND}");
+            super::legacy_ids(&without_zero_detect(toml::from_str(&text).unwrap()))
+        };
+        let plain = role("[engine.decode]\nkv_blocks = 9\n");
+        assert_eq!(role("[engine.decode]\nkv_blocks = 9\n[engine.decode.scheduler]\nasync_scheduling = false\n"), plain);
+        assert_ne!(role("[engine.decode]\nkv_blocks = 9\n[engine.decode.scheduler]\n"), plain);
+        let lone = |sched: &str| {
+            let text = format!("[engine]\nmodel = \"m\"\n{sched}{CAND}");
+            super::legacy_ids(&without_zero_detect(toml::from_str(&text).unwrap()))
+        };
+        assert_eq!(lone("[engine.scheduler]\nasync_scheduling = false\n"), lone(""));
     }
 }

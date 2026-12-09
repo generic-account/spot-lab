@@ -640,6 +640,16 @@ fn unequal_stages_saturate_at_the_slowest_stage() {
 
 /// One P = 1 replica (TP 1, no PP configuration) on a constant pricer of `tau` per pass.
 fn p1_topology(tau: f64, edit: impl FnOnce(&mut crate::config::SchedulerConfig)) -> Topology {
+    try_p1_topology(tau, |_| {}, edit, None).unwrap()
+}
+
+/// [`p1_topology`] with a cluster edit, and as a configured PP pool of `pp` stages when set.
+fn try_p1_topology(
+    tau: f64,
+    edit_cluster: impl FnOnce(&mut crate::config::ClusterSpec),
+    edit: impl FnOnce(&mut crate::config::SchedulerConfig),
+    pp: Option<u32>,
+) -> Result<Topology, String> {
     let base = Config::test_default();
     let mut cluster = base.cluster();
     cluster.hardware.fabric = Some(FabricConfig {
@@ -650,10 +660,14 @@ fn p1_topology(tau: f64, edit: impl FnOnce(&mut crate::config::SchedulerConfig))
     cluster.parallel.tp = 1;
     cluster.num_workers = 1;
     cluster.pricer = Some(Arc::new(Fixed(tau)));
+    edit_cluster(&mut cluster);
     let mut s = base.scheduler.clone();
     s.max_num_batched_tokens = 64;
     edit(&mut s);
-    Topology::aggregated(cluster, base.model.clone(), s).unwrap()
+    match pp {
+        None => Topology::aggregated(cluster, base.model.clone(), s),
+        Some(stages) => Topology::aggregated_pp(cluster, base.model.clone(), s, stages),
+    }
 }
 
 fn p1(tau: f64) -> Engine {
@@ -1031,4 +1045,425 @@ fn a_kill_reports_the_computing_pass_cut_at_the_kill() {
     assert_eq!(st.compute, vec![(2.0, 2.5)]);
     assert!(st.hops.is_empty());
     assert_eq!(e.pass_event_stats(), before);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Single-stage async scheduling (`[scheduler] async_scheduling = true`, P = 1, Q = 2;
+// docs/design/ttft-async-scheduling.md §1–§2). Constant τ = 1 per pass, budget 64 tokens.
+
+/// One retired pass: formation (submission), compute start and end, its live entries
+/// `(request, tokens, outputs)`, and dropped entries with how they ended.
+#[derive(Debug)]
+struct Seen {
+    formed: f64,
+    start: f64,
+    end: f64,
+    live: Vec<(String, u32, u32)>,
+    dropped: Vec<(String, PassEntryEnd)>,
+}
+
+#[derive(Debug, Default)]
+struct Trace {
+    passes: Vec<Seen>,
+    committed: Vec<CommittedTokens>,
+    done: Vec<RequestTiming>,
+}
+
+impl Trace {
+    fn first_token(&self, id: &str) -> f64 {
+        self.committed.iter().find(|c| &*c.request_id == id).map(|c| c.t_end).expect("a token")
+    }
+    fn tokens(&self, id: &str) -> u32 {
+        self.committed.iter().filter(|c| &*c.request_id == id).map(|c| c.tokens).sum()
+    }
+    /// The first pass carrying `id`: (formed, start, end).
+    fn first_pass(&self, id: &str) -> (f64, f64, f64) {
+        let p = self.passes.iter().find(|p| p.live.iter().any(|e| e.0 == id)).expect("a pass");
+        (p.formed, p.start, p.end)
+    }
+}
+
+fn trace_run(e: &mut Engine) -> Trace {
+    let mut t = Trace::default();
+    while !e.is_idle() {
+        let o = e.step().unwrap();
+        if let Some(it) = o.iteration {
+            t.passes.push(Seen {
+                formed: it.submitted_time,
+                start: it.start_time,
+                end: it.end_time,
+                live: it.progress.iter().map(|p| (p.request_id.to_string(), p.num_tokens, p.num_output)).collect(),
+                dropped: it.dropped.iter().map(|(p, k)| (p.request_id.to_string(), *k)).collect(),
+            });
+        }
+        t.committed.extend(o.committed);
+        t.done.extend(o.completions);
+    }
+    t
+}
+
+fn p1_mode(asynch: bool, stop: Option<crate::config::AsyncStop>) -> Engine {
+    Engine::new(p1_topology(1.0, |c| {
+        if asynch {
+            c.async_scheduling = Some(true);
+            c.async_stop = stop;
+        }
+    }))
+}
+
+const MAX_TOKENS: Option<crate::config::AsyncStop> = Some(crate::config::AsyncStop::MaxTokens);
+
+/// The knob resolves to the async runner at Q = 2; unset and `false` stay sync Q = 1.
+#[test]
+fn async_scheduling_knob_resolves_to_q2_and_sync_stays_q1() {
+    use crate::config::{AsyncStop, PpRunner};
+    assert_eq!(depth(&p1_mode(false, None)), 1);
+    let e = p1_mode(true, None);
+    assert_eq!(depth(&e), 2);
+    assert_eq!(
+        e.topology.pools[0].worker(0).pipe.as_ref().unwrap().config().mode,
+        QueueMode::AsyncV2 { stop: AsyncStop::Eos }
+    );
+    let e = p1_mode(true, MAX_TOKENS);
+    assert_eq!(
+        e.topology.pools[0].worker(0).pipe.as_ref().unwrap().config().mode,
+        QueueMode::AsyncV2 { stop: AsyncStop::MaxTokens }
+    );
+    let mut s = Config::test_default().scheduler;
+    s.async_scheduling = Some(false);
+    s.normalize_async();
+    assert_eq!((s.async_scheduling, s.runner()), (None, PpRunner::SyncV1));
+    s.async_scheduling = Some(true);
+    s.normalize_async();
+    assert_eq!((s.runner(), s.async_stop), (PpRunner::AsyncV2, Some(AsyncStop::Eos)));
+    // Exclusive with the PP runner and with SGLang's overlap; a stop rule needs async.
+    let mut bad = s.clone();
+    bad.pipeline.runner = Some(PpRunner::SyncV1);
+    assert!(bad.validate_async().is_err());
+    let mut bad = s.clone();
+    bad.overlap_schedule = true;
+    assert!(bad.validate_async().is_err());
+    let mut bad = Config::test_default().scheduler;
+    bad.async_stop = MAX_TOKENS;
+    assert!(bad.validate_async().is_err());
+}
+
+/// An arrival at an idle engine forms, computes and publishes its first token at once in both
+/// modes. Under async the next (decode) batch forms at the same instant, on the placeholder.
+#[test]
+fn async_idle_arrival_is_not_delayed() {
+    for asynch in [false, true] {
+        let mut e = p1_mode(asynch, MAX_TOKENS);
+        e.submit(Request::new("a".into(), 0, 0.0, 32, 3));
+        let t = trace_run(&mut e);
+        assert_eq!(t.first_pass("a"), (0.0, 0.0, 1.0), "async {asynch}");
+        assert_eq!(t.first_token("a"), 1.0);
+        let formed: Vec<f64> = t.passes.iter().map(|p| p.formed).collect();
+        let ends: Vec<f64> = t.passes.iter().map(|p| p.end).collect();
+        assert_eq!(ends, vec![1.0, 2.0, 3.0], "async {asynch}");
+        // Sync forms each batch at the previous retirement; async one retirement earlier.
+        assert_eq!(formed, if asynch { vec![0.0, 0.0, 1.0] } else { vec![0.0, 1.0, 2.0] }, "async {asynch}");
+        assert_eq!(t.tokens("a"), 3);
+    }
+}
+
+/// An arrival in mid-pass at a busy engine: sync forms it at the retirement and computes it
+/// next; async has already formed the batch behind the running one, so the arrival joins the
+/// one after and computes a full pass later.
+#[test]
+fn async_mid_pass_arrival_waits_for_the_queued_batch() {
+    for (asynch, want) in [(false, (1.0, 1.0, 2.0)), (true, (1.0, 2.0, 3.0))] {
+        let mut e = p1_mode(asynch, MAX_TOKENS);
+        e.submit(Request::new("a".into(), 0, 0.0, 32, 10));
+        e.submit(Request::new("b".into(), 0, 0.5, 16, 2));
+        let t = trace_run(&mut e);
+        assert_eq!(t.first_pass("b"), want, "async {asynch}");
+        assert_eq!(t.first_token("b"), want.2);
+        assert_eq!((t.tokens("a"), t.tokens("b")), (10, 2));
+    }
+}
+
+/// An arrival exactly at a retirement is in the batch formed at that instant (vLLM polls its
+/// input before scheduling); under async that batch computes after the queued one.
+#[test]
+fn async_arrival_at_the_exact_boundary_joins_that_formation() {
+    for (asynch, want) in [(false, (1.0, 1.0, 2.0)), (true, (1.0, 2.0, 3.0))] {
+        let mut e = p1_mode(asynch, MAX_TOKENS);
+        e.submit(Request::new("a".into(), 0, 0.0, 32, 10));
+        e.submit(Request::new("b".into(), 0, 1.0, 16, 2));
+        let t = trace_run(&mut e);
+        assert_eq!(t.first_pass("b"), want, "async {asynch}");
+    }
+}
+
+/// A closed-loop successor that arrives when its predecessor completes. With the output cap
+/// known (`max_tokens`) the scheduler skips the finishing request, the lookahead formation is
+/// empty and costs no GPU time: the successor computes at once, as under sync. With an
+/// unknown EOS the lookahead carries one wasted decode, which the successor waits behind.
+#[test]
+fn async_feedback_arrival_empty_lookahead_vs_unknown_eos() {
+    use crate::config::AsyncStop;
+    for (asynch, stop, want, wasted) in [
+        (false, None, (2.0, 2.0, 3.0), 0),
+        (true, Some(AsyncStop::MaxTokens), (2.0, 2.0, 3.0), 0),
+        // a's lookahead decode is wasted (c waits behind it), and so is c's own.
+        (true, Some(AsyncStop::Eos), (2.0, 3.0, 4.0), 2),
+    ] {
+        let mut e = p1_mode(asynch, stop);
+        e.submit(Request::new("a".into(), 0, 0.0, 32, 2));
+        // a's last token is published at 2 (prefill at 1, decode at 2); c arrives then.
+        e.submit(Request::new("c".into(), 0, 2.0, 16, 1));
+        let t = trace_run(&mut e);
+        assert_eq!(t.done.iter().find(|d| d.request_id == "a").unwrap().completion_time, 2.0);
+        assert_eq!(t.first_pass("c"), want, "async {asynch} {stop:?}: {:?}", t.passes);
+        let w = t.passes.iter().flat_map(|p| &p.dropped).filter(|d| d.1 == PassEntryEnd::Wasted).count();
+        assert_eq!(w, wasted, "async {asynch} {stop:?}: {:?}", t.passes);
+        assert_eq!((t.tokens("a"), t.tokens("c")), (2, 1), "every token published once");
+    }
+}
+
+/// Capped last token (`max_tokens`): no decode past the cap is formed, and the request
+/// completes at the retirement of the pass that produced its last token.
+#[test]
+fn async_capped_last_token_wastes_nothing() {
+    let mut e = p1_mode(true, MAX_TOKENS);
+    e.submit(Request::new("a".into(), 0, 0.0, 32, 4));
+    let t = trace_run(&mut e);
+    assert!(t.passes.iter().all(|p| p.dropped.is_empty()), "{:?}", t.passes);
+    assert_eq!(t.passes.len(), 4);
+    assert_eq!(t.done[0].completion_time, 4.0);
+    assert_eq!(t.tokens("a"), 4);
+}
+
+/// A budget-limited chunked prefill (160 tokens, 64 per pass): async forms the next chunk
+/// while the previous computes (the scheduled frontier advances at formation), so the chunks
+/// run back to back and the first token is no later than under sync.
+#[test]
+fn async_chunked_prefill_runs_its_chunks_back_to_back() {
+    for asynch in [false, true] {
+        let mut e = p1_mode(asynch, MAX_TOKENS);
+        e.submit(Request::new("a".into(), 0, 0.0, 160, 2));
+        let t = trace_run(&mut e);
+        let chunks: Vec<(u32, f64, f64)> = t.passes.iter().take(3).map(|p| (p.live[0].1, p.start, p.end)).collect();
+        assert_eq!(chunks, vec![(64, 0.0, 1.0), (64, 1.0, 2.0), (32, 2.0, 3.0)], "async {asynch}");
+        assert_eq!(t.first_token("a"), 3.0);
+    }
+}
+
+/// Running requests take the budget first: under async an arrival that finds every formation
+/// filled by a running chunked prefill is first formed when one has room.
+#[test]
+fn async_running_first_budget_pushes_admission_back() {
+    let mut e = p1_mode(true, MAX_TOKENS);
+    e.submit(Request::new("a".into(), 0, 0.0, 256, 2));
+    e.submit(Request::new("b".into(), 0, 0.5, 16, 1));
+    let t = trace_run(&mut e);
+    // a's four 64-token chunks fill the passes formed at 0, 0, 1, 2; b is first formed at 3
+    // (beside a's first decode) and computes [4, 5).
+    assert_eq!(t.first_pass("b"), (3.0, 4.0, 5.0), "{:?}", t.passes);
+}
+
+/// Kills of an async P = 1 replica around a retirement: in mid-pass, just before it, tied with
+/// it (the retirement commits first) and just after it. `a` (64-token prefill [0, 1], decodes
+/// retiring at 2, 3, ...) and `b` (16-token prompt arriving at 1.5, formed at 2 beside a's decode
+/// into the batch queued behind the one computing [2, 3]). Tokens commit exactly once (retired
+/// passes only); each failed request carries its committed outputs and its retired frontier
+/// (the queued, never-started prefill of `b` none); the kill's report is the pass computing at
+/// it, cut, with no progress (a queued batch reports nothing) and nothing stale follows; no KV
+/// stays held; replayed on a replacement, every token commits once.
+#[test]
+fn async_kill_around_a_retirement_commits_exactly_once() {
+    let hbm_held = |e: &Engine| -> u64 {
+        e.hbm_pool_stats().iter().flat_map(|p| p.workers.iter()).map(|w| w.active_or_reserved_bytes).sum()
+    };
+    // (kill time, a's committed tokens, the cut pass's compute start and dropped requests).
+    let cases: [(f64, u32, Option<(f64, &[&str])>); 4] = [
+        (2.5, 2, Some((2.0, &["a"]))),
+        (3.0 - 1e-6, 2, Some((2.0, &["a"]))),
+        // The retirement at 3 commits first; the queued batch starts at 3, not yet computing.
+        (3.0, 3, None),
+        (3.0 + 1e-6, 3, Some((3.0, &["a", "b"]))),
+    ];
+    for (kill_at, want, cut) in cases {
+        let mut e = p1_mode(true, MAX_TOKENS);
+        e.submit(Request::new("a".into(), 0, 0.0, 64, 8));
+        e.submit(Request::new("b".into(), 0, 1.5, 16, 2));
+        let mut committed = 0;
+        while e.next_event_time().is_some_and(|t| t <= kill_at) {
+            let o = e.step().unwrap();
+            assert!(o.committed.iter().all(|c| &*c.request_id == "a"), "kill at {kill_at}: b never retires");
+            committed += o.committed.iter().map(|c| c.tokens).sum::<u32>();
+        }
+        assert!(e.has_batches_in_flight(), "kill at {kill_at}: a batch is in flight");
+        e.advance_to(kill_at);
+        e.kill_worker(0, WorkerId(0)).unwrap();
+        let o = e.step().unwrap();
+        assert_eq!(o.kind, StepKind::WorkerRemoved);
+        assert!(o.committed.is_empty());
+        match (cut, &o.iteration) {
+            (None, None) => {}
+            (Some((start, dropped)), Some(it)) => {
+                assert_eq!((it.start_time, it.end_time), (start, kill_at), "kill at {kill_at}");
+                assert!(it.progress.is_empty(), "kill at {kill_at}: a cut pass makes no progress");
+                let mut ids: Vec<&str> = it.dropped.iter().map(|d| d.0.request_id.as_ref()).collect();
+                ids.sort();
+                assert_eq!(ids, dropped, "kill at {kill_at}");
+                assert!(it.dropped.iter().all(|d| d.1 == PassEntryEnd::Killed && d.0.num_output == 0));
+            }
+            (want, got) => panic!("kill at {kill_at}: cut pass {want:?}, got {got:?}"),
+        }
+        let mut failed: Vec<Request> = o.failed.iter().map(|f| f.request.clone()).collect();
+        while !e.is_idle() {
+            let o = e.step().unwrap();
+            assert!(o.committed.is_empty() && o.iteration.is_none(), "kill at {kill_at}: a stale report");
+            failed.extend(o.failed.iter().map(|f| f.request.clone()));
+        }
+        assert_eq!(committed, want, "kill at {kill_at}");
+        failed.sort_by(|x, y| x.request_id.cmp(&y.request_id));
+        let view: Vec<(&str, u32, u32)> =
+            failed.iter().map(|r| (r.request_id.as_str(), r.num_output_tokens, r.num_computed_tokens)).collect();
+        // The KV is lost with the replica: in-flight batches are rewound to the retired
+        // frontier and the failed requests carry no KV (the replay recomputes from zero, with
+        // exactly the committed outputs as context; b, queued and never started, has none).
+        assert_eq!(view, vec![("a", want, 0), ("b", 0, 0)], "kill at {kill_at}: replay context");
+        assert!(!e.has_batches_in_flight());
+        assert_eq!(hbm_held(&e), 0, "kill at {kill_at}: no KV held");
+        // Replay on a replacement: every token commits exactly once.
+        let now = e.current_time();
+        e.add_worker(0, now).unwrap();
+        for r in failed {
+            e.submit(r);
+        }
+        let t = trace_run(&mut e);
+        assert_eq!((committed + t.tokens("a"), t.tokens("b")), (8, 2), "kill at {kill_at}");
+        assert_eq!(hbm_held(&e), 0, "kill at {kill_at}: the replacement holds no KV at the end");
+    }
+}
+
+/// The driver's fence at a retirement tied with an arrival it is about to submit (the
+/// retirement pops first, the arrival is submitted at the same instant): the formation waits
+/// for the fence, so the arrival joins the batch formed at the retirement, exactly as when it
+/// pops first (`async_arrival_at_the_exact_boundary_joins_that_formation`).
+#[test]
+fn async_retirement_before_a_tied_arrival_behind_an_external_fence() {
+    for (asynch, want) in [(false, (1.0, 1.0, 2.0)), (true, (1.0, 2.0, 3.0))] {
+        let mut e = p1_mode(asynch, MAX_TOKENS);
+        e.submit(Request::new("a".into(), 0, 0.0, 32, 10));
+        e.set_external_fence(Some(1.0));
+        let mut t = Trace::default();
+        while t.committed.is_empty() {
+            let o = e.step().unwrap();
+            if let Some(it) = o.iteration {
+                assert_eq!(it.end_time, 1.0, "async {asynch}: the retirement at the fence");
+            }
+            t.committed.extend(o.committed);
+        }
+        assert_eq!(t.first_token("a"), 1.0, "async {asynch}: the retirement popped first");
+        assert_eq!(e.current_time(), 1.0);
+        assert!(e.has_pending_starts(), "async {asynch}: the formation at 1 waits for the fence");
+        e.submit(Request::new("b".into(), 0, 1.0, 16, 2));
+        e.set_external_fence(None);
+        let t = trace_run(&mut e);
+        assert_eq!(t.first_pass("b"), want, "async {asynch}: {:?}", t.passes);
+        assert_eq!(t.tokens("b"), 2);
+    }
+}
+
+/// A closed-loop successor submitted only after its predecessor's completion is observed
+/// (`e.step()` returned it, no fence), on an engine kept busy by `d`: the formation at that
+/// retirement has already been made without it. Sync forms it at the next retirement and
+/// computes it at once; async forms it there too but computes it after the batch already
+/// queued, one pass later (zero-turnaround phase lock, ttft-async-scheduling.md §3.2).
+#[test]
+fn async_closed_loop_successor_after_observed_completion_misses_the_inline_formation() {
+    for (asynch, want) in [(false, (3.0, 3.0, 4.0)), (true, (3.0, 4.0, 5.0))] {
+        let mut e = p1_mode(asynch, MAX_TOKENS);
+        e.submit(Request::new("a".into(), 0, 0.0, 32, 2));
+        e.submit(Request::new("d".into(), 0, 0.0, 16, 20));
+        let mut t = Trace::default();
+        let mut submitted = false;
+        while !e.is_idle() {
+            let o = e.step().unwrap();
+            if let Some(it) = o.iteration {
+                t.passes.push(Seen {
+                    formed: it.submitted_time,
+                    start: it.start_time,
+                    end: it.end_time,
+                    live: it.progress.iter().map(|p| (p.request_id.to_string(), p.num_tokens, p.num_output)).collect(),
+                    dropped: it.dropped.iter().map(|(p, k)| (p.request_id.to_string(), *k)).collect(),
+                });
+            }
+            t.committed.extend(o.committed);
+            if let Some(done) = o.completions.iter().find(|c| c.request_id == "a") {
+                assert_eq!(done.completion_time, 2.0, "async {asynch}");
+                assert!(!submitted);
+                submitted = true;
+                e.submit(Request::new("c".into(), 0, done.completion_time, 16, 1));
+            }
+        }
+        assert!(submitted);
+        assert_eq!(t.first_pass("c"), want, "async {asynch}: {:?}", t.passes);
+        assert_eq!((t.tokens("a"), t.tokens("c"), t.tokens("d")), (2, 1, 20));
+    }
+}
+
+/// Async scheduling outside the modelled set is refused by IL itself (not only by the
+/// driver): configured PP pools, DP-attention, KV memory tiers (P/D pools:
+/// `migration_tests::async_scheduling_is_refused_on_pd_pools`), field conflicts (an explicit
+/// `false` beside `[scheduler.pipeline]`, a pipeline `async_stop`, a stop rule without async,
+/// SGLang overlap), and speculation, named by the knob that asked for async.
+#[test]
+fn async_scheduling_refusals_in_il() {
+    use crate::config::{AsyncStop, PpRunner};
+    let on = |c: &mut crate::config::SchedulerConfig| c.async_scheduling = Some(true);
+    let nic = |c: &mut crate::config::ClusterSpec| {
+        c.hardware.memory = Some(
+            toml::from_str("[nic]\nbandwidth = 1e9\ndefault_protocol = 'ip'\n[nic.protocols]\nip = 5e8\n").unwrap(),
+        );
+    };
+    assert!(try_p1_topology(1.0, nic, |_| {}, Some(2)).is_ok(), "a PP pool alone is fine");
+    let err = try_p1_topology(1.0, nic, on, Some(2)).err().unwrap();
+    assert!(err.contains("single-stage"), "{err}");
+    let err = try_p1_topology(1.0, |c| c.parallel.dp_attention = true, on, None).err().unwrap();
+    assert!(err.contains("DP-attention"), "{err}");
+    let tiers = |c: &mut crate::config::ClusterSpec| {
+        c.hardware.memory = Some(
+            toml::from_str(
+                "[[stores]]\nname = \"host\"\nper = \"node\"\ncapacity = 1e12\n\
+                 [[links]]\nname = \"pcie\"\nfrom = \"gpu\"\nto = \"host\"\nbandwidth = 1e10\n",
+            )
+            .unwrap(),
+        );
+        c.memory = toml::from_str("tiers = [\"host\"]").unwrap();
+    };
+    assert!(try_p1_topology(1.0, tiers, |_| {}, None).is_ok(), "tiers alone are fine");
+    let err = try_p1_topology(1.0, tiers, on, None).err().unwrap();
+    assert!(err.contains("KV memory tiers"), "{err}");
+    let edits: [(&str, fn(&mut crate::config::SchedulerConfig)); 5] = [
+        ("exclusive", |c| {
+            c.async_scheduling = Some(false);
+            c.pipeline.runner = Some(PpRunner::AsyncV2);
+        }),
+        ("exclusive", |c| {
+            c.async_scheduling = Some(false);
+            c.pipeline.runner = Some(PpRunner::SyncV1);
+        }),
+        ("exclusive", |c| {
+            c.async_scheduling = Some(true);
+            c.pipeline.async_stop = Some(AsyncStop::MaxTokens);
+        }),
+        ("needs async_scheduling", |c| c.async_stop = Some(AsyncStop::Eos)),
+        ("overlap_schedule", |c| {
+            c.async_scheduling = Some(true);
+            c.overlap_schedule = true;
+        }),
+    ];
+    for (what, edit) in edits {
+        let err = try_p1_topology(1.0, |_| {}, edit, None).err().unwrap();
+        assert!(err.contains(what), "{what}: {err}");
+    }
+    let spec: crate::config::SpeculativeConfig =
+        toml::from_str("gamma = 2\n[acceptance]\nkind = \"constant\"\nalpha = 0.5\n").unwrap();
+    let err = p1_mode(true, None).enable_speculative(spec, 1).unwrap_err();
+    assert!(err.contains("async_scheduling = true") && !err.contains("async_v2"), "{err}");
 }

@@ -13,7 +13,7 @@ from typing import Dict, List, Optional, Tuple
 from .. import catalog as C
 from .. import search3 as S3
 from .. import speculation as SP
-from ..feasibility import VLLM_DEFAULT, Context, RoleChoice, RoleResult, check_pair, check_role
+from ..feasibility import VLLM_DEFAULT, Context, RoleChoice, RoleResult, check_pair, check_role, kv_sizing_name
 from ..ids import canonical_json, id_of
 from ..layout import MarketCounts
 from ..legacy_pricing import legacy_ineligibility, read_provider
@@ -643,6 +643,13 @@ def build_context(spec: dict, opts: Options) -> Context:
         p = Path(entry["eagle3_draft_config"])
         p = p if p.is_absolute() else opts.data_root / p
         draft_cfg = json.loads(p.read_text()) if p.exists() else None
+    from tools import kv_sizing as KV
+
+    try:
+        kv_sizing_name(spec["timing"])
+        KV.Overrides.from_timing(spec["timing"])
+    except ValueError as e:
+        raise PlanError(f"[timing].{e}") from e
     ctx = Context(opts.root, types, il, entry, cov, spec["timing"], wl, reg, il_hardware_mode=opts.il_hardware,
                   speculation=dict(spec.get("speculation") or {}), eagle3_draft_config=draft_cfg,
                   provider_path=provider_path, pp_coverage=pp_cov)

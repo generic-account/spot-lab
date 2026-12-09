@@ -75,6 +75,11 @@ def find_plan_dir(p: Path) -> Optional[Path]:
     return None
 
 
+def jsonl_plan_dir(p) -> Optional[Path]:
+    """``p`` when it holds plan.jsonl (usable to scope a ledger or runs table), else None."""
+    return Path(p) if p is not None and (Path(p) / "plan.jsonl").is_file() else None
+
+
 def load(paths: Sequence[Path], plan_dir: Optional[Path] = None) -> tuple:
     """(ledger DataFrame, sources [{path, kind, sha256|n_rows, plan_dir}], plan_dir or None).
 
@@ -90,8 +95,15 @@ def load(paths: Sequence[Path], plan_dir: Optional[Path] = None) -> tuple:
                             "plan_dir": str(local_plan) if local_plan else None})
         elif p.is_dir():
             rd = resolve_runs_dir(p)
-            df = L.build(rd, plan_dir=plan_dir)
-            local_plan = plan_dir or find_plan_dir(p) or L.find_plan_dir(rd, L.read_index(rd))
+            # The rows are scoped to the plan they are reported against: the named one (its
+            # plan.jsonl must exist), else the one the index records (several raise
+            # MultiplePlansError), else a sibling plan dir that may hold plan.json only.
+            local_plan = Path(plan_dir) if plan_dir is not None else L.find_plan_dir(rd, L.read_index(rd))
+            build_plan = local_plan
+            if local_plan is None:
+                local_plan = find_plan_dir(p)
+                build_plan = jsonl_plan_dir(local_plan)
+            df = L.build(rd, plan_dir=build_plan)
             sources.append({"path": str(rd), "kind": "runs_dir", "n_rows": len(df),
                             "plan_dir": str(local_plan) if local_plan else None})
         else:

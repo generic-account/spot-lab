@@ -281,6 +281,9 @@ class Shape:
                   "kv_tokens_per_replica", "kv_blocks", "coverage_source", "measured_frac", "silicon_min",
                   "max_num_seqs", "max_num_batched_tokens", "batch_tier", "vllm_version"):
             r[k] = self.result.derived.get(k)
+        for k in ("kv_sizing", "kv_sizing_fallback", "kv_weights_source"):  # opt-in sizing only
+            if k in self.result.derived:
+                r[k] = self.result.derived[k]
         if self.rc.is_pp:  # PP columns only on PP rows (legacy rows and shapes_hash unchanged)
             for k in PP_ROW_KEYS:
                 r[k] = self.result.derived.get(k)

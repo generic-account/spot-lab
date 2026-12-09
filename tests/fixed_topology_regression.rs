@@ -96,6 +96,8 @@ fn scheduler(kv_blocks: u64) -> SchedulerConfig {
         // the original hand-off sizing.
         handoff_bytes: HandoffBytes::Legacy,
         pipeline: Default::default(),
+        async_scheduling: None,
+        async_stop: None,
         enable_prefix_caching: true,
     }
 }

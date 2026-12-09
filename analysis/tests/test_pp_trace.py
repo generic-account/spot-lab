@@ -246,3 +246,25 @@ def test_load_run_refuses_pd_and_role_scoped_async(tmp_path):
     (d / "outputs.json").write_text('{"roles": ["prefill", "decode"]}')
     with pytest.raises(ValueError, match="aggregated runs only"):
         PT.load_run(d)
+
+
+def test_load_run_refuses_single_stage_async_scheduling(tmp_path):
+    """Review (ttft-async r2): `async_scheduling = true` sets no PP runner, so the runner guard
+    misses it; the config key (any scheduler table) or the manifest's `scheduling.mode = "async"`
+    refuses the run. `async_scheduling = false` is sync and replays."""
+    d, _, _ = _run_dir(tmp_path)
+    toml = (d / "run.toml").read_text()
+    assert "[engine.scheduler]\n" in toml
+    for text in (toml.replace("[engine.scheduler]\n", "[engine.scheduler]\nasync_scheduling = true\n"),
+                 toml + "[engine.x.scheduler]\nasync_scheduling = true\n"):
+        (d / "run.toml").write_text(text)
+        with pytest.raises(ValueError, match="async scheduling"):
+            PT.load_run(d)
+    (d / "run.toml").write_text(toml + "[engine.x.scheduler]\nasync_scheduling = false\n")
+    PT.load_run(d)
+    (d / "run.toml").write_text(toml)
+    (d / "manifest.json").write_text(json.dumps({"components": {"engine": [{"scheduling": {"mode": "async"}}]}}))
+    with pytest.raises(ValueError, match="async scheduling"):
+        PT.load_run(d)
+    (d / "manifest.json").write_text(json.dumps({"components": {"engine": [{"hardware": "x"}]}}))
+    PT.load_run(d)

@@ -1,7 +1,7 @@
 use crate::scheduler::SchedulingPolicy;
 use serde::{Deserialize, Serialize};
 
-use super::pipeline::PipelineSettings;
+use super::pipeline::{AsyncStop, PipelineSettings, PpRunner};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -152,6 +152,74 @@ pub struct SchedulerConfig {
     /// configured PP pools with more than one stage (docs/design/pp.md §3.2).
     #[serde(default, skip_serializing_if = "PipelineSettings::is_unset")]
     pub pipeline: PipelineSettings,
+
+    /// SPOTLAB: vLLM `--async-scheduling` for a single-stage (`P = 1`) engine
+    /// (docs/design/ttft-async-scheduling.md). `Some(true)`: the engine keeps a
+    /// second batch formed behind the running one (`max_concurrent_batches =
+    /// 2`), with output placeholders, so a request that misses a formation
+    /// waits for the batch already queued. Unset or `false`: sync scheduling
+    /// (`Q = 1`), the historical behaviour. Opt-in: vLLM 0.32 turns it on by
+    /// default, SpotLab does not (yet). Configured PP roles use
+    /// `[scheduler.pipeline] runner` instead. Read through [`Self::runner`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_scheduling: Option<bool>,
+
+    /// SPOTLAB: with `async_scheduling = true`, what ends a request (see
+    /// [`AsyncStop`]); unset = `eos`. Read through [`Self::async_stop`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub async_stop: Option<AsyncStop>,
+}
+
+impl SchedulerConfig {
+    /// The resolved scheduling mode of this engine, the one source every
+    /// reader uses: `async_scheduling = true` (single-stage) or the PP
+    /// `[scheduler.pipeline] runner`.
+    pub fn runner(&self) -> PpRunner {
+        if self.async_scheduling == Some(true) {
+            PpRunner::AsyncV2
+        } else {
+            self.pipeline.runner()
+        }
+    }
+
+    /// The resolved async stop rule (meaningful only when [`Self::runner`] is
+    /// async).
+    pub fn async_stop(&self) -> AsyncStop {
+        self.async_stop.or(self.pipeline.async_stop).unwrap_or_default()
+    }
+
+    /// Field-level checks of the single-stage async knobs, on the config as
+    /// written (call it before [`Self::normalize_async`]). Which engines may
+    /// use them (width, role, features) is the caller's to check.
+    pub fn validate_async(&self) -> Result<(), String> {
+        if self.async_stop.is_some() && self.async_scheduling != Some(true) {
+            return Err("[scheduler] async_stop needs async_scheduling = true".into());
+        }
+        // Any spelling of `async_scheduling` (even `false`) names a single-stage engine:
+        // `[scheduler.pipeline]` (runner, async_stop, ...) is for configured PP roles. Checked on
+        // the raw config, before [`Self::normalize_async`] drops an explicit `false`.
+        if self.async_scheduling.is_some() && !self.pipeline.is_unset() {
+            return Err("[scheduler] async_scheduling and [scheduler.pipeline] are exclusive: \
+                        configured PP roles set the pipeline runner, single-stage engines \
+                        async_scheduling"
+                .into());
+        }
+        if self.async_scheduling == Some(true) && self.overlap_schedule {
+            return Err("[scheduler] async_scheduling (vLLM) and overlap_schedule (SGLang) are exclusive".into());
+        }
+        Ok(())
+    }
+
+    /// Normal form of the async knobs, so equal behaviour has one spelling
+    /// (run identity): `async_scheduling = false` is the default (unset), and
+    /// `async_scheduling = true` carries its resolved stop rule.
+    pub fn normalize_async(&mut self) {
+        match self.async_scheduling {
+            Some(false) => self.async_scheduling = None,
+            Some(true) => self.async_stop = Some(self.async_stop()),
+            None => {}
+        }
+    }
 }
 
 /// SPOTLAB: patch 8. Sizing of a P/D hand-off transfer of an `n`-token

@@ -571,3 +571,44 @@ def test_round3_first_order_regret_requires_planned_heldout_event_arms(tmp_path)
     result = E.first_order_regret(df[~missing], cell, rk, fo_slo, 0.9, plan=plan, resamples=20)
     assert result.set_A == ["a", "b"] and "incomplete" in result.range_status
     assert all(math.isnan(v) for v in result.regret_range())
+
+
+def _plan_dirs_and_runs(tmp_path, recorded):
+    """exp/plan (key x) and exp/plan_v2 (key y), each with plan.json + plan.jsonl; exp/runs
+    holds skipped entries of both keys recording the plan dirs in ``recorded``."""
+    exp = tmp_path / "exp"
+    meta = {"mode": "failure_free", "candidate_key": "c", "cell": "F", "rep": 0, "split": "selection"}
+    plans = {}
+    for name, key in (("plan", "x"), ("plan_v2", "y")):
+        d = plans[key] = exp / name
+        d.mkdir(parents=True)
+        (d / "plan.json").write_text(json.dumps({"cells": []}))
+        (d / "plan.jsonl").write_text(json.dumps({"planner_key": key, "meta": meta}) + "\n")
+    runs = exp / "runs"
+    runs.mkdir()
+    (runs / "index.jsonl").write_text("".join(
+        json.dumps({"planner_key": k, "status": "infeasible(oom)", "dir": None, "run_id": None, "meta": meta,
+                    "plan_dir": str(plans[recorded[k]])}) + "\n" for k in sorted(recorded)))
+    return runs, plans
+
+
+def test_load_prefers_the_index_plan_over_a_sibling(tmp_path):
+    from analysis.figures.context import load
+
+    runs, plans = _plan_dirs_and_runs(tmp_path, {"y": "y"})
+    df, sources, plan = load([runs])
+    assert plan.resolve() == plans["y"].resolve() and list(df["planner_key"]) == ["y"]
+    assert sources[0]["plan_dir"] == str(plans["y"].resolve())
+
+
+def test_load_refuses_two_recorded_plans_and_a_missing_named_plan(tmp_path):
+    from analysis import ledger as L
+    from analysis.figures.context import load
+
+    runs, plans = _plan_dirs_and_runs(tmp_path, {"x": "x", "y": "y"})
+    with pytest.raises(L.MultiplePlansError):
+        load([runs])
+    df, _, plan = load([runs], plan_dir=plans["x"])
+    assert plan == plans["x"] and list(df["planner_key"]) == ["x"]
+    with pytest.raises(FileNotFoundError, match="plan.jsonl"):
+        load([runs], plan_dir=tmp_path / "missing")

@@ -69,6 +69,8 @@ fn scheduler(kv_blocks: u64, chunked: bool) -> SchedulerConfig {
         admission: Default::default(),
         handoff_bytes: Default::default(),
         pipeline: Default::default(),
+        async_scheduling: None,
+        async_stop: None,
         enable_prefix_caching: true,
     }
 }
