@@ -167,3 +167,40 @@ def test_foreign_failure_free_infeasibility_does_not_gate_this_plan(tmp_path, fa
     assert idx[ff["planner_key"]]["status"] == "ok"
     assert idx[lh["planner_key"]]["status"] == "ok"
     assert idx["old-plan-ff"]["status"] == "infeasible(oom)"  # kept in the index, not consulted
+
+
+def test_budget_report_ignores_foreign_plan_entries(tmp_path):
+    """Mixed index: another plan's infeasible failure-free run of the same candidate and cell
+    does not hide this plan's failure runs from the projection; this plan's own does. Another
+    plan's failure results do not block reduction either."""
+    spec = _spec(tmp_path, 100.0)
+    P.plan(spec, P.Options(root=ROOT, data_root=tmp_path / "nodata", out=tmp_path / "plan", coverage=[],
+                           shape_paths=SHAPES))
+    lines = R.load_plan(tmp_path / "plan")
+    lh = next(l for l in lines if l["mode"] == "long_horizon" and l["status"] == "planned"
+              and l["meta"].get("ff_cell") is not None)
+    ff = next(l for l in lines if l["mode"] == "failure_free"
+              and l["meta"]["candidate_key"] == lh["meta"]["candidate_key"]
+              and l["meta"].get("cell") == lh["meta"]["ff_cell"])
+    runs = tmp_path / "runs"
+    runs.mkdir()
+
+    def remaining(index):
+        return R.budget_report(lines, index, runs, None, 1.0)["remaining_est_s"]
+
+    base = remaining({})
+    foreign = {"old-plan-ff": {"planner_key": "old-plan-ff", "meta": ff["meta"], "status": "infeasible(oom)"},
+               "old-plan-lh": {"planner_key": "old-plan-lh", "meta": lh["meta"], "status": "ok"}}
+    assert remaining(foreign) == pytest.approx(base)
+    own = {ff["planner_key"]: dict(foreign["old-plan-ff"], planner_key=ff["planner_key"])}
+    assert remaining(own) < base - ff["horizon_s"] / 3600.0 + 1e-9  # its failure runs are skipped too
+
+    r = _runner(tmp_path, None)
+    r.check_budget = lambda lines, index: {"fits": False, "done_s": 0.0, "remaining_est_s": 1.0,
+                                           "unmeasured_runs": 0, "budget_s": 0.0}
+    r._needs_relocation = lambda lines: False
+    r._budget = lambda: {"reduction_rules": []}
+    with pytest.raises(R.BudgetExceeded, match="after all 0 reduction rules"):
+        r.reduce_if_needed(lines, foreign)
+    with pytest.raises(R.BudgetExceeded, match="failure results exist"):
+        r.reduce_if_needed(lines, {lh["planner_key"]: dict(foreign["old-plan-lh"], planner_key=lh["planner_key"])})

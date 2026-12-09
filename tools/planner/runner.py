@@ -542,7 +542,10 @@ def budget_report(lines: List[dict], index: Dict[str, dict], runs_dir: Path, cpu
     done_s = sum(((_timing(runs_dir, e) or {}).get("wall_s") or 0.0) for e in index.values() if e.get("status") == "ok")
     remaining_s = 0.0
     unknown = 0
-    bad = ff_infeasible(index)
+    # Only this plan's failure-free results gate its failure runs (as in Runner._skip_infeasible):
+    # a shared runs_dir may hold another plan's run of the same candidate and cell.
+    bad = ff_infeasible({l["planner_key"]: index[l["planner_key"]] for l in lines
+                         if l["mode"] == "failure_free" and l["planner_key"] in index})
     for l in lines:
         if l["status"] != "planned" or is_done(index.get(l["planner_key"]), retry_errors=False):
             continue
@@ -656,8 +659,8 @@ class Runner:
             # planner key / run id: reduce where the plan was made (or run --ignore-budget).
             raise BudgetExceeded("over budget, and the plan was made on another host: apply the reduction "
                                  "rules there (python -m tools.planner run/budget) or pass --ignore-budget")
-        failure_seen = any(e.get("status") == "ok" and (e.get("meta") or {}).get("mode") != "failure_free"
-                           for e in index.values())
+        failure_seen = any(index[l["planner_key"]].get("status") == "ok"
+                           for l in lines if l["mode"] != "failure_free" and l["planner_key"] in index)
         if failure_seen:
             raise BudgetExceeded("over budget and failure results exist: reduction rules can no longer be applied")
         rules = self._budget().get("reduction_rules") or []
