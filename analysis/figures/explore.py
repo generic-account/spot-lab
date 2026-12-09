@@ -10,7 +10,7 @@ import pandas as pd
 
 from .. import outputs as O
 from . import style as S
-from .context import resolve_runs_dir, write_sidecar
+from .context import jsonl_plan_dir, resolve_runs_dir, write_sidecar
 
 KEY = "figure_run"
 ROLES = ("aggregated", "prefill", "decode")
@@ -346,8 +346,7 @@ def load_frames(ctx):
         selected = ctx.ok.loc[ctx.ok["source"].map(lambda p: resolve_runs_dir(Path(p)).resolve()).eq(root)]
         if selected.empty:
             continue
-        plan = source.get("plan_dir")
-        table = O.runs_table(root, plan)
+        table = O.runs_table(root, jsonl_plan_dir(source.get("plan_dir")))
         if table.empty:
             continue
         planner = set(selected["planner_key"].dropna())
