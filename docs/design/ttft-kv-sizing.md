@@ -71,7 +71,7 @@ I checked these at release tags with `curl` on the raw files. (The first draft o
 | 9 | gpt-oss-120b | H100 | 1 | 0.14–0.15 | 0.97 | 1 | 64.38 | 11.02 | weights only | vllm#33155 |
 
 Two side findings:
-- **gpt-oss loads more weight than its checkpoint holds, by a version-dependent amount.** The checkpoint is 65.25e9 B (60.77 GiB), and the IL TOML plus MXFP4 scales gives the same figure. vLLM ≤ 0.19 loads 64.38–65.97 GiB at TP1 (+6…+9%) and 34.38 GiB per rank at TP2 (68.75 in all, +13%); v0.23 loads 31.36 per rank at TP2 (62.7, +3%). The cause is not established (MoE weight padding / layout of the MXFP4 kernels is the likely place). So a logged load is used only for the exact (regime, GPU family, TP, EP) it was logged at; elsewhere the IL TOML bytes are used, labeled `il_toml`.
+- **gpt-oss loads more weight than its checkpoint holds, by a version-dependent amount.** The checkpoint is 65.25e9 B (60.77 GiB); the IL TOML plus MXFP4 scales gives 65.17e9 B (60.69 GiB), within 0.2%. vLLM ≤ 0.19 loads 64.38–65.97 GiB at TP1 (+6…+9%) and 34.38 GiB per rank at TP2 (68.75 in all, +13%); v0.23 loads 31.36 per rank at TP2 (62.7, +3%). The cause is not established (MoE weight padding / layout of the MXFP4 kernels is the likely place). So a logged load is used only for the exact (regime, GPU family, TP, EP) it was logged at; elsewhere the IL TOML bytes are used, labeled `il_toml`.
 - **Not found:** gpt-oss-120b on H200 TP1/TP4 with the GPU stated, and Llama-70B on H100 TP4/TP8 with the V1 engine.
 
 ## 3. Where SpotLab computes KV capacity
@@ -90,7 +90,7 @@ All of these use AISim's `aisim.capacity.estimate_num_gpu_blocks` by default:
 | `tools/planner/feasibility.py` coverage branch of `check_role` (**sweeps use this**) | non-PP roles, aggregated and P/D | `cov.kv_tokens_per_replica`, `fit_source = "coverage"` | `_vllm_kv_pool`; `fit_source = "coverage+<profile>"`, AISim figure kept as `kv_tokens_aisim` |
 | `feasibility.py` DP-attention branch, no-coverage IL branch | rare paths | `hbm × (1 − workspace_frac)` − weights | unchanged; `kv_sizing_fallback = "dp_attention"` / `"no_coverage"` |
 | `tools/planner/pp.py` `resolve_layout`, called from `check_shape` | PP stage layout | nominal `hbm × 0.9 − pp_workspace_gb` | unchanged; `kv_sizing_fallback = "pp_stage_layout"` |
-| `feasibility.py` end of `check_role` | `kv_blocks = kv_tokens // block` → `[engine]` / `[engine.<role>]` `kv_blocks` (`run_config.py` L511) | — | an explicit `[timing].kv_blocks` wins (`kv_sizing_fallback = "explicit_kv_blocks"`) |
+| `feasibility.py` end of `check_role` | `kv_blocks = kv_tokens // block` → `[engine]` / `[engine.<role>]` `kv_blocks` (`run_config.py` L511) | — | an explicit `[timing].kv_blocks` wins: the profile is not applied (`kv_sizing_fallback = "explicit_kv_blocks"`, `fit_source = "coverage"`, as with any fallback) |
 | `tools/validation/ff_compare.py:216`, `agentx_prepare.py` | AISim-consistency runs | AISim's blocks on purpose (same capacity on both sides) | unchanged |
 | Engine (`spotlab/src/driver/config.rs:767`) | — | requires an explicit `kv_blocks` | no capacity derivation of its own |
 
@@ -113,14 +113,14 @@ blocks    = floor(budget / (full-attention-group bytes per token × block_size))
 
 - **What is source-derived:** util per version, whether the graph estimate is subtracted, the sampler row count `min(max_num_batched_tokens, max_num_seqs)`, and the pool/block arithmetic.
 - **What is empirical:** `base`, `c`, the 0.32 graph term, the logged loaded weights (`LOADED_WEIGHT_GIB`) and the H100 device total (79.19 GiB; H200's 139.72 is logged). `base` lumps the forward peak at 8192 tokens and post-snapshot non-torch growth; `c` is the V1 runner's top-k/top-p sampler warm-up. **The 0.32 profile rests on one v0.23 log** (V1 runner, TP2, CPU-offload connector) and has no independent validation.
-- **Sensitivity knobs** (`[timing]`): `kv_extra_reserve_gib` (added), `kv_cudagraph_gib`, `kv_sampler_bytes_per_logit` (replace the profile's values).
+- **Sensitivity knobs** (`[timing]`): `kv_extra_reserve_gib` (added), `kv_cudagraph_gib`, `kv_sampler_bytes_per_logit` (replace the profile's values); each a finite number ≥ 0 (checked at plan time).
 - **Supported tuples only** (`Profile.unsupported`): H100/H200 (known device totals), TP ≤ 8, `max_num_batched_tokens` ≤ 8192 (the fitted forward peak), GQA KV (no MLA / state / compressed KV), a `vocab_size` in the registry, backend vLLM. Elsewhere the coverage figure is kept and `kv_sizing_fallback` gives the reason.
 
 **Planner inputs** (`feasibility._vllm_kv_pool`):
 - **Scheduler limits as emitted** (`scheduler_inputs`): experiment.v2 uses the `[timing]` values with `run_config.scheduler_section`'s defaults (256 / 8192); v3 uses integer overrides, else `vllm_batch_defaults` (H100/H200 0.32: 1024 / 8192).
 - **`kv_derived` ordering.** That profile caps `max_num_seqs` from the KV capacity, so the pool is sized first, at the uncapped limit. vLLM started with the capped value would reserve less for the sampler, so the planner's pool is conservative (smaller) by at most `c × (uncapped − capped) × vocab`.
 - **Loaded weights:** the logged load for exactly (profile, checkpoint label, GPU, TP, EP) when the role runs the checkpoint precision (source `logged`); else the IL TOML's bytes plus block scales (`scale = { group, bytes }`, as the Rust `BlockScale`; source `il_toml`) when the TOML is the role's precision (checkpoint, or a named variant with its own TOML, e.g. `fp8dyn`); else the coverage tuple's AISim per-rank weights (`aisim_coverage`, runtime quantization of a checkpoint TOML); else a fallback.
-- **Published per role** in `candidates.parquet` (and on shape rows when present): `kv_sizing`, `kv_sizing_fallback`, `kv_weights_source`, `kv_weights_gib_per_rank`, `kv_budget_gib_per_rank`, `kv_sampler_rows`, `kv_reserve_{base,sampler,cudagraph,extra}_gib`, `kv_tokens_aisim`. The coverage tuple's compile gate (`fits`, `hbm_fit:weights`) stays a separate limit.
+- **Published per role** in `candidates.parquet`: `kv_sizing`, `kv_sizing_fallback`, `kv_weights_source`, `kv_weights_gib_per_rank`, `kv_budget_gib_per_rank`, `kv_sampler_rows`, `kv_reserve_{base,sampler,cudagraph,extra}_gib`, `kv_tokens_aisim`. Shape rows (`shapes.parquet`, v3) carry only `kv_sizing`, `kv_sizing_fallback` and `kv_weights_source`, when present. The coverage tuple's compile gate (`fits`, `hbm_fit:weights`) stays a separate limit.
 - **P/D roles** are sized independently, each at its own GPU, TP and limits.
 - **TP head replication** uses `ILModel.kv_bytes_per_rank` (one whole head per rank when KV heads < TP).
 
@@ -187,7 +187,7 @@ Tokens per replica through `check_role` (experiment.v3, `vllm_default` limits: 1
 | gpt-oss-120b | H200 | 1 / 2 / 4 / 8 | ×0.965 / ×0.986 (logged) / ×1.006 / ×1.010 | **×0.821** (logged) / ×0.892 / ×0.952 / ×0.960 |
 
 - **Dense Llama.** The two profiles bracket AISim: 0.32 is +3…+6% (util 0.92 outweighs the graph and sampler reserves), ≤ 0.19 is −1.5…−3%. The weights here are IL TOML bytes; they match logged loads within 1% (logs 2 and 7).
-- **gpt-oss** moves most, through its 201k vocab (sampler reserve) and, at ≤ 0.19, the logged weights. The 0.32 TP1 figure uses the IL TOML's 60.77 GiB; if v0.32 loads as much as v0.15 did (64.38), the pool is 3.6 GiB smaller.
+- **gpt-oss** moves most, through its 201k vocab (sampler reserve) and, at ≤ 0.19, the logged weights. The 0.32 TP1 figure uses the IL TOML's 60.69 GiB; if v0.32 loads as much as v0.15 did (64.38), the pool is 3.7 GiB smaller.
 - **No sweep was launched**, and default plans are unchanged.
 
 ## 7. Remaining uncertainty

@@ -101,10 +101,16 @@ class Overrides:
 
     @classmethod
     def from_timing(cls, tm: dict) -> "Overrides":
+        """Raises ValueError unless each knob given is a finite, non-negative number."""
         def opt(k):
-            return None if tm.get(k) is None else float(tm[k])
-        return cls(float(tm.get("kv_extra_reserve_gib", 0.0)), opt("kv_cudagraph_gib"),
-                   opt("kv_sampler_bytes_per_logit"))
+            v = tm.get(k)
+            if v is None:
+                return None
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                raise ValueError(f"{k} = {v!r}: a finite number >= 0")
+            return float(v)
+        extra = opt("kv_extra_reserve_gib")
+        return cls(0.0 if extra is None else extra, opt("kv_cudagraph_gib"), opt("kv_sampler_bytes_per_logit"))
 
 
 # "Model loading took X GiB" per rank, keyed (profile, model label, gpu, tp, ep). Logs on Hopper

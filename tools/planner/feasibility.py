@@ -272,7 +272,9 @@ def _vllm_kv_pool(rc: RoleChoice, ctx: Context, t: InstanceType, model: ILModel,
     tp = max(rc.tp, 1)
     why = None
     sched = None
-    if model.has_non_attention_kv or model.mla_kv_bytes_per_stored_token is not None:
+    if int(tm.get("kv_blocks", 0) or 0) > 0:
+        why = "explicit_kv_blocks"  # [timing].kv_blocks wins: the profile is not applied
+    elif model.has_non_attention_kv or model.mla_kv_bytes_per_stored_token is not None:
         why = "kv_layout_not_gqa"
     elif not vocab:
         why = "no_vocab_size"
@@ -507,8 +509,6 @@ def check_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
                     kv_extra_rank=kv_rank)
     kvb = int(tm.get("kv_blocks", 0) or 0)
     der["kv_blocks"] = kvb if kvb > 0 else int(der.get("kv_tokens_per_replica", 0)) // b_kv
-    if kvb > 0 and "kv_sizing" in der:
-        der["kv_sizing_fallback"] = "explicit_kv_blocks"  # [timing].kv_blocks wins
     if ctx.v3:
         _scheduler_limits(rc, ctx, t.gpu, model, der, reasons)
     return RoleResult(not reasons, reasons, der, layout)

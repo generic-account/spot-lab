@@ -532,7 +532,7 @@ kv_sizing = "aisim"                  # derived KV on the coverage path: the cove
                                      # EMPIRICAL reserve constants (tools/kv_sizing.py, design/ttft-kv-sizing.md); H100/H200,
                                      # TP <= 8, max_batched_tokens <= 8192, GQA KV only, else the coverage figure with
                                      # derived `kv_sizing_fallback` = reason. Knobs: kv_extra_reserve_gib (default 0),
-                                     # kv_cudagraph_gib, kv_sampler_bytes_per_logit (default: the profile's values).
+                                     # kv_cudagraph_gib, kv_sampler_bytes_per_logit (default: the profile's values); finite, >= 0.
 mixed_prefill = true
 prefix_caching = true
 silicon_frac_min = 0.0               # sensitivity filter only; extrapolation is labeled, not rejected

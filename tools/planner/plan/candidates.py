@@ -643,8 +643,11 @@ def build_context(spec: dict, opts: Options) -> Context:
         p = Path(entry["eagle3_draft_config"])
         p = p if p.is_absolute() else opts.data_root / p
         draft_cfg = json.loads(p.read_text()) if p.exists() else None
+    from tools import kv_sizing as KV
+
     try:
         kv_sizing_name(spec["timing"])
+        KV.Overrides.from_timing(spec["timing"])
     except ValueError as e:
         raise PlanError(f"[timing].{e}") from e
     ctx = Context(opts.root, types, il, entry, cov, spec["timing"], wl, reg, il_hardware_mode=opts.il_hardware,

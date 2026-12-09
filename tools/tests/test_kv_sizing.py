@@ -289,6 +289,9 @@ def test_planner_fallbacks_are_published():
     d = check_role(_rc(H100), _ctx("llama-3.1-8b", [_cov("llama3.1-8b", "h100_sxm", 1)],
                                    dict(on, kv_blocks=1234))).derived
     assert d["kv_blocks"] == 1234 and d["kv_sizing_fallback"] == "explicit_kv_blocks"
+    # ... and the profile is not applied: the same metadata as any fallback
+    assert d["fit_source"] == "coverage" and "kv_sizing" not in d and "kv_tokens_aisim" not in d
+    assert d["kv_tokens_per_replica"] == 1_900_000
     # DP-attention (IL TOML path)
     ctx = _ctx("gpt-oss-120b", [_cov("gpt-oss-120b", "h200_sxm", 2)], on)
     d = check_role(_rc(H200, tp=2, dp_attention=True), ctx).derived
@@ -301,6 +304,57 @@ def test_planner_fallbacks_are_published():
 def test_planner_rejects_unknown_profile():
     with pytest.raises(ValueError):
         check_role(_rc(H200), _ctx("gpt-oss-120b", [_cov("gpt-oss-120b", "h200_sxm", 1)], {"kv_sizing": "bogus"}))
+
+
+@pytest.mark.parametrize("k", ["kv_extra_reserve_gib", "kv_cudagraph_gib", "kv_sampler_bytes_per_logit"])
+@pytest.mark.parametrize("v", [True, "1.0", -5.0, float("inf"), float("nan")])
+def test_override_knobs_validated(k, v):
+    with pytest.raises(ValueError, match=k):
+        K.Overrides.from_timing({k: v})
+    assert K.Overrides.from_timing({k: 0}) is not None
+
+
+def _pd_plan_spec(tmp_path, timing=""):
+    """tools/tests/test_planner's P/D spec (llama-3.1-8b) with H200 prefill, H100 decode, TP1."""
+    from tools.tests.test_planner import _pd_spec
+
+    p = _pd_spec(tmp_path, it=f'"{H200}"')
+    p.write_text(p.read_text().replace("[timing]\n", "[timing]\n" + timing, 1))
+    return p
+
+
+def _pd_engine(tmp_path, timing=""):
+    from tools.planner import plan as P
+    from tools.tests.test_planner import _opts
+
+    o = _opts(tmp_path / "plan")
+    sp = P.load_spec(_pd_plan_spec(tmp_path, timing), ROOT)
+    ctx = P.build_context(sp, o)
+    ctx.coverage = C.CoverageIndex([_cov("llama3.1-8b", "h200_sxm", 1), _cov("llama3.1-8b", "h100_sxm", 1)])
+    (cand,) = [c for c in P.enumerate_candidates(sp, ctx) if c.feasible]
+    return P.engine_section(sp, cand, o), ctx
+
+
+def test_plan_emits_per_role_kv_blocks_under_a_profile(tmp_path):
+    """Through build_context / enumerate_candidates / engine_section: the default keeps one flat
+    [engine] with the coverage figure; vllm_0.32 sizes each role on its own GPU and emits
+    [engine.prefill] / [engine.decode] kv_blocks."""
+    eng, _ = _pd_engine(tmp_path)
+    assert eng["kv_blocks"] == 1_900_000 // 16 and "prefill" not in eng and "decode" not in eng
+    eng, ctx = _pd_engine(tmp_path, 'kv_sizing = "vllm_0.32"\n')
+    want = {r: check_role(_rc(it, role=r), ctx).derived["kv_blocks"]
+            for r, it in (("prefill", H200), ("decode", H100))}
+    assert {r: eng[r]["kv_blocks"] for r in want} == want
+    assert want["prefill"] > want["decode"] > 0 and eng["kv_blocks"] == want["prefill"]
+
+
+@pytest.mark.parametrize("timing", ['kv_sizing = "bogus"\n', "kv_cudagraph_gib = -1.0\n"])
+def test_plan_rejects_invalid_kv_sizing(tmp_path, timing):
+    from tools.planner import plan as P
+    from tools.tests.test_planner import _opts
+
+    with pytest.raises(P.PlanError, match="kv_sizing|kv_cudagraph_gib"):
+        P.plan(_pd_plan_spec(tmp_path, timing), _opts(tmp_path / "plan"))
 
 
 def test_planner_pp_keeps_its_stage_layout(tmp_path):
