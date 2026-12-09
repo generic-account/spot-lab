@@ -62,6 +62,8 @@ fn scheduler(max_num_seqs: u32, kv_blocks: u64) -> SchedulerConfig {
         enable_prefix_caching: true,
         handoff_bytes: Default::default(),
         pipeline: Default::default(),
+        async_scheduling: None,
+        async_stop: None,
     }
 }
 
@@ -2361,6 +2363,46 @@ fn async_p1_migration_waits_for_inflight_entries() {
     assert_eq!(done.len(), 1);
     assert_eq!(done[0].num_output_tokens, 300);
     assert_eq!(committed(&outs, "a"), 300);
+}
+
+/// `two_phase` under single-stage async scheduling (`[scheduler] async_scheduling = true`):
+/// phase 1 copies while the request decodes with a batch queued behind the running one; the
+/// freeze waits for both in-flight entries, so nothing of `a` retires on the source after it,
+/// the delta covers the context at the freeze, and every token commits exactly once.
+#[test]
+fn async_p1_two_phase_migration_drains_both_queued_batches() {
+    let mut s = scheduler(16, 512);
+    s.async_scheduling = Some(true);
+    s.async_stop = Some(crate::config::AsyncStop::MaxTokens);
+    let mut e = pd_with(2, 5e8, s);
+    e.set_migration_config(MigrationConfig {
+        mode: MigrationMode::TwoPhase,
+        ..MigrationConfig::default()
+    });
+    e.submit(Request::new("a".into(), 0, 0.0, 1000, 600));
+    let mut outs = decode_until(&mut e, "a", 10);
+    let src = e.request_worker("a").unwrap();
+    let dst = other(&e, src);
+    let b0 = e.migration_bytes("a").unwrap();
+    e.begin_migration("a", dst, 1).unwrap();
+    outs.extend(run(&mut e));
+    let ev = migs(&outs);
+    let MigrationEventKind::Frozen { t: tf, bytes, delta_bytes, .. } = ev[0].kind else {
+        panic!("{ev:?}")
+    };
+    assert_eq!(bytes, b0 + delta_bytes);
+    assert!(delta_bytes > 0 && delta_bytes < b0, "a non-empty, small delta");
+    let src_after = outs
+        .iter()
+        .filter_map(|o| o.iteration.as_ref())
+        .filter(|it| it.worker_id == src && it.end_time > tf)
+        .flat_map(|it| it.progress.iter())
+        .filter(|p| &*p.request_id == "a")
+        .count();
+    assert_eq!(src_after, 0, "no entry of a retires on the source after the freeze");
+    let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
+    assert_eq!((done.len(), done[0].worker, done[0].num_output_tokens), (1, Some(dst.0), 600));
+    assert_eq!(committed(&outs, "a"), 600);
 }
 
 /// Convergence §2(b): a P = 1 prefill's hand-off is emitted at the retirement of its last

@@ -258,6 +258,18 @@ fn build_driver_with(
         if let Some(memory) = re.memory_metadata()? {
             engine_info["memory"] = memory;
         }
+        // ttft-async-scheduling.md §6: the single-stage scheduling mode, only when opted in
+        // (sync manifests stay byte-identical). Requested = effective: unsupported requests
+        // are refused at validation, never downgraded.
+        if re.scheduler.async_scheduling == Some(true) {
+            engine_info["scheduling"] = json!({
+                "mode": "async", "requested": "async", "queue_depth": 2,
+                "async_stop": re.scheduler.async_stop().name(),
+                "label": "vLLM 0.32-class async scheduling (max_concurrent_batches = 2): a request \
+                          that misses a formation waits for the batch already queued; compute only, \
+                          zero-time host launch",
+            });
+        }
         engines.push(engine_info);
         let mut cluster = ClusterSpec {
             hardware,

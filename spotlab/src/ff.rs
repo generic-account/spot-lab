@@ -197,7 +197,11 @@ pub fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     });
     let load_s = t_load.elapsed().as_secs_f64();
 
-    let sched = size_scheduler(cfg.scheduler, &model, cfg.kv_blocks);
+    // ttft-async-scheduling.md §6: `[scheduler] async_scheduling` (opt-in, P = 1) is read
+    // as in a run config; IL refuses it with DP-attention and speculation.
+    let mut scheduler = cfg.scheduler.clone();
+    scheduler.normalize_async();
+    let sched = size_scheduler(scheduler, &model, cfg.kv_blocks);
     let b_kv = sched.block_size;
 
     let mut cluster: ClusterSpec = toml::from_str(&format!("hardware = {:?}", cfg.hardware))

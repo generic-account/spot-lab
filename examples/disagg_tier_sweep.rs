@@ -57,6 +57,8 @@ fn scheduler() -> SchedulerConfig {
         balance_set: None,
         admission: Default::default(),
         pipeline: Default::default(),
+        async_scheduling: None,
+        async_stop: None,
         handoff_bytes: Default::default(),
         max_waiting: 0,
         enable_prefix_caching: true,

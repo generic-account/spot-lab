@@ -775,9 +775,11 @@ impl EngineConfig {
         if sched.is_empty() {
             return Err(format!("[engine] role {role}: no [engine.scheduler]"));
         }
-        let scheduler = toml::Value::Table(sched)
+        let mut scheduler: inference_lab::config::SchedulerConfig = toml::Value::Table(sched)
             .try_into()
             .map_err(|e| format!("[engine] role {role} scheduler: {e}"))?;
+        // One spelling per behaviour (run identity): sync is unset, async carries its stop rule.
+        scheduler.normalize_async();
         Ok(RoleEngine {
             hardware,
             hardware_ref,
@@ -2405,6 +2407,29 @@ impl RunConfig {
                 return Err(format!(
                     "role {role}: [scheduler.pipeline] applies only to configured PP roles with width > 1"
                 ));
+            }
+            // ttft-async-scheduling.md §6: vLLM single-stage async scheduling, opt-in, for
+            // plain aggregated engines only. Explicit requests outside that set are refused,
+            // never silently run sync.
+            let sched = &engines[&role].scheduler;
+            sched.validate_async().map_err(|e| format!("role {role}: {e}"))?;
+            if sched.async_scheduling == Some(true) {
+                let why = if role != Role::Aggregated {
+                    Some("P/D roles (hand-off and connector semantics are not yet modelled under async)")
+                } else if pp {
+                    Some("configured PP roles (set [scheduler.pipeline] runner)")
+                } else if r.dp_attention {
+                    Some("DP-attention")
+                } else if self.roles.get(&role.to_string()).is_some_and(|x| x.spec.is_some()) {
+                    Some("speculative decoding")
+                } else if !engines[&role].memory.is_empty() {
+                    Some("KV memory tiers")
+                } else {
+                    None
+                };
+                if let Some(why) = why {
+                    return Err(format!("role {role}: async_scheduling = true is not supported with {why}"));
+                }
             }
         }
         // A `[roles.<role>.pp]` table for a role the run does not have would only change ids.

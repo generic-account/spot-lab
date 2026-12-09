@@ -297,10 +297,10 @@ impl PoolSpec {
     /// (P >= 2), else one pass per batch. A P = 1 shrink variant keeps pass timing (vLLM's
     /// admission and length rules at `max_model_len` apply to every engine, pp.md §9).
     fn pipe_config(&self) -> PipeConfig {
-        let asynch = self.scheduler.pipeline.runner() == crate::config::PpRunner::AsyncV2;
+        let asynch = self.scheduler.runner() == crate::config::PpRunner::AsyncV2;
         let mode = |asynch: bool| {
             if asynch {
-                QueueMode::AsyncV2 { stop: self.scheduler.pipeline.async_stop() }
+                QueueMode::AsyncV2 { stop: self.scheduler.async_stop() }
             } else {
                 QueueMode::Sync
             }
@@ -765,6 +765,18 @@ impl Topology {
         if spec.pp.is_some() && spec.scheduler.overlap_schedule {
             return Err("overlap_schedule = true is not supported for configured PP pools".into());
         }
+        spec.scheduler.validate_async()?;
+        if spec.scheduler.async_scheduling == Some(true) {
+            // ttft-async-scheduling.md §6: the first cut covers plain aggregated engines.
+            if spec.pp.is_some() {
+                return Err("async_scheduling is for single-stage engines; PP pools set \
+                            [scheduler.pipeline] runner"
+                    .into());
+            }
+            if spec.cluster.parallel.dp_attention {
+                return Err("async_scheduling is not modelled with DP-attention".into());
+            }
+        }
         let cluster = &spec.cluster;
         cluster.step_cost.validate()?;
         let memory = spec.pp.is_none().then_some(memory);
@@ -1153,7 +1165,12 @@ pub struct IterationInfo {
     /// leader.
     pub worker: usize,
     pub worker_id: WorkerId,
+    /// Compute start (`Pass`), or submission (a pipelined PP pass).
     pub start_time: f64,
+    /// SPOTLAB: when the engine loop formed and submitted the batch. Equal to `start_time`
+    /// except under single-stage async scheduling (`Q = 2`), where a batch forms while the
+    /// previous one computes.
+    pub submitted_time: f64,
     pub end_time: f64,
     pub iteration_time: f64,
     pub batch_size: usize,
@@ -1635,7 +1652,7 @@ impl Engine {
             .ok_or_else(|| format!("no pool {pool}"))?;
         // Decision 3 (convergence §2(b)): vLLM rejects speculative decoding with the async V2
         // runner at any P, and with pipeline parallelism (P > 1).
-        if p.spec.scheduler.pipeline.runner() == crate::config::PpRunner::AsyncV2 {
+        if p.spec.scheduler.runner() == crate::config::PpRunner::AsyncV2 {
             return Err(format!("pool {pool}: speculative decoding is not supported with runner = \"async_v2\""));
         }
         if p.spec.pp_timing.is_some() {

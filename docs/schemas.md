@@ -790,6 +790,15 @@ reduction_rules = [{ keep_first = "headroom", n = 2 }, { fix = "variant", value 
   `long_prefill_token_threshold`, and `enable_prefix_caching = false` when prefix caching is off.
   The tier and vLLM version are in `candidates.parquet`.
 - `keep_first = "replicas"` is invalid with `fleet.mode = "headroom"`.
+- **`[engine.scheduler] async_scheduling`** (bool, opt-in, default unset = sync `Q = 1`) and
+  **`async_stop`** (`"eos"` default | `"max_tokens"`, only with `async_scheduling = true`): vLLM
+  single-stage async scheduling (`max_concurrent_batches = 2`;
+  docs/design/ttft-async-scheduling.md). Aggregated, single-stage, non-DP-attention,
+  non-speculative engines without KV tiers only; anything else is refused, never run sync.
+  Exclusive with `[engine.scheduler.pipeline] runner` and `overlap_schedule`. Ids: `false` hashes
+  like unset, `true` like `true` with `async_stop = "eos"` (v2 and v3). The manifest's engine
+  entry gains `scheduling` (`mode`, `requested`, `queue_depth`, `async_stop`, `label`) only when
+  opted in; `--mode ff` accepts the same keys.
 
 ### 5.2 Pipeline parallelism in the planner (docs/design/pp.md §7, package 6)
 
@@ -1551,7 +1560,7 @@ Under DP-attention, the serving rank is mapped to its leader (map captured at ad
 | `pool` | u8 | no | - | IL pool of the pass |
 | `worker` | u32 | no | - | IL global worker id (leader) that ran the pass |
 | `replica_id` | u64 | no | - | logical replica of that worker (joins replica_events) |
-| `start_s` | f64 | no | s (abs) | pass start: its submission |
+| `start_s` | f64 | no | s (abs) | pass start: its submission (under `async_scheduling`, while the previous pass computes, so before its compute start; `step` is null there) |
 | `end_s` | f64 | no | s (abs) | pass end: its retirement (passes lost in flight with their worker are absent) |
 | `entries` | u16 | no | requests | pass_entries rows of the pass (saturates) |
 | `rows` | u32 | no | tokens | positions computed: sum of the entries' num_tokens (saturates) |

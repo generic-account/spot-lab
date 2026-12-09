@@ -1,221 +1,203 @@
 # TTFT at unsaturated load: vLLM async scheduling (evidence and design)
 
-Status: Phase 1 is done. The Phase 2 design (§6) is **for adversarial review; nothing is implemented**. This follows `docs/design/ttft-diagnosis.md` (R2) and tests its hypothesis by simulation instead of estimating it.
+Status: **round 2**, after the adversarial review (hub job `79bd5c3b`, findings 1–8, §6). Single-stage async scheduling is **implemented as an opt-in** (`[engine.scheduler] async_scheduling = true`). The default stays sync, and **flipping it is not proposed**. This follows `docs/design/ttft-diagnosis.md` (R2) and `docs/design/ttft-residuals.md`.
 
-**Verdict: partly confirmed.**
-- Async scheduling is real and on by default in vLLM 0.32. It adds exactly one scheduler step of admission delay to a request that arrives at a busy engine. Simulated, it adds +1 step to every unsaturated closed-loop point, and that holds under every arrival perturbation tried.
-- It closes roughly half of the TTFT gap: TP1 8k goes from −36% to −14%, TP4 1k c64–c256 from −45…−47% to −19…−21%, and TP4 8k from −52…−54% to −36…−39%.
-- **It does not by itself reproduce the plateau.** A second effect matters about as much: SpotLab's closed loop has **zero client round trip**, so sessions phase-lock into a convoy, and the p50 depends on that phase. Adding a 10 ms frontend round trip with async moves TP4 8k c16 to −5% and c64 to −23%.
-- A residual of about 0.7–1.5 steps remains unexplained at TP4 8k c64, TP4 1k and TP1 8k. Candidates are in §4.
+**Verdict.**
+- **The mechanism is source-verified.** vLLM 0.32 runs single-stage engines with a second batch formed behind the running one (§1). SpotLab now models this as an option. It matches AISim's async replay **to under 0.05 ms** in median TTFT on identical timestamped arrivals (§3.3).
+- **The cost of the mechanism depends on the arrival pattern.** With the arrival times held fixed, async adds **+3 to +25 ms** to the median TTFT. In SpotLab's zero-turnaround closed loop it adds a full prefill-bearing step (**+87 ms** at TP4 8k, **+227 ms** at TP1 8k), because sessions re-arrive in phase and all miss the same queued prompt batch (§3.2). The first-round "+1 step everywhere" was largely a closed-loop phase effect.
+- **No mechanism or combination fits all seven published points within ±10%.** The three candidates (A async, F in-request frontend, B 16k budget) and their combinations cannot be separated using published medians alone (§3.1). **No attribution of the published gap is claimed.**
 
-## 1. What async scheduling changes (vLLM v0.32.0, tag commit `5df63a72`)
+## 1. What async scheduling does (vLLM v0.32.0, `5df63a72`)
 
-Paths are under `vllm/`. Sources were read from a sparse clone of the tag.
+Paths are under `vllm/`.
 
-**Default on.**
-- `config/vllm.py:1585-1644`: when `async_scheduling is None`, it is set to `True` unless one of these applies:
-  - a pooling model;
-  - a non-EAGLE/MTP/ngram-GPU/draft spec method;
-  - `disable_padded_drafter_batch`;
-  - an executor without async support;
-  - ROCm DeepEP high-throughput DBO;
-  - PP > 1 with the V1 model runner.
-- `config/vllm.py:703-739`: Model Runner V2 is the default when Triton is present and no unsupported feature is set.
-- `config/vllm.py:577-587`: `max_concurrent_batches` is `pp_size + 1` with async on MRV2, `2` with async on V1 at P = 1, else `pp_size`. **At P = 1, stock vLLM 0.32 runs with queue depth Q = 2.**
+**Queue depth.** With async on, `config/vllm.py:577-587` sets `max_concurrent_batches = 2` at P = 1. Async is on by default in 0.32 (`:1585-1644`) except for the listed exclusions. Those include PP with the V1 runner and some speculative methods.
 
-**Engine loop.**
-- `v1/engine/core.py:220-226, 242-244`: a batch queue is used whenever `max_concurrent_batches > 1`, through `step_with_batch_queue`.
-- In `core.py:698-760`, each call first **schedules and launches a new batch** (`scheduler.schedule()` then `execute_model(non_block=True)`). It returns at once if the queue still has room. Otherwise (`:768-783`) it blocks on the **oldest** batch and only then runs `update_from_output` for it.
-- So step N+1 is scheduled before step N's outputs are known. That answers question 1b: yes.
+**Engine loop** (`v1/engine/core.py`):
+- `step_with_batch_queue` (`:698-806`) first tries to **form** a batch (`scheduler.schedule()`) and **submit** it (`execute_model(non_block=True)`).
+- It returns at once while the queue has room. Otherwise it blocks on the **oldest** batch and runs `update_from_output` for it (the **retirement**).
+- `run_busy_loop` polls the input queue between `step_fn` calls (`:1547-1617`).
 
-**First-token emission (1a).**
-- The first token is emitted when `update_from_output(N)` runs. That happens right after N's GPU work and the async D2H copy finish, and right after N+1 was *launched* (a CPU cost only, not a GPU step). So emission is not delayed by a step; it is delayed only by the CPU time to schedule and launch N+1.
-- Outputs go to `output_queue` (`core.py:1603-1610`) and then to the frontend's `OutputProcessor`.
-- `stream_interval` defaults to 1 (`config/scheduler.py:213`). Even when it is larger, the first token is always sent (`v1/engine/output_processor.py:324-335`).
-- The bench client (`benchmarks/lib/endpoint_request_func.py:255-266`) records TTFT at the first SSE chunk that has `choices`, even if its text is empty.
+The resulting rules, which SpotLab implements:
+1. **Poll.** An arrival can join a formation only if it reached the engine core before that formation's poll. An arrival exactly at a retirement instant joins the formation made at that instant, because vLLM polls before it schedules.
+2. **Formation.** The batch is formed while the previous one computes. Running requests take the token budget first (`scheduler.py:657-720`); waiting requests get what remains.
+3. **Missing a formation costs the queued batch's compute time.** A busy-engine arrival that misses an already-formed **non-empty** batch waits for that batch to compute. This is not a fixed step. It is the duration of whatever pass was queued, which may be a short decode pass.
+   - An **empty** lookahead costs no GPU time. Example: under `max_tokens`, the finishing request is skipped, so nothing is formed.
+   - Running-first budget pressure can push admission back further.
+4. **Publication.** A first token is published at the retirement of its own sampling batch. It does not wait for the next GPU batch.
+5. **Chunked prefill.** A chunked prefill advances its scheduled frontier at formation (`async_scheduler.py:25-57`; placeholders only for non-chunk rows). Its chunks therefore run back to back.
+6. **Closed-loop successors.** A successor reaches the core after frontend and client processing, so its position relative to the next poll depends on those delays. That interaction is what §3 measures.
 
-**Admission (1d): one extra step for a request that arrives at a busy engine.**
-- `run_busy_loop` (`core.py:1547-1558`) drains the input queue only between `step_fn` calls (`_process_input_queue`, `:1573-1601`).
-- Take a request that arrives while N is running on the GPU. Batch N+1 was already formed when N was launched. The request is seen at the next loop turn, after N retires, and goes into N+2. With sync scheduling it would have gone into N+1.
-- A closed-loop successor arrives a few ms after its predecessor's last token, which comes out of `update_from_output(N)`. Under async it misses N+1 (formed before N's outputs) and N+2 (formed microseconds after them), so it starts at N+3. Under sync it starts at N+2.
-- vLLM's own author describes it this way in the PR that introduced it, [vllm#19970](https://github.com/vllm-project/vllm/pull/19970): "async scheduling generally reduces TPOT but slightly increases TTFT … because incoming requests must wait for an additional scheduling step." Throughput is +3–15% there, and end-to-end latency is usually lower.
+The PR that introduced async, [vllm#19970](https://github.com/vllm-project/vllm/pull/19970), says async "slightly increases TTFT … because incoming requests must wait for an additional scheduling step". The scheduler mechanism is source-verified for the November-release class. The scheduler flags used for the March 2026 hub records are **unknown**.
 
-**Chunked prefill (1c): no extra delay between chunks.**
-- `_update_after_schedule` (`v1/core/sched/scheduler.py:1615-1650`) advances `num_computed_tokens` when the request is *scheduled*. The next chunk is therefore schedulable in N+1 while chunk N is still in flight.
-- `AsyncScheduler._update_after_schedule` (`v1/core/sched/async_scheduler.py:25-57`) adds output placeholders only to requests that are no longer a prefill chunk. From the final chunk on, the request decodes in the very next step on a placeholder.
-- The per-step token budget is unchanged: `max_num_scheduled_tokens`, running requests first.
+## 2. Implementation (opt-in)
 
-**Other V1 scheduler behaviors that affect TTFT, and whether SpotLab models them**
+| Piece | Where |
+|---|---|
+| `async_scheduling: Option<bool>`, `async_stop` (`eos` default \| `max_tokens`) | `src/config/scheduler.rs` |
+| One resolver for mode and stop rule, used by the pipe, the scheduler (retirement and cleanup), the spec check and the stop cap | `SchedulerConfig::runner()`, `::async_stop()` |
+| Field checks: a stop rule needs async; async excludes `[scheduler.pipeline] runner` and SGLang `overlap_schedule` | `::validate_async()` |
+| Normal form: `false` is unset; `true` carries its stop rule. Applied to parsed configs (v3 identity) and to v2 raw-TOML ids | `::normalize_async()`, `driver/config/identity.rs` |
+| IL refusals: PP pools, DP-attention | `Topology::new` (`src/simulation/engine.rs`) |
+| Driver refusals for an explicit `true`: P/D roles, PP roles, DP-attention, speculative decoding, KV memory tiers. Refused, never silently run sync | `spotlab/src/driver/config.rs` |
+| Manifest `scheduling` entry (mode, requested = effective, Q = 2, stop rule, label), only when opted in. Sync manifests are byte-identical | `driver/build/mod.rs` |
+| Batch formation time: `IterationInfo::submitted_time`. `passes.parquet` `start_s` is now the submission time, as the schema documents. Sync and PP passes are unchanged | `engine/pipe.rs`, `driver/passes.rs` |
+| `--mode ff` accepts the same keys | `spotlab/src/ff.rs` |
 
-| Behavior | vLLM 0.32 | SpotLab |
+**Ids.**
+- Legacy and explicit-sync configs keep their ids.
+- `true` and `true` + `"eos"` share an id; `"max_tokens"` gets a different id. This is tested.
+- Pools that shrink to one stage keep the PP runner they were configured with. Existing test: `pp_variant_p1_of_an_async_pool_keeps_the_prompt_refusal`.
+
+**Tests added** (`src/simulation/engine/pipe_tests.rs`, `migration_tests.rs`, `driver/build/manifest.rs`):
+- the knob resolves to Q = 2 (sync stays Q = 1), and normalisation and exclusivity hold;
+- idle arrival: formed at once, never delayed;
+- mid-pass arrival: waits for the queued batch;
+- exact-boundary arrival: joins that formation;
+- feedback arrival: the `max_tokens` lookahead is empty and adds no delay, while under `eos` the successor waits behind one wasted decode, and its own lookahead is wasted too;
+- capped last token: nothing is wasted;
+- a budget-limited chunked prefill runs its chunks back to back;
+- running-first budget pressure pushes admission back;
+- a kill before, tied with, and after a retirement: committed exactly once, correct replay context, nothing left in flight;
+- `two_phase` migration under async: both queued batches drain before the freeze, the delta is non-empty and small, and all tokens commit once on the destination;
+- v2 id spellings.
+
+The earlier `86.9 ms ± 1 µs` gate is dropped; it did not hold, as the review found.
+
+**Full suites:** inference-lab, spotlab-core and spotlab: 1223 passed, 0 failed. The spotlab package was rerun after the v2-id fix: 451 passed. **No golden changed**, because the knob defaults off.
+
+## 3. Evidence (round 2)
+
+**Setup.**
+- gpt-oss-120b on H200, compared with NVIDIA perf-hub vLLM records (TTFT p50).
+- `spotlab-run --passes`. `n = max(5C, 40)`. Async runs use `async_stop = "max_tokens"`, matching the bench's fixed output length.
+- Scripts: `exp.py` (one run), `matrix.sh` (all runs), `table.py`, `trace.py` (formation and admission traces), `parity.py` (AISim). All are in `/tmp/claude-1001/-home-agent-workspace-spot-lab/58217ccd-7513-5307-bba4-d16a28d31bc3/scratchpad/async/`.
+
+**Mechanisms, each on its own and in every combination:**
+- **A:** `async_scheduling = true`.
+- **F:** in-request frontend latency, `5 ms + 2.46 µs/token` (from ttft-residuals.md §3): 25.2 ms at 8k, 7.5 ms at 1k.
+  - Each request reaches the engine F after the client sends it: a session's first request at F, a successor F after its predecessor's last token.
+  - F lies inside the client's TTFT clock, so reported TTFT = engine TTFT + F.
+  - Inter-request turnaround (outside the TTFT clock) and initial stagger are **not** included. They are separate quantities.
+- **B:** `max_num_batched_tokens = 16384` instead of 8192. vLLM 0.32's H200 default is 8192; 16384 is the ≥ 160 GiB default. The benchmark's flags are unknown.
+
+### 3.1 Decomposition (TTFT p50 ms, error vs published)
+
+| Point | Pub | none | A | F | B | A+F | A+B | F+B | A+F+B |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| TP4 8k c2 | 141 | 90 (−36%) | 94 (−34%) | 149 (+6%) | 146 (+4%) | 149 (+6%) | 146 (+4%) | 172 (+22%) | 172 (+22%) |
+| TP4 8k c64 | 567 | 261 (−54%) | 348 (−39%) | 433 (−24%) | 452 (−20%) | 521 (−8%) | 602 (+6%) | 605 (+7%) | 757 (+33%) |
+| TP4 1k c2 | 38 | 31 (−19%) | 31 (−19%) | 38 (+1%) | 31 (−19%) | 38 (+1%) | 31 (−19%) | 38 (+1%) | 38 (+1%) |
+| TP4 1k c64 | 290 | 161 (−45%) | 234 (−19%) | 161 (−45%) | 272 (−6%) | 234 (−19%) | 314 (+8%) | 272 (−6%) | 283 (−2%) |
+| TP4 1k c256 | 308 | 163 (−47%) | 244 (−21%) | 163 (−47%) | 281 (−9%) | 244 (−21%) | 421 (+37%) | 281 (−9%) | 421 (+37%) |
+| TP1 8k c32 | 1062 | 681 (−36%) | 908 (−14%) | 907 (−15%) | 1011 (−5%) | 1134 (+7%) | 1234 (+16%) | 1194 (+12%) | 1592 (+50%) |
+| TP1 8k c64 | 1060 | 682 (−36%) | 910 (−14%) | 682 (−36%) | 1189 (+12%) | 910 (−14%) | 1585 (+49%) | 1189 (+12%) | 1585 (+49%) |
+| **max \|err\|** | | 54% | 39% | 47% | **20%** | **21%** | 49% | **22%** | 50% |
+| **points within ±10%** | | 0/7 | 0/7 | 2/7 | 4/7 | 4/7 | 3/7 | 4/7 | 2/7 |
+
+These agree with the residuals review's recomputation (hub `f6690172`, finding 7):
+- TP4 8k c2: B 146, F 149 (published 141).
+- TP1 c32: F 907 and A 908; B alone 1011 (published 1062).
+- c64: F barely moves the median.
+
+**What the table supports:**
+- **No combination fits all seven points within ±10%.** TP1 8k c64 is outside ±10% in every combination; the closest are B and F+B at +12%.
+- **B, A+F and F+B cannot be told apart.**
+  - Each fits 4 of 7 points with a maximum error of 20–22%, but on different subsets:
+    - B: TP4 8k c2, TP4 1k c64/c256, TP1 c32.
+    - A+F: TP4 8k c2/c64, TP4 1k c2, TP1 c32.
+    - F+B: TP4 8k c64, TP4 1k c2/c64/c256.
+  - The published medians give no way to choose between them.
+- **TP4 1k c2 needs F.** A single request at an idle engine is not affected by A or B. The 38 ms published value is matched only by combinations that include F.
+- **The effects do not add.**
+  - TP1 c32: A alone +227, F alone +226, A+F +453.
+  - TP1 c64: F alone **0**, but A+F +228.
+  - TP4 1k c256: A+B is +37% although A alone is −21% and B alone −9%.
+  - The cause is that every mechanism shifts the closed loop's phase (§3.2), so a combination is not the sum of its parts.
+- **TPOT does not discriminate either.** B lowers TPOT by 1–4% and A by 0.3–1%. The TPOT error is dominated by AISim's step prices (ttft-residuals.md gap 2), and the direction relative to published differs by point.
+
+### 3.2 What the formation and admission traces separate
+
+**Fixed-arrival replay.** Each request of the sync closed-loop run is replayed as an independent session, at its engine arrival time rounded to 1 ms. The scheduler then runs sync and async on the **same arrivals**, which removes closed-loop re-arrival.
+
+| Point | Closed sync | Closed async | Δ closed | Replay sync | Replay async | Δ replay |
+|---|---:|---:|---:|---:|---:|---:|
+| TP4 8k c2 | 90 | 94 | +4 | 88 | 91 | +3 |
+| TP4 8k c64 | 261 | 348 | **+87** | 252 | 269 | +17 |
+| TP4 1k c2 | 31 | 31 | 0 | 31 | 31 | 0 |
+| TP4 1k c64 | 161 | 234 | **+73** | 153 | 168 | +15 |
+| TP4 1k c256 | 163 | 244 | **+81** | 157 | 172 | +15 |
+| TP1 8k c32 | 681 | 908 | **+227** | 670 | 696 | +26 |
+| TP1 8k c64 | 682 | 910 | **+228** | 682 | 707 | +25 |
+
+**Passes waited behind.** From `trace.py`: per request, the passes that start computing between its engine arrival and its own first prompt pass.
+
+| Run | Wait p50 | Passes behind p50 (prefill-bearing) | Mean passes behind |
+|---|---:|---:|---:|
+| TP4 8k c64, closed loop, sync | 86.9 ms | 1 (1) | 7.09 |
+| TP4 8k c64, closed loop, async | 173.8 ms | 2 (2) | 7.88 |
+| TP4 8k c64, replay, sync | 78.5 ms | 0 | 6.30 |
+| TP4 8k c64, replay, async | 95.4 ms | 1 | 7.08 |
+| TP1 8k c32, closed loop, sync | 227.2 ms | 1 (1) | 3.88 |
+| TP1 8k c32, closed loop, async | 454.2 ms | 2 (2) | 4.65 |
+| TP1 8k c32, replay, sync | 216.5 ms | 0 | 3.10 |
+| TP1 8k c32, replay, async | 241.7 ms | 1 | 3.88 |
+
+**Reading.**
+- On average, async puts every arrival about 0.8 passes further back, in both the closed loop and the replay.
+- What differs is **the size of the pass it misses.** In the zero-turnaround closed loop, successors re-arrive in phase. The queued batch they miss is a full prefill-bearing pass, so the median gains exactly one heavy step.
+- With the same arrival times but no feedback, the missed pass is usually short. The median gains 15–26 ms.
+- **So the size of A in the closed loop is a property of the harness's phase lock, not of the scheduler alone.** F and B change that phase too, which explains the non-additivity in §3.1.
+- Attributing the published gap requires real-engine timestamps: server-side arrival, formation, and first-token times, or the benchmark's flags. The simulator cannot supply them.
+
+### 3.3 AISim async parity (identical timestamped arrivals)
+
+`parity.py` replays the exact replay arrivals (integer ms, one Mooncake row per request, unique blocks, fixed output length) through `aisim predict --stack engine` with `async_scheduling` false and true. It compares the result with SpotLab's replay of the same arrivals.
+
+| Point | Sync: SpotLab / AISim | Async: SpotLab / AISim | TPOT p50 |
+|---|---|---|---|
+| TP4 8k c2 | 88.16 / 88.17 | 91.09 / 91.10 | equal |
+| TP4 8k c64 | 252.34 / 252.34 | 269.28 / 269.31 | equal |
+| TP4 1k c64 | 153.34 / 153.35 | 167.74 / 167.79 | equal |
+| TP4 1k c256 | 157.01 / 157.01 | 172.41 / 172.45 | equal |
+| TP1 8k c32 | 670.47 / 670.48 | 695.74 / 695.76 | equal |
+
+**Result.**
+- Median TTFT agrees within **0.05 ms** in both modes, and mean TTFT is equal to 0.01 ms.
+- AISim's async rule ("an arrival joins the first pass decided after it") and SpotLab's formation rule therefore give the same schedule on open-loop arrivals.
+- The known closed-loop difference between the two simulators (diagnosis R4) is a difference in closed-loop phase, not in the scheduler.
+- `aisim.launch` (host launch cost) stays off on both sides.
+
+**Proposed regression fixture** (not yet committed as a test): this fixed-arrival parity check, run in both modes at TP4 1k c64.
+
+## 4. Residual and the frontend
+
+- **Frontend latency (F) is a candidate modeled term. It is not implemented here.**
+  - Proposal: an optional per-request in-request delay `f(ISL) = a + b·ISL`. It delays the request's arrival at the engine and is added to client TTFT.
+  - It is kept separate from inter-request turnaround, which changes only re-arrival phase, and from initial stagger.
+  - Whether to add it, and its default (off, or ttft-residuals.md's 5 ms + 2.46 µs/token), is a decision for the owner.
+- **Other residual candidates, none measured:** host launch overhead (AISim `launch`), gpt-oss 8k prefill calibration, and the benchmark's unknown flags (B is one of them).
+- **Out of scope:**
+  - TP4 1k c512: the KV-saturated regime;
+  - NIM / TRT-LLM;
+  - MLPerf v5.1, which ran vLLM 0.10 with async opt-in;
+  - SGLang, which uses `overlap_schedule`.
+
+## 5. Decisions (defaults chosen)
+
+1. **Default stays sync.** `async_scheduling` is opt-in. Existing results, ids and goldens are unchanged. No flip is proposed while §3 cannot attribute the published gap, and P/D async is not modelled.
+2. **Bench and validation harnesses stay sync on both sides**, as they are pinned today. Any async comparison uses identical timestamped arrivals (§3.3). Closed-loop differences are reported separately.
+3. **Closed-loop TTFT p50 is phase-sensitive.** Validation reports should quote it with the decomposition, not as a single number.
+
+## 6. Review findings (hub `79bd5c3b`) and disposition
+
+| # | Finding | Disposition |
 |---|---|---|
-| Order | RUNNING first (`scheduler.py:657-720`), then WAITING into the leftover budget (`:899-`) | Same (`src/scheduler/scheduler.rs` `form_batch_into`) ✓ |
-| `max_num_batched_tokens` default | API server on ≥ 70 GiB non-A100: **8192**, `max_num_seqs` 1024 (`engine/arg_utils.py:2935-2943`). ≥ 160 GiB (B200/B300): 16384 (`:2923-2932`). H200 (141 GB) gets 8192; `performance_mode` defaults to `"balanced"` (`config/vllm.py:433`), so no doubling | The bench uses 8192 / 1024 ✓ |
-| Long-prefill threshold | `long_prefill_token_threshold = 0` (off), `adaptive = False` (`config/scheduler.py:79, 86`). When set, it applies only with more than one eligible request (`scheduler.py:640-655`) | 0, with the same gate ✓ |
-| Partial-prefill limits | `max_num_partial_prefills` no longer exists in 0.32 (not in `config/scheduler.py` or `scheduler.py`) | IL keeps the key only for the threshold default (1 → 0) ✓ |
-| Stream interval / detokenizer | `stream_interval = 1`; first token always sent; detokenization runs in the API-server process | Not modeled; the frontend is zero-time (see §4) |
-| Async scheduling at P = 1 | **On, Q = 2** | **Not modeled.** `spotlab-run` refuses `[engine.scheduler.pipeline]` at P = 1 (`spotlab/src/driver/config.rs:2404`) ✗ |
-
-The IL engine already implements async at P = 1:
-- `src/simulation/engine.rs:298-315` gives `Timeline::Pass` with `queue_depth = 2` for `runner = "async_v2"`;
-- `src/simulation/engine/pipe.rs` documents "`Q = 2` async `P = 1`";
-- the tests `queue_depth_is_two_for_async_v2_at_p1` and `async_v2_at_p1_decodes_the_placeholder_the_next_step` cover it.
-
-Only the driver's validation blocks it. AISim's own replay also defaults vLLM to async with Q = 2 (`third_party/aisim/crates/core/src/engine/config.rs:1354-1359, 1780-1795`). Our bench harness turns it off explicitly (`tools/validation/bench/bench.py:227`, `"async_scheduling": False`).
-
-## 2. Method
-
-- I built a scratch binary with one validation line relaxed (`config.rs:2404`, allowing `runner`/`async_stop` at P = 1). This was uncommitted and has been reverted; the patch is `…/scratchpad/async/experiment.patch`.
-- I re-ran the harness scenarios with `[engine.scheduler.pipeline] runner = "async_v2"` (default `async_stop = "eos"`). Nothing else changed.
-- The script is `…/scratchpad/async/variant.py`, adapted from the diagnosis, with `n = 5C`. Runs and `results.jsonl` are in `…/scratchpad/async/runs/`, where `…` is `/tmp/claude-1001/-home-agent-workspace-spot-lab/58217ccd-7513-5307-bba4-d16a28d31bc3`.
-- The sync baseline reproduces the diagnosis exactly: TP4 8k c16 = 260.6 ms, TP1 8k c32 = 681.3 ms.
-- **Frontend round trip.** Session-form `gap_s` delays each successor's arrival at the engine after its predecessor's last token. That stands in for detokenize → SSE → client → HTTP → tokenize → ZMQ. The same time is then added to the client-side TTFT. Variants:
-  - `gap` = constant 10 ms;
-  - `jit` = U(0, 20) ms per turn and per session start (seed 7), with its 10 ms mean added.
-
-## 3. Predicted vs published (gpt-oss-120b, H200, NVIDIA perf-hub vLLM records, TTFT p50 ms)
-
-Each cell is the client-side TTFT and its error vs published.
-
-| Point | Published | Sync (today) | Async | Sync + 10 ms RTT | Async + 10 ms RTT | Sync + U(0,20) ms | Async + U(0,20) ms |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| TP4 8k/1k c2 | 141 | 90 (-36%) | 132 (-6%) | 134 (-5%) | 137 (-3%) | 99 (-30%) | 103 (-27%) |
-| TP4 8k/1k c16 | 547 | 261 (-52%) | 348 (-36%) | 434 (-21%) | 521 (-5%) | 349 (-36%) | 517 (-5%) |
-| TP4 8k/1k c32 | 560 | 261 (-53%) | 348 (-38%) | – | – | – | – |
-| TP4 8k/1k c64 | 567 | 261 (-54%) | 348 (-39%) | 346 (-39%) | 434 (-23%) | 343 (-39%) | 432 (-24%) |
-| TP4 1k/1k c2 | 38 | 31 (-19%) | 34 (-10%) | – | – | – | – |
-| TP4 1k/1k c16 | 207 | 104 (-50%) | 149 (-28%) | 128 (-38%) | 133 (-36%) | 131 (-37%) | 152 (-27%) |
-| TP4 1k/1k c64 | 290 | 161 (-45%) | 234 (-19%) | – | – | – | – |
-| TP4 1k/1k c128 | 298 | 161 (-46%) | 242 (-19%) | – | – | – | – |
-| TP4 1k/1k c256 | 308 | 163 (-47%) | 244 (-21%) | 163 (-47%) | 244 (-21%) | 172 (-44%) | 253 (-18%) |
-| TP4 1k/1k c512 | 483 | 167 (-65%) | 250 (-48%) | – | – | – | – |
-| TP1 8k/1k c32 | 1062 | 681 (-36%) | 908 (-14%) | 681 (-36%) | 908 (-14%) | 683 (-36%) | 913 (-14%) |
-| TP1 8k/1k c64 | 1060 | 682 (-36%) | 910 (-14%) | – | – | – | – |
-
-**Async adds one step at every point, under every perturbation.** Async minus sync for the same arrival variant:
-- TP4 8k: +87 ms, which is one 8k-prefill step (c16 is +87 / +87 / +168, c64 is +87 / +88 / +89);
-- TP4 1k c256: +81 ms (one mixed step);
-- TP1 8k c32: +227 ms (one 8k step).
-
-These are the "+1 prefill-bearing step" the diagnosis estimated (TP1 8k: estimated +226, simulated +227).
-
-Other metrics:
-- TPOT changes by −0.3…−1.3%; output throughput by less than 0.1%.
-- The simulator has no host overhead to hide, so the TPOT and throughput *gain* vLLM reports is not modeled. That is correct for a compute-only model.
-- Per-request structure (TP4 8k c16): engine wait p50 is 86.9 ms (sync) vs 173.8 ms (async), and prefill is two steps (173.7 ms) in both.
-
-**What reproduces the plateau.** Async plus a small client round trip brings the 8k TP4 points within −5…−24% and TP1 8k within −14%. Async also explains why the published TTFT is *flat* across concurrency: the wait is a fixed number of heavy steps, not queueing. Async alone still leaves −19…−39% at most points.
-
-**Convoy sensitivity (a finding in its own right).**
-- With fixed ISL/OSL and zero-gap turns, the C sessions phase-lock. Every successor then meets the same number of heavy steps, so the p50 is a property of the phase, not of load. For example, TP4 8k c16 sync goes from 261 to 434 ms with a 10 ms round trip, and c2 async is a 50/50 mix of 93 and 175 ms.
-- Real `vllm bench serve` has a non-zero, jittery client round trip, so published p50s sit in some phase too, but not ours. Simulated p50s at these points should be quoted with a ±1-step band.
-
-## 4. What I ruled out, and what remains
-
-- **Ruled out as the main cause:**
-  - **chunked-prefill budget or order.** vLLM schedules running requests first, with an 8192 budget, threshold 0 and no partial-prefill limit. SpotLab matches all four.
-  - **First-token emission delay** (stream interval, a step-late output). The first token always leaves at its step's retirement plus CPU time (§1).
-  - **Admission rule and `n`** (already in the diagnosis).
-- **Residual after async plus a round trip: about 0.7–1.5 heavy steps.** It is about 130 ms at TP4 8k c64, 55–75 ms at TP4 1k c64–c256 and 150 ms at TP1 8k. It is not explained. Candidates, none measured:
-  1. **Host and launch overhead per step.** AISim models it with `engine.launch` (`config.rs:1360-1369`: "a pass's outputs leave once the next pass is launched, and an arrival joins the first pass decided after it"). SpotLab's driver cannot use that mode ("other drivers must leave this unset"). An 8192-token mixed batch carries Python-side input preparation, which async scheduling hides only for decode.
-  2. **gpt-oss prefill calibration at 8k** (diagnosis R3; c2 TP4 8k −36% sync).
-  3. **Frontend tokenization of 8k random prompts** under load. This scales with prompt length; the c2 gaps are about 7 ms at 1k and 51 ms at 8k (sync).
-- **TP4 1k c512 (−48% even with async)** is near KV saturation: published TPOT is 24.2 vs 21.8 ms. It belongs to the KV-capacity regime (diagnosis R1), not this one.
-- **Points this does not apply to:**
-  - NIM points run TRT-LLM, which has its own overlap scheduler and is out of scope here.
-  - MLPerf v5.1 Server ran vLLM 0.10.0, where async was opt-in and not default.
-  - The DSV4 Lambda point runs SGLang, which is covered by the existing `overlap_schedule` knob.
-
-## 5. Empirical evidence
-
-- **vLLM#19970** (async scheduling PR, Woosuk Kwon, Jun 2025) says async scheduling "slightly increases TTFT" because "incoming requests must wait for an additional scheduling step". The PR gives no on/off TTFT table; its one chart was not readable as text.
-- **vLLM forum, "Performance degradation report (0.9.0.1 vs 0.10.0)"**: enabling async restored latency at increasing request rates. The thread is user-reported.
-- I found no public A/B of TTFT with `--async-scheduling` vs `--no-async-scheduling` on gpt-oss or H200.
-- The hub records don't state flags. They were taken in Mar 2026 with vLLM ≥ 0.1x, where async is the default.
-- A clean check would be one real-GPU A/B (`--no-async-scheduling`) at TP4 8k c16. Per the owner's guidance this is not proposed; it stays on the list as optional evidence.
-
-## 6. Design: async scheduling for single-stage (P = 1) engines (for review; not implemented)
-
-### 6.1 Interface
-
-A new IL `SchedulerConfig` field, using vLLM's spelling:
-
-```toml
-[engine.scheduler]
-async_scheduling = true     # default: resolved per engine (below); false = sync V1 (Q = 1)
-```
-
-- **Resolution:** `Option<bool>`; unset means the engine's 0.32 default.
-  - vLLM aggregated, P/D prefill or P/D decode role at P = 1: **true**. That gives `PpRunner::AsyncV2` at P = 1 (`queue_depth = 2`, `QueueMode::AsyncV2 { stop }`), which the engine already implements.
-  - Configured PP (P > 1): unchanged. `[engine.scheduler.pipeline].runner` stays authoritative, with default `sync_v1`, as the owner decided in pp.md A0/A8. An explicit `async_scheduling` must agree with `runner` there, or the config is rejected.
-  - Speculative decoding at P = 1: **false**, with a manifest label, because IL rejects async with spec ("the next draft length is unknown", convergence.md §2). vLLM 0.32 runs EAGLE/MTP async, so this is a known gap. An explicit `true` with spec is rejected.
-  - SGLang `overlap_schedule = true`: the two are mutually exclusive (that is SGLang's analogue). `async_scheduling` resolves to false and an explicit `true` is rejected.
-- **Stop rule:** reuse `async_stop` (`eos` | `max_tokens`) as a top-level `[engine.scheduler] async_stop`, with default `eos` as in pp.md A8.
-  - Trace workloads end by EOS. Bench harnesses that mirror `vllm bench --ignore-eos` set `max_tokens`.
-  - At P > 1, `pipeline.async_stop` stays the knob. One spelling per depth avoids a silent conflict, and setting both is an error.
-- **Manifest:** record `runner` / `queue_depth` / `async_stop` for every role, not only PP ones. Today the label exists only in the PP `timing` block. Suggested label: `"vLLM 0.32 async scheduling, Q = 2 (stock)"` or `"sync, Q = 1 (--no-async-scheduling)"`.
-- **Identity (run.v3):** the resolved value enters the engine identity, the way `handoff_connector` does. Changing the default moves every P = 1 vLLM run id. That is intended: results change.
-- **`--mode ff`:** accept the same field, with the same default and resolution. The consistency harness passes the identical value to AISim (`bench.py:227` `async_scheduling`), so ff and the AISim replay stay comparable. AISim's Q = 2 rule ("an arrival joins the first pass decided after it") is the same rule.
-- **Planner:** pass the knob through from `[timing]`, like `pp_runner`. Spec default unset gives the stock behavior. `check_single_timing_mode` refuses to pool results across async and sync.
-
-### 6.2 Where it goes
-
-- `src/config/scheduler.rs`: the field, `async_stop`, and a `resolved_runner(p, spec, overlap)` helper. `PipelineSettings::runner()` stays the P > 1 source.
-- `src/simulation/engine.rs` `PoolSpec::pipe_config` (`:298-315`): take `asynch` from the resolved runner at P = 1, not from `pipeline.runner()` alone. The `Timeline::Pass` / Q = 2 path is already there. `form_batch_into` already keys on `opts.async_v2`, and `migration.rs:1218` on `is_async_v2()`. Check every `is_async_v2()` and `pipeline.runner()` caller so they read the resolved runner.
-- `spotlab/src/driver/config.rs:2352-2409`: keep rejecting `[scheduler.pipeline]` at P ≤ 1, and validate the new field (the spec / overlap / PP agreement rules). `spotlab/src/ff.rs:170` accepts the field.
-- `spotlab/src/driver/build/mod.rs`: manifest labels for P = 1 roles.
-- `docs/schemas.md` (the scheduler table and the "Stock async V2 is not modeled" sentence at about :940), `arch.md` (engine semantics), and HANDOFF's TTFT label ("sync scheduling, compute-only" becomes "vLLM 0.32 async, compute-only, zero-time frontend").
-- `tools/validation/bench/bench.py`:
-  - drop the forced `async_scheduling: False`, or set both sides to the same value;
-  - write `async_stop = "max_tokens"` (the hub runs use fixed OSL);
-  - optionally add a `frontend_rtt_s` sensitivity (session `gap_s` plus a client-side add), as in §2.
-
-### 6.3 Interactions
-
-- **P/D hand-off:**
-  - Prefill role: the final prefill row samples once, and the hand-off starts at that batch's retirement. Whether the in-flight step N+1 already holds a placeholder decode for a prefill-only request: the existing PP test `async_v2_nixl_prefill_samples_once_and_hands_off_clean` covers the P > 1 version; it needs a P = 1 counterpart. vLLM sets `max_tokens = 1` on the prefill side, so the `scheduler.py:660-678` skip applies.
-  - Decode role: a hand-off landing at a busy decoder joins the first formation after it, so it pays +1 step, the same rule as an arrival.
-  - Both are already exercised for PP prefill roles (`migration_tests.rs:2263-2335`).
-- **Recovery and kill:** a kill drops both in-flight batches and rewinds to the retired frontier (pipe.rs, stepping rule 4). With Q = 2 at most one extra step of work is lost, versus none today. Cancels ride the cleanup step (`migration.rs:1218`). Recovery-time metrics (lost_s, buffer_s) shift by up to one step.
-- **Migration (stop-and-copy, two-phase):** the migration boundary hook runs at every formation, and with Q = 2 a formation happens one step before the previous batch retires. Review should check that a migration freeze waits for both in-flight batches (`pipe_wake`, in-flight skip). The PP path already handles this; at P = 1 it was never exercised with Q = 2.
-- **Replay / determinism:** this is a deterministic change; replay outputs differ but stay reproducible. The `replay` golden must be recaptured.
-- **Tiers (`[engine.memory]`):** the `form_batch_into` promotion collection is gated on `!pipelined` (`scheduler.rs:845-850`). At P = 1 with async, `pipelined` becomes true, so promotions are collected only when tier work is pending. Review must confirm this is equivalent, or keep the always-collect behavior at P = 1.
-- **DP attention:** the lockstep formation is a P = 1 feature. With Q = 2, every rank forms one step ahead. Either reject DP attention with async in the first cut (resolving to false, labeled), or verify the lockstep logic under Q = 2. The proposal is to resolve to false in the first cut.
-
-### 6.4 Tests (targeted; full suites on Colab per AGENTS.md)
-
-1. Config resolution:
-   - default true at P = 1 for vLLM;
-   - false with spec or overlap, and an explicit `true` rejected there;
-   - PP agreement enforced;
-   - the ff field accepted;
-   - the run id moves only when the resolved value changes.
-2. Engine:
-   - a request arriving mid-step at a busy P = 1 engine starts one formation later than under sync (an analytic τ fixture, as in `p1_topology`);
-   - an idle engine admits at once in both modes;
-   - a chunked prefill's chunks run in consecutive steps;
-   - first-token time is the prefill step's retirement.
-3. Closed-loop gate: the TP4 8k c16 bench point gives async − sync = one step (86.9 ms ± 1 µs, AISim pricer) and TPOT within 2%.
-4. P/D at P = 1:
-   - a NIXL prefill samples once and hands off at retirement;
-   - a decoder admission is +1 step when busy.
-5. Kill and recovery: a kill with two batches in flight rewinds both, and the replay completes with the same token counts.
-6. AISim consistency (ff vs AISim replay, both async): within the existing tolerance. With both sides async it should tighten R4's 227 ms gap; that is worth checking, not assumed.
-
-### 6.5 Expected golden changes
-
-- **Change (recapture):**
-  - every P = 1 vLLM golden: `avail_windows`, `drain`, `drain_notice`, `event_conditioned`, `jit_hybrid`, `kv_preemption`, `migrate_all_*`, `overprovision_fallback`, `pd`, `replay`, `sessions`, and the `fixed_topology_regression` fingerprints;
-  - the effects: TTFT up by about one step for arrivals at busy engines; with `eos`, one wasted decode row per request (slightly lower throughput, slightly more KV per request); and recovery losses up to one more step.
-- **Unchanged:**
-  - `spec_decode` (resolves to sync);
-  - `dp_attention` (resolves to sync in the first cut);
-  - configured PP fixtures (they carry an explicit runner).
-- **Ids:** every P = 1 run id moves.
-- **Results on main** (br-stage1, frontier) are sync. Because results under the two modes are not pooled, existing sweeps stay valid as the "sync" variant. Whether to rerun them is the owner's call (§7).
-
-## 7. Decisions to raise (defaults chosen)
-
-1. **Default `async_scheduling` = stock (true) at P = 1**, consistent with "vLLM semantics are the default". PP stays `sync_v1` per pp.md A0. That leaves P = 1 and PP on different defaults; the alternative is to flip PP to `async_v2` at the same time.
-2. **Bench harness:** add a frontend round-trip sensitivity (the 10 ms / U(0, 20) ms bracket) and report closed-loop TTFT p50 with a ±1-step band.
-3. **Residual (§4):** host/launch overhead (AISim `launch`) is the next candidate to test. It needs AISim's driver contract, so it is a separate investigation.
+| 1 | "Exactly one step" overstates the vLLM source | §1 rewritten as poll, formation and retirement rules, with empty lookahead and running-first pressure. Tests cover each rule |
+| 2 | Verify formation, compute start and publication separately; one resolver; replace the ±1 µs gate | `submitted_time`; one resolver (`runner()` / `async_stop()`) used by the pipe, scheduler and cap; event-order tests (§2); gate dropped |
+| 3 | P/D default unjustified (`first_token_with_kv`, NIXL consumer KV reuse) | **Refused:** async on P/D roles is a config error. No P/D modelling claimed |
+| 4 | Causal claim too broad; use `max_tokens`, record batch membership, fixed-arrival replay | Rerun with `max_tokens` and `--passes` (membership and formation time); fixed-arrival replay (§3.2); claims narrowed |
+| 5 | Convoy shown; 10 ms uncalibrated; separate stagger, turnaround and in-request latency | Only in-request latency is used (F, from a measured tokenizer cost), reported as one mechanism among three. No ±1-step band; no attribution |
+| 6 | Backend-aware contract; label requested and effective mode; reject unsupported combinations; keep the PP runner on shrink | Explicit refusals (§2). Manifest label with `requested` = effective. PP shrink keeps its runner (existing test). Planner provenance: not wired; the knob is a run-config option only |
+| 7 | Recovery assertions | Kill before, tied with and after a retirement; `two_phase` migration; existing freeze test kept. **Not done:** cancellation under KV pressure, endpoint loss, and the policy view's scheduled-frontier `context_tokens`. Tiers are refused instead |
+| 8 | Preserve the parity baseline; prevent id collisions | Default off, so sync fixtures and goldens are untouched (1223 tests pass). Normal form in v2 and v3 ids. AISim async parity on timestamped arrivals (§3.3). Ledgers: async runs carry distinct ids and a manifest label; `pp_exp.check_single_timing_mode` is not extended because no sweep uses async |

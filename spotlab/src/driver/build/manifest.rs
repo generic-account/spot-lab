@@ -303,4 +303,22 @@ draft_checkpoint = "x"
         assert_eq!(d5.1, plain.1);
         assert_ne!(d5.2, plain.2);
     }
+
+    /// ttft-async-scheduling.md §6: v2 ids see the async knobs in normal form: an explicit
+    /// `async_scheduling = false` hashes like an absent key, `true` like `true` with
+    /// `async_stop = "eos"`; `max_tokens` is a different run.
+    #[test]
+    fn async_scheduling_spellings_share_v2_ids() {
+        use crate::driver::config::without_zero_detect;
+        let ids = |sched: &str| {
+            let text = format!("[engine]\nmodel = \"m\"\n[engine.scheduler]\nmax_num_seqs = 8\n{sched}{CAND}");
+            let raw: toml::Value = toml::from_str(&text).unwrap();
+            super::legacy_ids(&without_zero_detect(raw))
+        };
+        assert_eq!(ids("async_scheduling = false\n"), ids(""));
+        let on = ids("async_scheduling = true\n");
+        assert_ne!(on.0, ids("").0);
+        assert_eq!(on, ids("async_scheduling = true\nasync_stop = \"eos\"\n"));
+        assert_ne!(on.0, ids("async_scheduling = true\nasync_stop = \"max_tokens\"\n").0);
+    }
 }

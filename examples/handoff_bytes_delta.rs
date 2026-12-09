@@ -38,6 +38,8 @@ fn scheduler(block_size: u32, model: &ModelSpec, hb: HandoffBytes) -> SchedulerC
         balance_set: None,
         admission: Default::default(),
         pipeline: Default::default(),
+        async_scheduling: None,
+        async_stop: None,
         enable_prefix_caching: true,
         handoff_bytes: hb,
     }

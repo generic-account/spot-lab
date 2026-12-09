@@ -40,6 +40,8 @@ fn run_for_batch(num_concurrent: usize, share_prefix: bool) -> Vec<f64> {
         balance_set: None,
         admission: Default::default(),
         pipeline: Default::default(),
+        async_scheduling: None,
+        async_stop: None,
         handoff_bytes: Default::default(),
         enable_prefix_caching: true,
     };

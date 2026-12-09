@@ -82,6 +82,7 @@ impl<'a> ResolvedRun<'a> {
 
 /// arch §8.9: `[policy] detect_s = 0` is the default, so run.v2 ids hash the raw TOML without
 /// it (and without a `[policy]` table it leaves empty): an explicit zero leaves every id unchanged.
+/// The same pass puts the scheduler's async knobs in normal form (below).
 pub(in crate::driver) fn without_zero_detect(mut raw: Value) -> Value {
     let zero = raw
         .get("policy")
@@ -95,6 +96,35 @@ pub(in crate::driver) fn without_zero_detect(mut raw: Value) -> Value {
                 if let Value::Table(t) = &mut raw {
                     t.remove("policy");
                 }
+            }
+        }
+    }
+    // ttft-async-scheduling.md §6: the scheduler's async knobs in normal form, as
+    // `SchedulerConfig::normalize_async` (v3 identity hashes the parsed struct): an explicit
+    // `async_scheduling = false` is the default (unset), and `async_scheduling = true` carries
+    // its resolved stop rule, so equal behaviour has one v2 id.
+    if let Some(Value::Table(engine)) = raw.get_mut("engine") {
+        let mut tables: Vec<&mut toml::map::Map<String, Value>> = Vec::new();
+        for (key, value) in engine.iter_mut() {
+            match (key.as_str(), value) {
+                ("scheduler", Value::Table(s)) => tables.push(s),
+                ("prefill" | "decode", Value::Table(role)) => {
+                    if let Some(Value::Table(s)) = role.get_mut("scheduler") {
+                        tables.push(s);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for s in tables {
+            match s.get("async_scheduling") {
+                Some(Value::Boolean(false)) => {
+                    s.remove("async_scheduling");
+                }
+                Some(Value::Boolean(true)) if !s.contains_key("async_stop") => {
+                    s.insert("async_stop".into(), Value::String("eos".into()));
+                }
+                _ => {}
             }
         }
     }

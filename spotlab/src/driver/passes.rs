@@ -150,7 +150,9 @@ impl PassSink {
         p.pool.push(it.pool.min(usize::from(u8::MAX)) as u8);
         p.worker.push(it.worker_id.0);
         p.replica_id.push(replica_id);
-        p.start.push(it.start_time);
+        // `start_s` is the submission (schemas §6.7.9); under single-stage async scheduling a
+        // pass is submitted while the previous one computes, so it precedes compute_start_s.
+        p.start.push(it.submitted_time);
         p.end.push(it.end_time);
         p.entries.push(sat16((it.progress.len() + it.dropped.len()) as u64));
         let rows: u64 = it.progress.iter().chain(it.dropped.iter().map(|d| &d.0)).map(|e| u64::from(e.num_tokens)).sum();
@@ -267,6 +269,7 @@ mod tests {
             worker: 0,
             worker_id: WorkerId(3),
             start_time: 1.0,
+            submitted_time: 1.0,
             end_time: 1.2,
             iteration_time: 0.2,
             batch_size: 0,

@@ -682,7 +682,7 @@ impl Scheduler {
     /// Whether this scheduler runs the async V2 runner (config
     /// `pipeline.runner = "async_v2"`, any P).
     pub(crate) fn is_async_v2(&self) -> bool {
-        self.config.pipeline.runner() == PpRunner::AsyncV2
+        self.config.runner() == PpRunner::AsyncV2
     }
 
     /// Give `r` a fresh attempt identity on this scheduler (a new `ReqKey`,
@@ -1732,7 +1732,7 @@ impl Scheduler {
             .config
             .max_model_len
             .map_or(u64::MAX, |m| u64::from(m.saturating_sub(r.num_prompt_tokens)));
-        let cap = match self.config.pipeline.async_stop() {
+        let cap = match self.config.async_stop() {
             AsyncStop::MaxTokens => room.min(u64::from(r.max_output_tokens)),
             AsyncStop::Eos => room,
         };

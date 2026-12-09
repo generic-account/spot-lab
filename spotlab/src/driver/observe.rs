@@ -1096,6 +1096,7 @@ mod tests {
             worker: 0,
             worker_id: WorkerId(worker),
             start_time: 1.0,
+            submitted_time: 1.0,
             end_time: 2.0,
             iteration_time: 1.0,
             batch_size: 1,
