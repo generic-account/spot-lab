@@ -346,7 +346,8 @@ def load_frames(ctx):
         selected = ctx.ok.loc[ctx.ok["source"].map(lambda p: resolve_runs_dir(Path(p)).resolve()).eq(root)]
         if selected.empty:
             continue
-        table = O.runs_table(root, jsonl_plan_dir(source.get("plan_dir")))
+        plan = jsonl_plan_dir(source.get("plan_dir"))  # never a plan.jsonl-less dir
+        table = O.runs_table(root, plan)
         if table.empty:
             continue
         planner = set(selected["planner_key"].dropna())
