@@ -389,35 +389,49 @@ def _coverage_file(path, gpus):
 
 @pytest.mark.parametrize("timing", ["", 'kv_sizing = "vllm_0.32"\n'])
 def test_plan_round_trip_candidates_and_run_tomls(tmp_path, timing):
-    """P.plan() from a coverage file: candidates.parquet carries the published kv_* columns only
-    under a profile, and every run TOML's per-role kv_blocks match the candidate rows."""
+    """P.plan() from a coverage file, prefill on H200 (profile applies) or L40S (no device
+    total: fallback) and decode on H100. candidates.parquet carries the published kv_* columns
+    only under a profile, mixed supported and fallback rows; every run TOML's kv_blocks match
+    its candidate's rows."""
+    import json
     import tomllib
 
     import pandas as pd
 
     from tools.planner import plan as P
-    from tools.tests.test_planner import _opts
+    from tools.tests.test_planner import _opts, _pd_spec
 
-    cov = _coverage_file(tmp_path / "coverage.json", ["h200_sxm", "h100_sxm"])
+    l40s = next(t.name for t in PROVIDER.values() if t.gpu == "l40s" and t.gpus == 1)
+    cov = _coverage_file(tmp_path / "coverage.json", ["h200_sxm", "h100_sxm", "l40s"])
+    spec = _pd_spec(tmp_path, it=f'"{H200}", "{l40s}"')
+    spec.write_text(spec.read_text().replace("[timing]\n", "[timing]\n" + timing, 1))
     out = tmp_path / "plan"
-    s = P.plan(_pd_plan_spec(tmp_path, timing), replace(_opts(out), coverage=[cov]))
-    assert s["n_feasible"] == 1 and s["n_runs"] > 0
+    s = P.plan(spec, replace(_opts(out), coverage=[cov]))
+    assert s["n_feasible"] == 2 and s["n_runs"] > 0
     cands = pd.read_parquet(out / "candidates.parquet")
-    feas = cands[cands["feasible"]]
-    blocks = {}
-    for role in ("prefill", "decode"):
-        cols = [c for c in cands.columns if c.startswith(f"{role}_kv_sizing")]
-        if timing:
-            assert feas[f"{role}_kv_sizing"].tolist() == ["vllm_0.32"]
-            assert feas[f"{role}_fit_source"].tolist() == ["coverage+vllm_0.32"]
-        else:
-            assert not cols and feas[f"{role}_fit_source"].tolist() == ["coverage"]
-        blocks[role] = int(feas[f"{role}_kv_blocks"].iloc[0])
-    tomls = sorted((out / "runs").glob("*.toml"))
-    assert tomls
-    for t in tomls:
-        eng = tomllib.loads(t.read_text())["engine"]
-        if timing:
-            assert {r: eng[r]["kv_blocks"] for r in blocks} == blocks and blocks["prefill"] > blocks["decode"]
-        else:
-            assert "prefill" not in eng and eng["kv_blocks"] == blocks["prefill"] == blocks["decode"] == 1_900_000 // 16
+    feas = cands[cands["feasible"]].set_index("prefill_gpu")
+    assert sorted(feas.index) == ["h200_sxm", "l40s"]
+    aisim = 1_900_000 // 16
+    if timing:
+        assert feas.loc["h200_sxm", "prefill_fit_source"] == "coverage+vllm_0.32"
+        assert feas.loc["h200_sxm", "prefill_kv_sizing"] == "vllm_0.32"
+        assert feas.loc["l40s", "prefill_fit_source"] == "coverage"
+        assert feas.loc["l40s", "prefill_kv_sizing_fallback"] == "no_device_total:l40s"
+        assert feas.loc["l40s", "prefill_kv_blocks"] == aisim
+        assert set(feas["decode_kv_sizing"]) == {"vllm_0.32"} and (feas["decode_kv_blocks"] < aisim).all()
+        assert feas.loc["h200_sxm", "prefill_kv_blocks"] != aisim
+    else:
+        assert not [c for c in cands.columns if "kv_sizing" in c]
+        assert set(feas["prefill_fit_source"]) == set(feas["decode_fit_source"]) == {"coverage"}
+        assert set(feas["prefill_kv_blocks"]) == set(feas["decode_kv_blocks"]) == {aisim}
+    want = {r["candidate_key"]: {role: int(r[f"{role}_kv_blocks"]) for role in ("prefill", "decode")}
+            for _, r in feas.iterrows()}
+    lines = [json.loads(l) for l in (out / "plan.jsonl").read_text().splitlines()]
+    assert {l["meta"]["candidate_key"] for l in lines} == set(want)
+    for l in lines:
+        eng = tomllib.loads((out / l["toml"]).read_text())["engine"]
+        blocks = want[l["meta"]["candidate_key"]]
+        got = ({r: eng[r]["kv_blocks"] for r in blocks} if "prefill" in eng
+               else {r: eng["kv_blocks"] for r in blocks})
+        assert got == blocks
+        assert ("prefill" in eng) == (blocks["prefill"] != blocks["decode"])
