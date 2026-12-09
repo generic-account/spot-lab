@@ -1010,6 +1010,23 @@ fn cli_ff_mode_rejects_pipeline_parallelism() {
         assert!(!output.status.success(), "{err}");
         assert!(err.contains("--mode ff does not run pipeline parallelism"), "{err}");
     }
+    // The async knobs' field checks run on the config as written, before any input loads.
+    for (extra, want) in [
+        ("async_stop = \"eos\"\n", "needs async_scheduling"),
+        ("async_scheduling = false\nasync_stop = \"eos\"\n", "needs async_scheduling"),
+        ("async_scheduling = true\noverlap_schedule = true\n", "overlap_schedule"),
+    ] {
+        let cfg = dir.join("ff.toml");
+        std::fs::write(&cfg, format!("{base}{extra}")).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_spotlab-run"))
+            .args(["--mode", "ff"])
+            .arg(&cfg)
+            .arg(dir.join("out"))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && err.contains(want), "{extra}: {err}");
+    }
 }
 
 /// SPOTLAB: PP package 4. `pp2_config` as P/D: the PP2 role becomes the prefill role and a PP1
@@ -1137,6 +1154,122 @@ fn cli_pp2_spotserve_zero_lead_kill() {
     assert_eq!(ss["planned_replicas"], 2, "{ss:#}");
     assert!(ss["reconfigurations"].as_u64().unwrap() >= 1, "{ss:#}");
     assert_eq!(ss["aborted"], 0, "{ss:#}");
+    if std::env::var_os("SPOTLAB_KEEP").is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `[engine.scheduler] async_scheduling` refusals (ttft-async-scheduling.md §2): every
+/// unsupported combination is a config error, never a silent sync run; field conflicts are
+/// checked on the config as written (an explicit `false` beside `[scheduler.pipeline]` too).
+#[test]
+fn cli_config_refuses_unsupported_async_scheduling() {
+    use spotlab::driver::config::RunConfig;
+    let dir = tmp("async-refusals");
+    let base = std::fs::read_to_string(config(&dir, "drain")).unwrap();
+    let sched = |extra: &str| base.replace("[engine.scheduler]\n", &format!("[engine.scheduler]\n{extra}"));
+    let on = "async_scheduling = true\n";
+    RunConfig::from_toml_str(&sched(on)).unwrap();
+    RunConfig::from_toml_str(&sched("async_scheduling = false\n")).unwrap();
+    let pd = sched(on).replace(
+        "[candidate.aggregated]\ninstance_type = \"p5.48xlarge\"\ntp = 4\nreplicas = 4\n",
+        "[candidate.prefill]\ninstance_type = \"p5.48xlarge\"\ntp = 4\nreplicas = 2\nspot_fraction = 0.5\n\
+         [candidate.decode]\ninstance_type = \"p5.48xlarge\"\ntp = 4\nreplicas = 2\n",
+    );
+    assert_ne!(pd, sched(on));
+    let pp2 = std::fs::read_to_string(pp2_config(&dir, "failure_free")).unwrap();
+    let cases: Vec<(&str, String, &str)> = vec![
+        ("P/D", pd, "P/D roles"),
+        ("PP", pp2.replace("[engine.scheduler]\n", &format!("[engine.scheduler]\n{on}")), "async_scheduling"),
+        ("DP-attention", sched(on).replace("tp = 4\n", "tp = 4\ndp_attention = true\n"), "DP-attention"),
+        (
+            "speculation",
+            sched(on) + "\n[roles.aggregated.spec]\nmethod = \"ngram\"\nnextn = 2\nacceptance = [0.6]\n",
+            "speculative decoding",
+        ),
+        ("KV tiers", sched(on) + "\n[engine.memory]\ntiers = [\"host_dram\"]\n", "KV memory tiers"),
+        ("overlap", sched(&format!("{on}overlap_schedule = true\n")), "overlap_schedule"),
+        ("stop without async", sched("async_stop = \"max_tokens\"\n"), "needs async_scheduling"),
+        ("stop with false", sched("async_scheduling = false\nasync_stop = \"eos\"\n"), "needs async_scheduling"),
+        (
+            "false + pipeline runner",
+            sched("async_scheduling = false\n") + "\n[engine.scheduler.pipeline]\nrunner = \"sync_v1\"\n",
+            "exclusive",
+        ),
+        (
+            "true + pipeline async_stop",
+            sched(on) + "\n[engine.scheduler.pipeline]\nasync_stop = \"max_tokens\"\n",
+            "exclusive",
+        ),
+    ];
+    for (what, text, want) in cases {
+        let err = RunConfig::from_toml_str(&text).map(|_| ()).unwrap_err();
+        assert!(err.contains(want), "{what}: {err}");
+    }
+}
+
+/// `async_scheduling = true` end to end: the manifest's engine entry carries `scheduling`
+/// (sync and explicit-`false` manifests do not, and share the run id), and `--passes` records
+/// the forming `step` with each pass submitted no later than its compute start (schemas §6.7.9).
+#[test]
+fn cli_async_scheduling_labels_the_manifest_and_records_pass_steps() {
+    use arrow_array::{Array, Float64Array, UInt64Array};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let dir = tmp("async-run");
+    let cfg = config(&dir, "drain");
+    let base = std::fs::read_to_string(&cfg).unwrap();
+    let read = |p: &Path| {
+        let r = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(p).unwrap()).unwrap().build().unwrap();
+        r.map(|b| b.unwrap()).collect::<Vec<_>>()
+    };
+    let mut manifests = Vec::new();
+    for (name, extra) in [("sync", ""), ("false", "async_scheduling = false\n"), ("async", "async_scheduling = true\n")] {
+        let c = dir.join(format!("{name}.toml"));
+        std::fs::write(&c, base.replace("[engine.scheduler]\n", &format!("[engine.scheduler]\n{extra}"))).unwrap();
+        let out = dir.join(name);
+        let st = Command::new(env!("CARGO_BIN_EXE_spotlab-run")).arg("--passes").arg(&c).arg(&out).status().unwrap();
+        assert!(st.success(), "{name}");
+        let m = json(&out.join("manifest.json"));
+        let mut steps = (0usize, 0usize);
+        let mut early = 0usize;
+        let stages = read(&out.join("pass_stages.parquet"));
+        let compute: Vec<f64> = stages
+            .iter()
+            .flat_map(|b| {
+                let c = b.column_by_name("compute_start_s").unwrap().as_any().downcast_ref::<Float64Array>().unwrap();
+                c.values().to_vec()
+            })
+            .collect();
+        let mut k = 0;
+        for b in read(&out.join("passes.parquet")) {
+            let step = b.column_by_name("step").unwrap().as_any().downcast_ref::<UInt64Array>().unwrap();
+            let start = b.column_by_name("start_s").unwrap().as_any().downcast_ref::<Float64Array>().unwrap();
+            steps.0 += step.len() - step.null_count();
+            steps.1 += step.len();
+            for s in start.values() {
+                assert!(*s <= compute[k] + 1e-12, "{name}: pass {k} submitted after its compute start");
+                early += usize::from(*s < compute[k]);
+                k += 1;
+            }
+        }
+        assert_eq!(k, compute.len(), "{name}: one P = 1 stage row per pass");
+        if name == "async" {
+            let s = &m["components"]["engine"][0]["scheduling"];
+            assert_eq!((s["mode"].as_str(), s["queue_depth"].as_u64(), s["async_stop"].as_str()), (Some("async"), Some(2), Some("eos")), "{m}");
+            assert_eq!(steps.0, steps.1, "every async pass records its step");
+            assert!(early > 0, "async passes are formed while the previous one computes");
+        } else {
+            assert!(m["components"]["engine"][0].get("scheduling").is_none(), "{name}: {m}");
+            assert_eq!((steps.0, early), (0, 0), "{name}: sync passes have no step and start at submission");
+        }
+        manifests.push(m);
+    }
+    for key in ["run_id", "candidate_id", "env_id"] {
+        assert_eq!(manifests[0][key], manifests[1][key], "{key}: explicit false is the default");
+        assert_ne!(manifests[0][key], serde_json::Value::Null);
+    }
+    assert_ne!(manifests[0]["run_id"], manifests[2]["run_id"]);
+    assert_eq!(manifests[0]["components"], manifests[1]["components"]);
     if std::env::var_os("SPOTLAB_KEEP").is_none() {
         let _ = std::fs::remove_dir_all(&dir);
     }

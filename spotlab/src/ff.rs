@@ -48,7 +48,7 @@ use serde_json::json;
 use spotlab_core::workload::sources::{RequestComposition, RequestSource, Window};
 use spotlab_core::EventStream;
 
-use crate::driver::build::{load_model, open_request_file, size_scheduler, IL_PATCHES};
+use crate::driver::build::{load_model, open_request_file, scheduling_manifest, size_scheduler, IL_PATCHES};
 use crate::driver::config::resolve;
 use crate::pricer::{dispatch_name, AisimPricer};
 use crate::stats::summarize;
@@ -158,6 +158,18 @@ struct Done {
     admissions: u32,
 }
 
+/// The manifest's `scheduler` text: the config's `Debug` form as it was before the async knobs
+/// existed (a sync engine's text is unchanged); an opted-in engine keeps them and also gets the
+/// structured `scheduling` entry.
+fn sync_debug(s: &SchedulerConfig) -> String {
+    let text = format!("{s:?}");
+    if s.async_scheduling.is_some() {
+        return text;
+    }
+    debug_assert!(s.async_stop.is_none(), "validated: a stop rule needs async_scheduling");
+    text.replacen(", async_scheduling: None, async_stop: None }", " }", 1)
+}
+
 /// Runs one `ff.toml` config into `out` (see the module docs).
 pub fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     let wall = Instant::now();
@@ -172,6 +184,9 @@ pub fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
                     [scheduler.pipeline]); use a run config"
             .into());
     }
+    // ttft-async-scheduling.md §2: the async knobs' field checks, on the config as written
+    // (before `normalize_async` below drops an explicit `false`).
+    cfg.scheduler.validate_async()?;
     // Paths are relative to the current directory.
     let base = std::env::current_dir().map_err(|e| e.to_string())?;
 
@@ -197,7 +212,11 @@ pub fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
     });
     let load_s = t_load.elapsed().as_secs_f64();
 
-    let sched = size_scheduler(cfg.scheduler, &model, cfg.kv_blocks);
+    // ttft-async-scheduling.md §6: `[scheduler] async_scheduling` (opt-in, P = 1) is read
+    // as in a run config; IL refuses it with DP-attention, KV tiers and speculation.
+    let mut scheduler = cfg.scheduler.clone();
+    scheduler.normalize_async();
+    let sched = size_scheduler(scheduler, &model, cfg.kv_blocks);
     let b_kv = sched.block_size;
 
     let mut cluster: ClusterSpec = toml::from_str(&format!("hardware = {:?}", cfg.hardware))
@@ -461,7 +480,7 @@ pub fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
         serde_json::to_string_pretty(&summary).unwrap() + "\n",
     )
     .map_err(|e| e.to_string())?;
-    let manifest = json!({
+    let mut manifest = json!({
         "schema": "spotlab.ff_manifest.v1",
         "il_patches": IL_PATCHES,
         "config": cfg_path.display().to_string(),
@@ -469,10 +488,13 @@ pub fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
         "workload_source_version": meta.source_version,
         "t_end_s": cfg.t_end_s, "model": model.name, "hardware": cfg.hardware,
         "tp": cfg.tp, "dp_attention": cfg.dp_attention, "replicas": cfg.replicas, "router": format!("{router:?}"),
-        "scheduler": format!("{sched:?}"),
+        "scheduler": sync_debug(&sched),
         "spec": cfg.spec, "systems": cfg.systems,
         "composition": "replay", "copy_index": 0,
     });
+    if let Some(scheduling) = scheduling_manifest(&sched) {
+        manifest["scheduling"] = scheduling;
+    }
     std::fs::write(
         out.join("manifest.json"),
         serde_json::to_string_pretty(&manifest).unwrap() + "\n",
@@ -488,4 +510,27 @@ pub fn run(cfg_path: &Path, out: &Path) -> Result<(), String> {
         wall_s
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sync engine's manifest `scheduler` text is the pre-async `Debug` form (no async
+    /// fields); an opted-in one keeps them, and `normalize_async` makes `false` sync.
+    #[test]
+    fn sync_scheduler_text_has_no_async_fields() {
+        let mut s: SchedulerConfig =
+            toml::from_str("max_num_batched_tokens = 8192\nmax_num_seqs = 64\npolicy = \"fcfs\"\nenable_chunked_prefill = true\nblock_size = 64\nasync_scheduling = false\n").unwrap();
+        s.normalize_async();
+        let text = sync_debug(&s);
+        assert!(!text.contains("async_scheduling") && !text.contains("}, async_stop"), "{text}");
+        assert!(text.starts_with("SchedulerConfig {") && text.ends_with("} }"), "{text}");
+        assert_eq!(text, format!("{s:?}").replace(", async_scheduling: None, async_stop: None }", " }"));
+        assert!(scheduling_manifest(&s).is_none());
+        s.async_scheduling = Some(true);
+        s.normalize_async();
+        assert!(sync_debug(&s).contains("async_scheduling: Some(true), async_stop: Some(Eos) }"));
+        assert_eq!(scheduling_manifest(&s).unwrap()["async_stop"], "eos");
+    }
 }

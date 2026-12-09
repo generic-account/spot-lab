@@ -415,12 +415,12 @@ PASSES = [
     Col("pool", "u8", False, "-", "IL pool of the pass"),
     Col("worker", "u32", False, "-", "IL global worker id (leader) that ran the pass"),
     Col("replica_id", "u64", False, "-", "logical replica of that worker (joins replica_events)"),
-    Col("start_s", "f64", False, "s (abs)", "pass start: its submission"),
+    Col("start_s", "f64", False, "s (abs)", "pass start: its submission (under `async_scheduling`, while the previous pass computes: before its `pass_stages` compute start)"),
     Col("end_s", "f64", False, "s (abs)", "pass end: its retirement (passes lost in flight with their worker are absent)"),
     Col("entries", "u16", False, "requests", "pass_entries rows of the pass (saturates)"),
     Col("rows", "u32", False, "tokens", "positions computed: sum of the entries' num_tokens (saturates)"),
     Col("seq", "u64", False, "-", "batch submission sequence on the worker"),
-    Col("step", "u64", True, "-", "async runner: the scheduler step that formed the pass (zero-row steps form no pass: gaps); null under the sync runner"),
+    Col("step", "u64", True, "-", "async runner (`async_v2` or `async_scheduling`): the scheduler step that formed the pass (zero-row steps form no pass: gaps); null under the sync runner"),
 ]
 
 # passes.v1 (outputs.v1 / v2 directories).

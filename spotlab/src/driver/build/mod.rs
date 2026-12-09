@@ -258,6 +258,10 @@ fn build_driver_with(
         if let Some(memory) = re.memory_metadata()? {
             engine_info["memory"] = memory;
         }
+        // ttft-async-scheduling.md §6: the single-stage scheduling mode, only when opted in.
+        if let Some(scheduling) = scheduling_manifest(&re.scheduler) {
+            engine_info["scheduling"] = scheduling;
+        }
         engines.push(engine_info);
         let mut cluster = ClusterSpec {
             hardware,

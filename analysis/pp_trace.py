@@ -195,9 +195,29 @@ def _runners(node) -> List[str]:
     return []
 
 
+def _async_scheduling(node) -> bool:
+    """Whether any scheduler table in a run config sets ``async_scheduling = true``
+    (single-stage async scheduling, docs/design/ttft-async-scheduling.md)."""
+    if isinstance(node, dict):
+        return node.get("async_scheduling") is True or any(_async_scheduling(v) for v in node.values())
+    if isinstance(node, list):
+        return any(_async_scheduling(v) for v in node)
+    return False
+
+
+def _manifest_async(run_dir: Path) -> bool:
+    """Whether the run's manifest labels an engine ``scheduling.mode = "async"``."""
+    path = run_dir / "manifest.json"
+    if not path.exists():
+        return False
+    engines = (json.loads(path.read_text()).get("components") or {}).get("engine") or []
+    return any(((e or {}).get("scheduling") or {}).get("mode") == "async" for e in engines)
+
+
 def _check_replayable(run_dir: Path, cfg: dict) -> None:
-    """The replay covers aggregated, sync V1 runs only: refuse P/D (disaggregated) runs and any
-    async runner, global or role-scoped, before reading a pass."""
+    """The replay covers aggregated, sync V1 runs only: refuse P/D (disaggregated) runs, any
+    async PP runner (global or role-scoped) and single-stage async scheduling (config or
+    manifest), before reading a pass."""
     roles = None
     if (run_dir / "outputs.json").exists():
         roles = json.loads((run_dir / "outputs.json").read_text()).get("roles")
@@ -210,6 +230,9 @@ def _check_replayable(run_dir: Path, cfg: dict) -> None:
     if asyn:
         raise ValueError(f"{run_dir}: async PP runner ({', '.join(asyn)}): the pass replay models the sync V1 "
                          "Q = P loop only; it does not check async_v2 runs")
+    if _async_scheduling(cfg) or _manifest_async(run_dir):
+        raise ValueError(f"{run_dir}: async scheduling (async_scheduling = true, Q = 2): the pass replay models "
+                         "the sync V1 Q = P loop only; it does not check async runs")
 
 
 def _stage_lists(st: pd.DataFrame, passes: pd.DataFrame, P: int, run_dir) -> pd.DataFrame:

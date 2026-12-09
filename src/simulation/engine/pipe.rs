@@ -425,6 +425,9 @@ struct Batch {
     wire_bytes: u64,
     /// `Pass`: when the replica starts executing it (`max(submitted, busy_until)`).
     start: f64,
+    /// When the engine loop formed and submitted it (`Pass` at `Q = 2`: up to one batch
+    /// before its compute starts; else its start).
+    submitted: f64,
     at: At,
     /// A hop intent for this batch is queued.
     hop_queued: bool,
@@ -1061,6 +1064,7 @@ impl Engine {
             tau: t,
             wire_bytes,
             start,
+            submitted: now,
             at: At::Queued,
             hop_queued: false,
             bandwidth_util: bw,
@@ -1625,7 +1629,7 @@ impl Engine {
         }
         self.pass_stats.passes_retired += 1;
         let worker_id = self.topology.pools[pool].worker(leader).id();
-        let Batch { mut entries, taus, tau, compute_log, hop_log, seq, step, wire_bytes, start, bandwidth_util, flops_util, .. } = b;
+        let Batch { mut entries, taus, tau, compute_log, hop_log, seq, step, wire_bytes, start, submitted, bandwidth_util, flops_util, .. } = b;
         let stages = if is_stages || self.record_pass_stages {
             let (taus, compute) = if is_stages { (taus, compute_log) } else { (vec![tau], vec![(start, now)]) };
             Some(Box::new(PassStageTimes {
@@ -1649,6 +1653,7 @@ impl Engine {
             worker: leader,
             worker_id,
             start_time: start,
+            submitted_time: submitted,
             end_time: now,
             iteration_time: now - start,
             batch_size,
@@ -1770,6 +1775,7 @@ impl Engine {
         } else {
             head.start
         };
+        let submitted = if is_stages { start } else { head.submitted.min(start) };
         let cut = |log: &[(f64, f64)]| -> Vec<(f64, f64)> {
             log.iter()
                 .filter(|c| c.0 <= now)
@@ -1819,6 +1825,7 @@ impl Engine {
             worker: leader,
             worker_id,
             start_time: start,
+            submitted_time: submitted,
             end_time: now,
             iteration_time: dt,
             batch_size,
