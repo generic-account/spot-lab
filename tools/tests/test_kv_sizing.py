@@ -370,3 +370,54 @@ def test_planner_pp_keeps_its_stage_layout(tmp_path):
     r = check_shape(PPT.pp_rc(pp=16), ctx)
     assert r.ok, r.reasons
     assert r.derived["fit_source"] == "pp_stage_layout" and r.derived["kv_sizing_fallback"] == "pp_stage_layout"
+
+
+def _coverage_file(path, gpus):
+    from tools.coverage.records import SCHEMA
+
+    entries = [{"label": "llama3.1-8b", "usable": True, "worker_types": ["aggregated", "prefill", "decode"],
+                "mixed_ops_supported": True, "model_max_context": 131072, "spec_path": None,
+                "key": {"gpu": g, "backend": "vllm", "backend_version": "0.32.0", "precision": "checkpoint",
+                        "tp": 1, "ep": 1, "pp": 1, "kv_block_size": 16},
+                "memory": {"fits": True, "gpu_capacity_gib": 141.0, "weights_gib_per_rank": None,
+                           "kv_tokens_per_replica": 1_900_000},
+                "provenance_by_context": [{"phase": ph, "context": [1, 131072], "silicon_frac": 1.0}
+                                          for ph in ("prefill", "decode")]} for g in gpus]
+    path.write_text(__import__("json").dumps({"schema": SCHEMA, "entries": entries}))
+    return path
+
+
+@pytest.mark.parametrize("timing", ["", 'kv_sizing = "vllm_0.32"\n'])
+def test_plan_round_trip_candidates_and_run_tomls(tmp_path, timing):
+    """P.plan() from a coverage file: candidates.parquet carries the published kv_* columns only
+    under a profile, and every run TOML's per-role kv_blocks match the candidate rows."""
+    import tomllib
+
+    import pandas as pd
+
+    from tools.planner import plan as P
+    from tools.tests.test_planner import _opts
+
+    cov = _coverage_file(tmp_path / "coverage.json", ["h200_sxm", "h100_sxm"])
+    out = tmp_path / "plan"
+    s = P.plan(_pd_plan_spec(tmp_path, timing), replace(_opts(out), coverage=[cov]))
+    assert s["n_feasible"] == 1 and s["n_runs"] > 0
+    cands = pd.read_parquet(out / "candidates.parquet")
+    feas = cands[cands["feasible"]]
+    blocks = {}
+    for role in ("prefill", "decode"):
+        cols = [c for c in cands.columns if c.startswith(f"{role}_kv_sizing")]
+        if timing:
+            assert feas[f"{role}_kv_sizing"].tolist() == ["vllm_0.32"]
+            assert feas[f"{role}_fit_source"].tolist() == ["coverage+vllm_0.32"]
+        else:
+            assert not cols and feas[f"{role}_fit_source"].tolist() == ["coverage"]
+        blocks[role] = int(feas[f"{role}_kv_blocks"].iloc[0])
+    tomls = sorted((out / "runs").glob("*.toml"))
+    assert tomls
+    for t in tomls:
+        eng = tomllib.loads(t.read_text())["engine"]
+        if timing:
+            assert {r: eng[r]["kv_blocks"] for r in blocks} == blocks and blocks["prefill"] > blocks["decode"]
+        else:
+            assert "prefill" not in eng and eng["kv_blocks"] == blocks["prefill"] == blocks["decode"] == 1_900_000 // 16
