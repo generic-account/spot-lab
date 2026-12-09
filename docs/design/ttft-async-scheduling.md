@@ -1,10 +1,10 @@
 # TTFT at unsaturated load: vLLM async scheduling (evidence and design)
 
-Status: **round 2**, after the adversarial review (hub job `79bd5c3b`, findings 1–8, §6). Single-stage async scheduling is **implemented as an opt-in** (`[engine.scheduler] async_scheduling = true`). The default stays sync, and **flipping it is not proposed**. This follows `docs/design/ttft-diagnosis.md` (R2) and `docs/design/ttft-residuals.md`.
+Status: **round 2**, after the adversarial review (hub job `79bd5c3b`, findings 1–8, §6), with the round-2 review's fixes (§7). Single-stage async scheduling is **implemented as an opt-in** (`[engine.scheduler] async_scheduling = true`). The default stays sync, and **flipping it is not proposed**. This follows `docs/design/ttft-diagnosis.md` (R2) and `docs/design/ttft-residuals.md`.
 
 **Verdict.**
 - **The mechanism is source-verified.** vLLM 0.32 runs single-stage engines with a second batch formed behind the running one (§1). SpotLab now models this as an option. It matches AISim's async replay **to under 0.05 ms** in median TTFT on identical timestamped arrivals (§3.3).
-- **The cost of the mechanism depends on the arrival pattern.** With the arrival times held fixed, async adds **+3 to +25 ms** to the median TTFT. In SpotLab's zero-turnaround closed loop it adds a full prefill-bearing step (**+87 ms** at TP4 8k, **+227 ms** at TP1 8k), because sessions re-arrive in phase and all miss the same queued prompt batch (§3.2). The first-round "+1 step everywhere" was largely a closed-loop phase effect.
+- **The cost of the mechanism depends on the arrival pattern.** Replaying the sync run's own engine arrival times (rounded to 1 ms), async adds **0 to +25 ms** to the median TTFT at the seven points (+14 to +25 ms at the five with C ≥ 32). That range is specific to those replayed timestamps; it is not a bound for open-loop arrivals in general (§3.2). In SpotLab's zero-turnaround closed loop it adds a full prefill-bearing step (**+87 ms** at TP4 8k, **+227 ms** at TP1 8k), because sessions re-arrive in phase and all miss the same queued prompt batch (§3.2). The first-round "+1 step everywhere" was largely a closed-loop phase effect.
 - **No mechanism or combination fits all seven published points within ±10%.** The three candidates (A async, F in-request frontend, B 16k budget) and their combinations cannot be separated using published medians alone (§3.1). **No attribution of the published gap is claimed.**
 
 ## 1. What async scheduling does (vLLM v0.32.0, `5df63a72`)
@@ -36,13 +36,13 @@ The PR that introduced async, [vllm#19970](https://github.com/vllm-project/vllm/
 |---|---|
 | `async_scheduling: Option<bool>`, `async_stop` (`eos` default \| `max_tokens`) | `src/config/scheduler.rs` |
 | One resolver for mode and stop rule, used by the pipe, the scheduler (retirement and cleanup), the spec check and the stop cap | `SchedulerConfig::runner()`, `::async_stop()` |
-| Field checks: a stop rule needs async; async excludes `[scheduler.pipeline] runner` and SGLang `overlap_schedule` | `::validate_async()` |
+| Field checks on the config as written (before normalisation, so an explicit `false` is checked too): a stop rule needs async; any spelling of `async_scheduling` excludes every `[scheduler.pipeline]` key (runner, `async_stop`, ...); async excludes SGLang `overlap_schedule` | `::validate_async()`, called by the driver (`EngineConfig::for_role`), `--mode ff` and IL topology construction |
 | Normal form: `false` is unset; `true` carries its stop rule. Applied to parsed configs (v3 identity) and to v2 raw-TOML ids | `::normalize_async()`, `driver/config/identity.rs` |
-| IL refusals: PP pools, DP-attention | `Topology::new` (`src/simulation/engine.rs`) |
+| IL refusals: PP pools, DP-attention, KV memory tiers (`build_pool`); P/D pools, either role (`from_disagg_per_pool_with_pp`); speculative decoding, named by the knob that asked for async (`enable_speculative_on`) | `src/simulation/engine.rs` |
 | Driver refusals for an explicit `true`: P/D roles, PP roles, DP-attention, speculative decoding, KV memory tiers. Refused, never silently run sync | `spotlab/src/driver/config.rs` |
-| Manifest `scheduling` entry (mode, requested = effective, Q = 2, stop rule, label), only when opted in. Sync manifests are byte-identical | `driver/build/mod.rs` |
-| Batch formation time: `IterationInfo::submitted_time`. `passes.parquet` `start_s` is now the submission time, as the schema documents. Sync and PP passes are unchanged | `engine/pipe.rs`, `driver/passes.rs` |
-| `--mode ff` accepts the same keys | `spotlab/src/ff.rs` |
+| Manifest `scheduling` entry (mode, requested = effective, Q = 2, stop rule, label), only when opted in, in run manifests' engine entries and in the `--mode ff` manifest. Sync manifests (both) are byte-identical | `driver/build/manifest.rs` `scheduling_manifest` |
+| Batch formation time: `IterationInfo::submitted_time`. `passes.parquet` `start_s` is now the submission time, as the schema documents; under async `--passes` also records engine stage times, so `step` is set and `pass_stages.compute_start_s` is the compute start. Sync and PP passes are unchanged. `analysis/pp_trace.py` refuses async runs (config key or manifest label) | `engine/pipe.rs`, `driver/passes.rs`, `driver/mod.rs` |
+| `--mode ff` accepts the same keys, with the same field checks and refusals | `spotlab/src/ff.rs` |
 
 **Ids.**
 - Legacy and explicit-sync configs keep their ids.
@@ -51,20 +51,22 @@ The PR that introduced async, [vllm#19970](https://github.com/vllm-project/vllm/
 
 **Tests added** (`src/simulation/engine/pipe_tests.rs`, `migration_tests.rs`, `driver/build/manifest.rs`):
 - the knob resolves to Q = 2 (sync stays Q = 1), and normalisation and exclusivity hold;
+- every refusal, in IL (PP, DP-attention, KV tiers, P/D either pool, field conflicts, speculation) and in the driver and `--mode ff` (P/D, PP, DP-attention, speculation, KV tiers, `overlap_schedule`, a stop rule without async, explicit `false` with a pipeline runner, `true` with a pipeline `async_stop`);
 - idle arrival: formed at once, never delayed;
 - mid-pass arrival: waits for the queued batch;
-- exact-boundary arrival: joins that formation;
+- exact-boundary arrival: joins that formation, both when the arrival pops first and when the retirement pops first behind the driver's external fence;
+- a closed-loop successor submitted only after its predecessor's completion is observed: it misses the formation made at that retirement (sync and async) and, under async, also waits for the queued batch;
 - feedback arrival: the `max_tokens` lookahead is empty and adds no delay, while under `eos` the successor waits behind one wasted decode, and its own lookahead is wasted too;
 - capped last token: nothing is wasted;
 - a budget-limited chunked prefill runs its chunks back to back;
 - running-first budget pressure pushes admission back;
-- a kill before, tied with, and after a retirement: committed exactly once, correct replay context, nothing left in flight;
-- `two_phase` migration under async: both queued batches drain before the freeze, the delta is non-empty and small, and all tokens commit once on the destination;
-- v2 id spellings.
+- a kill in mid-pass, 1 µs before, tied with and 1 µs after a retirement, with a queued, never-started prefill of a second request: committed exactly once, each failed request's outputs and KV state (none: the replay recomputes), the cut pass (only the computing one, no progress), no stale report after the kill, no KV held, and a clean replay on a replacement;
+- `two_phase` migration under async on an aggregated two-worker pool: both queued batches drain before the freeze, phase 1 copies the retired frontier, the delta is non-empty and small, and all tokens commit once on the destination; also started with the retired frontier on a block boundary;
+- v2 and v3 id spellings (an emptied scheduler table included), manifest `scheduling` presence and absence, and `passes.step` under async (`spotlab/tests/run_cli.rs`, `ids_v3.rs`).
 
 The earlier `86.9 ms ± 1 µs` gate is dropped; it did not hold, as the review found.
 
-**Full suites:** inference-lab, spotlab-core and spotlab: 1223 passed, 0 failed. The spotlab package was rerun after the v2-id fix: 451 passed. **No golden changed**, because the knob defaults off.
+**Full suites (before the §7 fixes):** inference-lab, spotlab-core and spotlab: 1223 passed, 0 failed. The spotlab package was rerun after the v2-id fix: 451 passed. **No golden changed**, because the knob defaults off. The §7 fixes were checked with targeted tests and the goldens (§7).
 
 ## 3. Evidence (round 2)
 
@@ -120,19 +122,25 @@ These agree with the residuals review's recomputation (hub `f6690172`, finding 7
 
 **Fixed-arrival replay.** Each request of the sync closed-loop run is replayed as an independent session, at its engine arrival time rounded to 1 ms. The scheduler then runs sync and async on the **same arrivals**, which removes closed-loop re-arrival.
 
+Two limits of this replay:
+- **It is not an exact copy of the sync run.** Rounding the arrivals to 1 ms (and replaying each request as its own session) moves the *sync* median itself by −10.9 to +0.4 ms against the closed-loop sync run (for example TP1 8k c32: 681.34 → 670.47 ms), and the TP4 1k c2 median wait from 0 to 0.41 ms, before async is enabled.
+- **The replayed timestamps are the sync run's wave-spaced engine arrivals.** They are not a general open-loop process (Poisson at matched rate, or a high prefill duty cycle where the queued pass is usually prefill-bearing). The replay deltas below are specific to these timestamps; they are not a bound on the cost of async under open-loop arrivals.
+
+The Δ columns are computed from unrounded medians (results_round2.jsonl), so they can differ by 1 ms from the difference of the rounded columns.
+
 | Point | Closed sync | Closed async | Δ closed | Replay sync | Replay async | Δ replay |
 |---|---:|---:|---:|---:|---:|---:|
-| TP4 8k c2 | 90 | 94 | +4 | 88 | 91 | +3 |
+| TP4 8k c2 | 90 | 94 | +3 | 88 | 91 | +3 |
 | TP4 8k c64 | 261 | 348 | **+87** | 252 | 269 | +17 |
 | TP4 1k c2 | 31 | 31 | 0 | 31 | 31 | 0 |
-| TP4 1k c64 | 161 | 234 | **+73** | 153 | 168 | +15 |
+| TP4 1k c64 | 161 | 234 | **+73** | 153 | 168 | +14 |
 | TP4 1k c256 | 163 | 244 | **+81** | 157 | 172 | +15 |
-| TP1 8k c32 | 681 | 908 | **+227** | 670 | 696 | +26 |
-| TP1 8k c64 | 682 | 910 | **+228** | 682 | 707 | +25 |
+| TP1 8k c32 | 681 | 908 | **+227** | 670 | 696 | +25 |
+| TP1 8k c64 | 682 | 910 | **+227** | 682 | 707 | +25 |
 
-**Passes waited behind.** From `trace.py`: per request, the passes that start computing between its engine arrival and its own first prompt pass.
+**Passes waited behind.** From `trace.py` (round-2 version): per request, the passes that **start computing** between its engine arrival and its own first prompt pass ("queued passes"). **This count excludes the pass already computing when the request arrives** (compute start < arrival < end). A "0" therefore does not mean the request waited behind nothing: the replay-sync rows wait a median 78.5 and 216.5 ms, most of it behind the pass in progress at arrival. The last column is the mean number of **prefill-bearing** queued passes; a prefill-bearing pass may carry only a short chunk tail. `trace.py` has since been fixed to report the in-progress pass (and its remaining time) separately from the queued passes, but the run outputs it reads were deleted, so the table below has **not** been recomputed with it.
 
-| Run | Wait p50 | Passes behind p50 (prefill-bearing) | Mean passes behind |
+| Run | Wait p50 | Queued passes behind p50 (prefill-bearing) | Mean prefill-bearing queued passes behind |
 |---|---:|---:|---:|
 | TP4 8k c64, closed loop, sync | 86.9 ms | 1 (1) | 7.09 |
 | TP4 8k c64, closed loop, async | 173.8 ms | 2 (2) | 7.88 |
@@ -144,10 +152,10 @@ These agree with the residuals review's recomputation (hub `f6690172`, finding 7
 | TP1 8k c32, replay, async | 241.7 ms | 1 | 3.88 |
 
 **Reading.**
-- On average, async puts every arrival about 0.8 passes further back, in both the closed loop and the replay.
-- What differs is **the size of the pass it misses.** In the zero-turnaround closed loop, successors re-arrive in phase. The queued batch they miss is a full prefill-bearing pass, so the median gains exactly one heavy step.
-- With the same arrival times but no feedback, the missed pass is usually short. The median gains 15–26 ms.
-- **So the size of A in the closed loop is a property of the harness's phase lock, not of the scheduler alone.** F and B change that phase too, which explains the non-additivity in §3.1.
+- Async adds about 0.78 **prefill-bearing** queued passes per arrival on average, by the same amount in the closed loop and in the replay. The trace alone therefore does not show that the missed pass is smaller in the replay: a prefill-bearing pass may carry a full prompt or only a short chunk tail, and the in-progress pass is not counted.
+- What differs is the **median wait**. In the zero-turnaround closed loop, successors re-arrive in phase; the closed-loop medians move from 1 to 2 queued (prefill-bearing) passes, and the median TTFT gains about one heavy step (+87 ms at TP4 8k c64, +227 ms at TP1 8k c32).
+- With the same (replayed) arrival times but no feedback, the median TTFT gains 14–25 ms at the five loaded points. Our reading is that the pass a typical replayed arrival misses is short (a decode or a chunk tail); the corrected trace (in-progress pass separated, sizes of the passes behind) is needed to confirm it.
+- **So the size of A in the closed loop is largely a property of the harness's phase lock, not of the scheduler alone.** F and B change that phase too, which is consistent with the non-additivity in §3.1.
 - Attributing the published gap requires real-engine timestamps: server-side arrival, formation, and first-token times, or the benchmark's flags. The simulator cannot supply them.
 
 ### 3.3 AISim async parity (identical timestamped arrivals)
@@ -161,6 +169,8 @@ These agree with the residuals review's recomputation (hub `f6690172`, finding 7
 | TP4 1k c64 | 153.34 / 153.35 | 167.74 / 167.79 | equal |
 | TP4 1k c256 | 157.01 / 157.01 | 172.41 / 172.45 | equal |
 | TP1 8k c32 | 670.47 / 670.48 | 695.74 / 695.76 | equal |
+
+Parity covers 5 of the 7 points (TP4 1k c2 and TP1 8k c64 were not run). The SpotLab columns are the §3.2 replay runs; their unrounded sync-to-async deltas are +2.93 to +25.27 ms here; with TP4 1k c2 (0) and TP1 8k c64 (+24.69 ms) they give the verdict's "0 to +25 ms".
 
 **Result.**
 - Median TTFT agrees within **0.05 ms** in both modes, and mean TTFT is equal to 0.01 ms.
@@ -199,5 +209,15 @@ These agree with the residuals review's recomputation (hub `f6690172`, finding 7
 | 4 | Causal claim too broad; use `max_tokens`, record batch membership, fixed-arrival replay | Rerun with `max_tokens` and `--passes` (membership and formation time); fixed-arrival replay (§3.2); claims narrowed |
 | 5 | Convoy shown; 10 ms uncalibrated; separate stagger, turnaround and in-request latency | Only in-request latency is used (F, from a measured tokenizer cost), reported as one mechanism among three. No ±1-step band; no attribution |
 | 6 | Backend-aware contract; label requested and effective mode; reject unsupported combinations; keep the PP runner on shrink | Explicit refusals (§2). Manifest label with `requested` = effective. PP shrink keeps its runner (existing test). Planner provenance: not wired; the knob is a run-config option only |
-| 7 | Recovery assertions | Kill before, tied with and after a retirement; `two_phase` migration; existing freeze test kept. **Not done:** cancellation under KV pressure, endpoint loss, and the policy view's scheduled-frontier `context_tokens`. Tiers are refused instead |
+| 7 | Recovery assertions | Kill before, tied with and after a retirement; `two_phase` migration; existing freeze test kept; strengthened in §7. **Not done:** cancellation under KV pressure, endpoint loss. The policy view's scheduled-frontier `context_tokens` / `migration_bytes` is kept (§7, item 3). Tiers are refused instead |
 | 8 | Preserve the parity baseline; prevent id collisions | Default off, so sync fixtures and goldens are untouched (1223 tests pass). Normal form in v2 and v3 ids. AISim async parity on timestamped arrivals (§3.3). Ledgers: async runs carry distinct ids and a manifest label; `pp_exp.check_single_timing_mode` is not extended because no sweep uses async |
+
+## 7. Round-2 review (hub `2d7a193c`) and disposition
+
+| # | Finding | Disposition |
+|---|---|---|
+| 1 | `normalize_async` ran before `validate_async`; IL refused neither P/D nor tiers; no refusal, id or manifest tests | Field checks now run on the config as written, before normalisation, in the driver (`for_role`), `--mode ff` and IL. Any spelling of `async_scheduling` excludes every `[scheduler.pipeline]` key (so a pipeline `async_stop` can no longer leak into `async_stop()`). IL itself refuses P/D pools (either role) and KV tiers, so the `two_phase` test moved to an aggregated two-worker pool. Tests for every refused combination (IL, driver, `--mode ff`), v2 and v3 id spellings, and manifest `scheduling` presence and absence |
+| 2 | `pp_trace.py` read async `--passes` runs as sync; `passes.step` contradicted the schema module | `_check_replayable` refuses `async_scheduling = true` in any scheduler table and manifests whose engine `scheduling.mode` is `"async"`. Under async, `--passes` records engine stage times, so `passes.step` is set (as `outputs_schema.py` defines it) and `pass_stages.compute_start_s` is the compute start; `docs/schemas.md` and `outputs_schema.py` now say the same. Sync passes are unchanged. Not changed: a PP `async_v2` pool shrunk to one stage still records `step = null` on its P = 1 passes (pre-existing) |
+| 3 | Tie order, post-completion feedback, kill and migration invariants | Added: retirement-first tie behind the external fence; a closed-loop successor submitted after its predecessor's completion is observed; the kill test at 2.5, 3 − 1 µs, 3 and 3 + 1 µs with a queued unstarted prefill, the failed requests' outputs and KV state, the cut pass, no stale report, no KV held, replay on a replacement; `two_phase` from a block boundary. **Deviation:** `migration_bytes()` and `worker_requests()` `context_tokens` keep the scheduled frontier. Switching them to the retired frontier changes the sync `migrate_all_stop_and_copy` golden (policies query mid-pass, so the in-flight pass's rows drop out of their view), and default-off runs must stay byte-identical. The scheduled frontier is also the better estimate of a `stop_and_copy` move, whose freeze waits for in-flight rows. The tests assert what phase 1 really copies (the retired frontier) and that the estimate exceeds it by exactly the straddled block at a boundary; the docs of both say so. Switching is a one-line change each if the owner prefers it, with a golden recapture |
+| 4 | `trace.py` excluded the in-progress pass; mislabelled mean; "+3 to +26 ms" over-generalised | `trace.py` fixed (in-progress pass separate, mean labelled prefill-bearing); the run outputs were deleted, so §3.2's table is relabelled and qualified, not recomputed. Δ columns use unrounded medians (+25, not +26). The replay range is stated as specific to the replayed sync timestamps, with the sync baseline's own shift from the 1 ms rounding |
+| 5 | Hygiene | An emptied scheduler table is dropped from v2 ids, as `[policy]`; `--mode ff` writes the structured `scheduling` entry when opted in and keeps the sync `scheduler` text as before the knobs existed; the speculation refusal names the knob that asked for async; stale comments fixed |
