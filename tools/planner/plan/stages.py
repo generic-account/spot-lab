@@ -116,26 +116,6 @@ def _check_calibration(spec: dict, opts: Options, calibration: dict) -> Tuple[Op
     return rate, []
 
 
-def _record_reduced(out: Path, lines: List[dict], reduced: bool) -> None:
-    """``reduced.jsonl``: the lines a budget reduction drops from the previous plan.jsonl
-    (accumulated over successive rule sets). Their finished runs (failure-free, measured before
-    the reduction) stay this plan's for the ledger (analysis.ledger.plan_meta), while runs of
-    another plan in a shared runs dir do not. A plan without reduction clears it."""
-    f = out / "reduced.jsonl"
-    if not reduced:
-        f.unlink(missing_ok=True)
-        return
-    keep = {l["planner_key"] for l in lines}
-    dropped: Dict[str, dict] = {}
-    for src in (f, out / "plan.jsonl"):
-        for t in (src.read_text().splitlines() if src.exists() else []):
-            if t.strip():
-                d = json.loads(t)
-                if d["planner_key"] not in keep:
-                    dropped.setdefault(d["planner_key"], d)
-    f.write_text("".join(json.dumps(dropped[k], sort_keys=True) + "\n" for k in sorted(dropped)))
-
-
 def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = None) -> dict:
     """Plans an experiment into ``opts.out``. Returns the plan summary (also written)."""
     spec = load_spec(spec_path, opts.root)
@@ -447,7 +427,6 @@ def plan(spec_path: Path, opts: Options, *, reduction: Optional[List[dict]] = No
     for stale in rdir.glob("*.toml"):  # runs dropped by a reduction rule or a spec edit
         if stale.name not in keep:
             stale.unlink()
-    _record_reduced(out, lines, bool(reduction))
     (out / "plan.jsonl").write_text("".join(json.dumps(l, sort_keys=True) + "\n" for l in lines))
     summary = {
         "schema": "spotlab.plan.v1",

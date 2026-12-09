@@ -370,9 +370,6 @@ def find_plan_dir(runs_dir: Path, entries: List[dict]) -> Optional[Path]:
     return p if (p / "plan.jsonl").exists() else None
 
 
-REDUCED = "reduced.jsonl"
-
-
 def plan_meta(plan_dir) -> Optional[dict]:
     """planner_key -> meta of a plan dir, or merged over a list of plan dirs (e.g. base and
     extension plans). A key in several dirs keeps the first dir's meta (the extension plan repeats
@@ -389,14 +386,10 @@ def plan_meta(plan_dir) -> Optional[dict]:
     if plan_dir is None or not (Path(plan_dir) / "plan.jsonl").exists():
         return None
     out = {}
-    # reduced.jsonl: runs a budget reduction removed from plan.jsonl (tools/planner/plan/stages.py);
-    # their finished runs (e.g. failure-free) stay this plan's.
-    for name in ("plan.jsonl", REDUCED):
-        f = Path(plan_dir) / name
-        for l in (f.read_text().splitlines() if f.exists() else []):
-            if l.strip():
-                d = json.loads(l)
-                out.setdefault(d["planner_key"], d.get("meta") or {})
+    for l in (Path(plan_dir) / "plan.jsonl").read_text().splitlines():
+        if l.strip():
+            d = json.loads(l)
+            out[d["planner_key"]] = d.get("meta") or {}
     return out
 
 
@@ -449,8 +442,10 @@ def _discover_runs(runs_dir: Path, plan_dir, *, require_summary: bool = False):
 def build(runs_dir: Path, plan_dir=None, *, rebill: bool = True) -> pd.DataFrame:
     """Ledger rows of a runs dir. ``plan_dir``: the main plan whose meta the rows carry, or a list
     of plan dirs whose meta is merged (default: the one plan found from the index, `find_plan_dir`).
-    Indexed rows are scoped to the plan's planner keys (plan.jsonl and reduced.jsonl): a runs dir
-    shared with another plan (e.g. the same candidate under another KV capacity) never pools. ``rebill``: add the failure-free re-billed rows of
+    Indexed rows are scoped to the plan's planner keys (plan.jsonl): a runs dir shared with
+    another plan (e.g. the same candidate under another KV capacity) never pools, and runs of
+    candidates a budget reduction removed are out of the plan, as for every other plan reader
+    (their run dirs stay on disk). ``rebill``: add the failure-free re-billed rows of
     ff_rebill siblings (analysis.ff_rebill)."""
     rows = []
     for e, d in _discover_runs(Path(runs_dir), plan_dir):

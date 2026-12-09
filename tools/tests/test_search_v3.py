@@ -1122,9 +1122,6 @@ def test_ledger_is_scoped_to_its_plan(tmp_path):
     assert keys(plans["old"]) == [("old", "old")]
     with pytest.raises(FileNotFoundError, match="plan.jsonl"):
         keys(tmp_path / "missing")
-    # reduced.jsonl (runs a budget reduction removed) stays the plan's
-    (plans["new"] / "reduced.jsonl").write_text(json.dumps({"planner_key": "old", "meta": meta}) + "\n")
-    assert sorted(keys(plans["new"])) == [("new", "new"), ("old", "old")]
 
 
 def test_ledger_cli_takes_plan(tmp_path, monkeypatch):
