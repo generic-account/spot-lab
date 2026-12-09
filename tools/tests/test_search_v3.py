@@ -1086,6 +1086,27 @@ def test_ledger_rejoins_meta_and_drops_sizing_rows(tmp_path):
     assert L.find_plan_dir(runs, L.read_index(runs)) == plan
 
 
+def test_ledger_with_named_plan_drops_other_plans_runs(tmp_path):
+    """A runs dir shared by two plans of the same candidate/cell/rep (e.g. another KV capacity,
+    so other planner keys): a named plan scopes the ledger to its own keys, and the other plan's
+    run dirs are not picked up as unindexed runs either. Without a named plan nothing changes."""
+    plan = tmp_path / "plan"
+    plan.mkdir()
+    meta = {"mode": "failure_free", "candidate_key": "c1", "cell": "main", "rep": 0}
+    (plan / "plan.jsonl").write_text(json.dumps({"planner_key": "new", "meta": meta}) + "\n")
+    runs = tmp_path / "runs"
+    for k in ("new", "old"):
+        (runs / k).mkdir(parents=True)
+        (runs / k / "manifest.json").write_text(json.dumps({"run_id": k}))
+    (runs / "index.jsonl").write_text("".join(
+        json.dumps({"planner_key": k, "status": "ok", "dir": k, "run_id": k, "meta": meta, "plan_dir": str(plan)}) + "\n"
+        for k in ("old", "new")))
+    named = [(e and e["planner_key"], d.name) for e, d in L._discover_runs(runs, plan)]
+    assert named == [("new", "new")]
+    found = sorted((e and e["planner_key"], d.name) for e, d in L._discover_runs(runs, None))
+    assert found == [("new", "new"), ("old", "old")]
+
+
 # ----------------------------------------------------------------- §3.12 reporting
 def _synthetic_ledger():
     rows = []

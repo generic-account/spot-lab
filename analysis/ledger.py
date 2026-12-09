@@ -384,18 +384,21 @@ def plan_meta(plan_dir) -> Optional[dict]:
     return out
 
 
-def rejoin_meta(entries: List[dict], meta: Optional[dict]) -> List[dict]:
+def rejoin_meta(entries: List[dict], meta: Optional[dict], *, strict: bool = False) -> List[dict]:
     """search-v3 §3.11.4: meta comes from the main plan.jsonl by planner_key, not from the
     executing index entry (a sizing probe that coincides with a main failure-free run gets the
     main run's meta). Sizing probes not in the main plan are dropped: an N_min − 1 probe must not
     become a candidate (e.g. pass the relaxed SLO and become c_A). Without a main plan, sizing
-    rows are dropped and other entries keep their own meta."""
+    rows are dropped and other entries keep their own meta. ``strict`` (a plan was named): every
+    entry outside the plan is dropped. A shared runs dir may hold another plan's runs of the same
+    candidate, cell and rep under another serving config (e.g. KV capacity), which must not pool
+    with this plan's."""
     out = []
     for e in entries:
         k = e.get("planner_key")
         if meta is not None and k in meta:
             e = dict(e, meta=meta[k])
-        elif (e.get("meta") or {}).get("stage") == "sizing":
+        elif (strict and meta is not None) or (e.get("meta") or {}).get("stage") == "sizing":
             continue
         out.append(e)
     return out
@@ -408,14 +411,11 @@ def _discover_runs(runs_dir: Path, plan_dir, *, require_summary: bool = False):
     """
     entries = read_index(runs_dir)
     meta = plan_meta(plan_dir if plan_dir is not None else find_plan_dir(runs_dir, entries))
-    # Sizing probes dropped by rejoin_meta must stay excluded from the unindexed scan.
-    seen = {(runs_dir / e["dir"]).resolve() for e in entries
-            if e.get("dir") and (e.get("meta") or {}).get("stage") == "sizing"}
-    for e in rejoin_meta(entries, meta):
-        d = runs_dir / e["dir"] if e.get("dir") else None
-        yield e, d
-        if d is not None:
-            seen.add(d.resolve())
+    # Entries dropped by rejoin_meta (sizing probes, other plans' runs) must stay excluded from
+    # the unindexed scan.
+    seen = {(runs_dir / e["dir"]).resolve() for e in entries if e.get("dir")}
+    for e in rejoin_meta(entries, meta, strict=plan_dir is not None):
+        yield e, (runs_dir / e["dir"] if e.get("dir") else None)
     for d in run_dirs(runs_dir):
         resolved = d.resolve()
         if resolved not in seen and (not require_summary or (d / "summary.json").exists()):
@@ -426,7 +426,8 @@ def _discover_runs(runs_dir: Path, plan_dir, *, require_summary: bool = False):
 
 def build(runs_dir: Path, plan_dir=None, *, rebill: bool = True) -> pd.DataFrame:
     """Ledger rows of a runs dir. ``plan_dir``: the main plan whose meta the rows carry, or a list
-    of plan dirs whose meta is merged (default: found from the index, `find_plan_dir`). ``rebill``: add the failure-free re-billed rows of
+    of plan dirs whose meta is merged; named, it also scopes the indexed rows to its planner keys
+    (default: found from the index, `find_plan_dir`, unscoped). ``rebill``: add the failure-free re-billed rows of
     ff_rebill siblings (analysis.ff_rebill)."""
     rows = []
     for e, d in _discover_runs(Path(runs_dir), plan_dir):
