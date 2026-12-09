@@ -105,46 +105,48 @@ def tuple_key(p: dict) -> str:
 
 
 def prepare_tuple(p: dict) -> dict:
-    """Compile (cached) and size KV for one (model, quant, GPU, TP) point."""
+    """Compile (cached) and size KV for one (model, quant, GPU, TP) point. KV is AISim's
+    estimate_num_gpu_blocks unless the point names a tools/kv_sizing profile (``kv_sizing``);
+    ``kv_sizing`` / ``kv_sizing_fallback`` record what was used."""
     from tools import kv_sizing as K
 
     info = aisim_tuple(p)
-    if (p["model"] in VOCAB and p["gpu"] in K.DEVICE_TOTAL_GIB
-            and p.get("kv_sizing", DEFAULT_KV_SIZING) != "aisim"):
-        info = dict(info, **vllm_kv(p, info))
-    return info
+    name = K.check_name(p.get("kv_sizing", "aisim"))
+    if name == "aisim":
+        return dict(info, kv_sizing="aisim")
+    why = None
+    if p["model"] not in VOCAB:
+        why = "no_vocab_size"
+    else:
+        mnbt, _ = sched_defaults(p)
+        why = K.PROFILES[name].unsupported(p["gpu"], p["tp"], mnbt)
+    if why is not None:
+        return dict(info, kv_sizing="aisim", kv_sizing_fallback=why)
+    return dict(info, **vllm_kv(p, info, K.PROFILES[name]))
 
 
-# Published runs predate vLLM v0.21 (util 0.90, CUDA graphs captured after the KV pool); a point
-# may name another tools/kv_sizing.PROFILES key, or "aisim" for AISim's estimate_num_gpu_blocks.
-# GPUs without a known device total (L40S, RTX PRO 6000: no vLLM log calibrates them) keep AISim's.
-DEFAULT_KV_SIZING = "vllm_pre_0.21"
-
-
-def vllm_kv(p: dict, info: dict) -> dict:
-    """vLLM's KV pool for the point (tools/kv_sizing.py; docs/design/ttft-kv-sizing.md), in the
-    bench's block size: weights as loaded (logged, else AISim's per-rank weight bytes, which
-    carry the GEMM precision), the profile reserve at the point's max_num_seqs, and the IL
-    model's full-attention bytes per token (sliding windows are held per sequence, as the IL
-    KV manager does)."""
+def vllm_kv(p: dict, info: dict, prof) -> dict:
+    """vLLM's KV pool for the point (tools/kv_sizing.py; docs/design/ttft-kv-sizing.md) in the
+    bench's block size: weights as loaded (logged for the checkpoint precision, else AISim's
+    per-rank weight bytes, which carry the GEMM precision), the profile reserve at the point's
+    scheduler limits, and the IL model's full-attention bytes per token (sliding windows are
+    charged per sequence by both simulators' KV managers)."""
     from tools import kv_sizing as K
     from tools.planner.catalog import load_il_model
 
     _, il_toml, block, _ = MODELS[p["model"]]
-    prof = K.PROFILES[p.get("kv_sizing", DEFAULT_KV_SIZING)]
     tp = p["tp"]
-    _, seqs = sched_defaults(p)
-    total = K.device_total_gib(p["gpu"], GPUS[p["gpu"]][1])
-    w = K.weights_bytes_per_rank(WEIGHT_KEY.get(p["model"]), tp, float(info["weights_bytes"]), prof)
-    budget = K.available_kv_bytes(total_gib=total, weights_bytes=w, max_num_seqs=seqs, vocab=VOCAB[p["model"]],
-                                  prof=prof)
+    mnbt, seqs = sched_defaults(p)
+    fallback = K.Weights(float(info["weights_bytes"]), "aisim_coverage")
+    label = None if p.get("gemm_quant_mode") else WEIGHT_KEY.get(p["model"])
+    w = K.resolve_weights(prof, label, p["gpu"], tp, 1, fallback)
     m = load_il_model(il_toml)
     big = 10 * m.max_seq_len
     full = m.kv_bytes_per_rank(big + 1, tp) - m.kv_bytes_per_rank(big, tp)
-    window = m.kv_bytes_per_rank(big, tp) - big * full
-    tokens = K.kv_tokens(budget, full, window)
-    return {"kv_blocks": tokens // block, "kv_tokens": tokens, "kv_sizing": prof.name,
-            "kv_budget_gib_per_rank": round(budget / K.GIB, 3), "weights_gib_per_rank": round(w / K.GIB, 3),
+    pool = K.size_pool(prof, total_gib=K.DEVICE_TOTAL_GIB[p["gpu"]], weights=w, max_num_seqs=seqs,
+                       max_num_batched_tokens=mnbt, vocab=VOCAB[p["model"]], full_bytes_per_token=full,
+                       block_size=block)
+    return {"kv_blocks": pool.blocks, "kv_tokens": pool.tokens, **pool.meta(),
             "aisim_kv_blocks": info["kv_blocks"], "aisim_kv_tokens": info["kv_tokens"]}
 
 
@@ -438,10 +440,37 @@ def aisim_rows(run: Path) -> list[tuple]:
     return out
 
 
+def stale_reason(run: Path, p: dict) -> str | None:
+    """Why a run directory does not reflect the current point (None = current): its
+    scenario.json differs from points.json or from today's KV sizing, or its simulator outputs
+    predate the config they should have been produced from."""
+    try:
+        have = json.loads((run / "scenario.json").read_text())
+    except FileNotFoundError:
+        return "not_prepared"
+    tup = have.pop("tuple", {})  # prepare() stores the sized tuple over the point's "tuple" label
+    if have != {k: v for k, v in p.items() if k != "tuple"}:
+        return "point_changed"
+    if (SPECS / f"{tuple_key(p)}.kv.json").exists() or p["model"] == "dsv4-flash-fp8":
+        if prepare_tuple(p).get("kv_blocks") != tup.get("kv_blocks"):
+            return "kv_sizing_changed"
+    cfg = run / ("run.toml" if p["load"]["type"] == "closed" else "il.toml")
+    outs = [run / "il" / ("requests.jsonl.zst" if p["load"]["type"] == "closed" else "requests.jsonl"),
+            run / "aisim/requests.jsonl"]
+    if any(o.exists() and o.stat().st_mtime < cfg.stat().st_mtime for o in outs):
+        return "outputs_older_than_config"
+    return None
+
+
 def collect() -> list[dict]:
     res = []
     for p in load_points():
         run = OUT / "runs" / p["id"]
+        stale = stale_reason(run, p)
+        try:
+            kv = json.loads((run / "scenario.json").read_text())["tuple"]
+        except (FileNotFoundError, KeyError):
+            kv = {}
         try:
             il = metrics(il_rows(run, p), p)
         except Exception as e:  # noqa: BLE001
@@ -467,6 +496,8 @@ def collect() -> list[dict]:
                 "rel_err_aisim": (a - pub["value"]) / pub["value"] if a is not None else None,
                 "spotlab_vs_aisim": (s - a) / a if (s is not None and a) else None,
                 "class": p["class"], "uncertain": p.get("uncertain", False), "notes": p.get("notes", ""),
+                "kv_blocks": kv.get("kv_blocks"), "kv_sizing": kv.get("kv_sizing", "aisim"),
+                "kv_sizing_fallback": kv.get("kv_sizing_fallback"), "stale": stale,
             })
     (OUT / "results.json").write_text(json.dumps({
         "schema": "spotlab.bench_validation/1",
@@ -476,7 +507,8 @@ def collect() -> list[dict]:
         f = lambda x: "-" if x is None else f"{x:.4g}"  # noqa: E731
         e = lambda x: "-" if x is None else f"{x * 100:+.1f}%"  # noqa: E731
         print(f"{r['id']:<44} pub {f(r['published']):>9} sl {f(r['simulated_spotlab']):>9} "
-              f"ai {f(r['simulated_aisim']):>9} err {e(r['rel_err']):>8} sl/ai {e(r['spotlab_vs_aisim']):>8}")
+              f"ai {f(r['simulated_aisim']):>9} err {e(r['rel_err']):>8} sl/ai {e(r['spotlab_vs_aisim']):>8}"
+              + (f"  STALE:{r['stale']}" if r["stale"] else ""))
     return res
 
 

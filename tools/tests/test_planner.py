@@ -196,7 +196,7 @@ def test_workload_work_histogram():
 
 
 def test_mixed_ops_and_coverage_memory():
-    tm = {"silicon_frac_min": 0.0, "kv_sizing": "aisim"}  # the coverage tuple's own KV figure
+    tm = {"silicon_frac_min": 0.0}
     assert "mixed_ops_unsupported" in reasons(check_role(rc(), ctx(coverage=_cov(mixed=False), timing=tm)))
     r = check_role(rc(), ctx(coverage=_cov(kv_tokens=10_000), timing=tm, max_unit=20_000))
     assert "hbm_fit:kv_one_max_unit:10000<20000" in reasons(r)

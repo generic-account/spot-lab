@@ -527,8 +527,12 @@ max_num_seqs = 256
 chunk_size = 2048
 kv_block_size = 16
 kv_blocks = 0                        # explicit KV capacity in blocks; 0 = derive (never in validation)
-kv_sizing = "vllm_0.32"              # derived KV: vLLM's startup formula (tools/kv_sizing.py, design/ttft-kv-sizing.md);
-                                     # "vllm_pre_0.21" | "aisim" (coverage tuple's estimate_num_gpu_blocks, pre-Dec-9 plans)
+kv_sizing = "aisim"                  # derived KV on the coverage path: the coverage tuple's estimate_num_gpu_blocks (default).
+                                     # Opt-in sensitivity: "vllm_0.32" | "vllm_le_0.19" = vLLM's startup formula with
+                                     # EMPIRICAL reserve constants (tools/kv_sizing.py, design/ttft-kv-sizing.md); H100/H200,
+                                     # TP <= 8, max_batched_tokens <= 8192, GQA KV only, else the coverage figure with
+                                     # derived `kv_sizing_fallback` = reason. Knobs: kv_extra_reserve_gib (default 0),
+                                     # kv_cudagraph_gib, kv_sampler_bytes_per_logit (default: the profile's values).
 mixed_prefill = true
 prefix_caching = true
 silicon_frac_min = 0.0               # sensitivity filter only; extrapolation is labeled, not rejected

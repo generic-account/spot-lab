@@ -107,9 +107,9 @@ class ILModel:
     hidden_dim: int = 0
     # Bytes per attention-projection weight (the first weight stream's precision).
     attn_weight_precision: float = 2.0
-    # Block-scale bytes of block-quantized weight streams (`scale = { group = g }`: one 1-byte
-    # E8M0/E4M3 scale per g parameters), not in `weight_bytes`; vLLM loads them
-    # (tools/kv_sizing.py, `load_bytes_per_rank`).
+    # Block-scale bytes of block-quantized weight streams (`scale = { group = g, bytes = b }`: one
+    # b-byte scale per g parameters, b = 1 by default as in the Rust BlockScale), not in
+    # `weight_bytes`; vLLM loads them (`load_bytes_per_rank`).
     scale_bytes: float = 0.0
 
     def mla_kv_bytes_per_token_per_rank(self, dcp: int = 1) -> float:
@@ -173,9 +173,9 @@ def load_il_model(path: Path) -> ILModel:
     experts = None
     for w in d.get("weights", []):
         wb += float(w.get("resident_params", 0)) * BYTES_PER.get(w.get("precision", "bf16"), 2.0)
-        group = (w.get("scale") or {}).get("group")
-        if group:
-            scales += float(w.get("resident_params", 0)) / int(group)
+        sc = w.get("scale") or {}
+        if sc.get("group"):  # Rust BlockScale { group, bytes = 1.0 }
+            scales += float(w.get("resident_params", 0)) * float(sc.get("bytes", 1.0)) / int(sc["group"])
         r = w.get("routing")
         if r and r.get("routed_experts"):
             experts = int(r["routed_experts"])
