@@ -2365,33 +2365,85 @@ fn async_p1_migration_waits_for_inflight_entries() {
     assert_eq!(committed(&outs, "a"), 300);
 }
 
-/// `two_phase` under single-stage async scheduling (`[scheduler] async_scheduling = true`):
-/// phase 1 copies while the request decodes with a batch queued behind the running one; the
-/// freeze waits for both in-flight entries, so nothing of `a` retires on the source after it,
-/// the delta covers the context at the freeze, and every token commits exactly once.
+/// Single-stage async scheduling (`[scheduler] async_scheduling = true`) is for aggregated
+/// engines: a P/D topology refuses it (either pool), as does a field conflict.
 #[test]
-fn async_p1_two_phase_migration_drains_both_queued_batches() {
+fn async_scheduling_is_refused_on_pd_pools() {
+    let mut s = scheduler(16, 512);
+    s.async_scheduling = Some(true);
+    let topo = DisaggTopology { prefill: cluster(1), decode: cluster(2), kv_link_bw: Some(1e9) };
+    let err = Topology::from_disagg_per_pool(&topo, model(), s.clone(), scheduler(16, 512)).err().unwrap();
+    assert!(err.contains("prefill pool") && err.contains("P/D"), "{err}");
+    let err = Topology::from_disagg_per_pool(&topo, model(), scheduler(16, 512), s).err().unwrap();
+    assert!(err.contains("decode pool") && err.contains("P/D"), "{err}");
+    let mut bad = scheduler(16, 512);
+    bad.async_scheduling = Some(false);
+    bad.pipeline.runner = Some(crate::config::PpRunner::SyncV1);
+    let err = Topology::from_disagg(&topo, model(), bad).err().unwrap();
+    assert!(err.contains("exclusive"), "{err}");
+}
+
+/// One aggregated pool of `workers` single-stage workers (one per node, round robin);
+/// migrations run over the nodes' NICs.
+fn agg_with(workers: u32, sched: SchedulerConfig) -> Engine {
+    let mut c = cluster(workers);
+    c.hardware.memory = Some(toml::from_str(PP_NIC).unwrap());
+    Engine::new(
+        Topology::aggregated(c, model(), sched)
+            .unwrap()
+            .with_router(&RouterConfig::RoundRobin {}),
+    )
+}
+
+/// An aggregated async engine (two workers, `max_tokens` stop) running `a` (1000-token prompt,
+/// 600 outputs) with two-phase migration.
+fn async_agg_two_phase() -> Engine {
     let mut s = scheduler(16, 512);
     s.async_scheduling = Some(true);
     s.async_stop = Some(crate::config::AsyncStop::MaxTokens);
-    let mut e = pd_with(2, 5e8, s);
+    let mut e = agg_with(2, s);
     e.set_migration_config(MigrationConfig {
         mode: MigrationMode::TwoPhase,
         ..MigrationConfig::default()
     });
     e.submit(Request::new("a".into(), 0, 0.0, 1000, 600));
-    let mut outs = decode_until(&mut e, "a", 10);
-    let src = e.request_worker("a").unwrap();
-    let dst = other(&e, src);
-    let b0 = e.migration_bytes("a").unwrap();
-    e.begin_migration("a", dst, 1).unwrap();
-    outs.extend(run(&mut e));
+    e
+}
+
+/// `a`'s retired and scheduled frontiers on its worker (the scheduled one is advanced at
+/// formation, ahead of the retired one while a batch carrying it is in flight).
+fn frontiers(e: &Engine, id: &str) -> (u32, u32) {
+    let (p, s) = slot(e, e.request_worker(id).unwrap());
+    let w = e.topology.pools[p].worker(s);
+    let r = w.scheduler.running().iter().find(|r| r.request_id == id).unwrap();
+    (w.scheduler.retired_frontier(r), r.num_computed_tokens)
+}
+
+/// Step until `stop` holds for `a` as its worker holds it (decoding).
+fn step_until(e: &mut Engine, stop: impl Fn(&Engine, &HeldRequest) -> bool) -> Vec<StepOutcome> {
+    let mut v = Vec::new();
+    loop {
+        if held(e, "a").is_some_and(|h| !h.prefill && stop(e, &h)) {
+            return v;
+        }
+        v.push(e.step().unwrap());
+    }
+}
+
+/// The other worker of the aggregated pool.
+fn agg_other(e: &Engine, w: WorkerId) -> WorkerId {
+    e.pool_members(0).into_iter().map(|(x, _)| x).find(|&x| x != w).unwrap()
+}
+
+/// Run a begun migration of `a` to the end; checks every token commits once on the
+/// destination and nothing of `a` retires on the source after its freeze. Returns the
+/// freeze's `(bytes, delta_bytes)`.
+fn finish_async_migration(e: &mut Engine, mut outs: Vec<StepOutcome>, src: WorkerId, dst: WorkerId) -> (u64, u64) {
+    outs.extend(run(e));
     let ev = migs(&outs);
     let MigrationEventKind::Frozen { t: tf, bytes, delta_bytes, .. } = ev[0].kind else {
         panic!("{ev:?}")
     };
-    assert_eq!(bytes, b0 + delta_bytes);
-    assert!(delta_bytes > 0 && delta_bytes < b0, "a non-empty, small delta");
     let src_after = outs
         .iter()
         .filter_map(|o| o.iteration.as_ref())
@@ -2403,6 +2455,52 @@ fn async_p1_two_phase_migration_drains_both_queued_batches() {
     let done: Vec<&RequestTiming> = outs.iter().flat_map(|o| o.completions.iter()).collect();
     assert_eq!((done.len(), done[0].worker, done[0].num_output_tokens), (1, Some(dst.0), 600));
     assert_eq!(committed(&outs, "a"), 600);
+    (bytes, delta_bytes)
+}
+
+/// `two_phase` under single-stage async scheduling on an aggregated pool: phase 1 copies while
+/// the request decodes with a batch queued behind the running one; the freeze waits for both
+/// in-flight entries, so nothing of `a` retires on the source after it, the delta covers the
+/// context at the freeze, and every token commits exactly once.
+#[test]
+fn async_p1_two_phase_migration_drains_both_queued_batches() {
+    let mut e = async_agg_two_phase();
+    let outs = step_until(&mut e, |_, h| h.output_tokens >= 10);
+    let src = e.request_worker("a").unwrap();
+    let dst = agg_other(&e, src);
+    let (retired, scheduled) = frontiers(&e, "a");
+    assert!(scheduled > retired, "a batch of a is in flight");
+    let bpb = model().kv_storage_bytes(16);
+    let phase1 = u64::from(retired.div_ceil(16)) * bpb;
+    e.begin_migration("a", dst, 1).unwrap();
+    let (bytes, delta_bytes) = finish_async_migration(&mut e, outs, src, dst);
+    assert_eq!(bytes, phase1 + delta_bytes, "phase 1 copied the retired frontier");
+    assert!(delta_bytes > 0 && delta_bytes < phase1, "a non-empty, small delta");
+}
+
+/// Review (ttft-async r2): `two_phase` begun with the retired frontier on a block boundary
+/// (1008 = 63 blocks) and the scheduled one past it (a batch in flight). Phase 1 copies the
+/// 63 retired blocks; the policy estimate (`migration_bytes`, the scheduled frontier, kept as
+/// is so sync runs are unchanged) is exactly the straddled block more; the delta brings the
+/// total to the context at the freeze.
+#[test]
+fn async_two_phase_from_a_block_boundary_copies_the_retired_frontier() {
+    let mut e = async_agg_two_phase();
+    let outs = step_until(&mut e, |e, _| {
+        let (retired, scheduled) = frontiers(e, "a");
+        retired == 1008 && scheduled > 1008
+    });
+    let bpb = model().kv_storage_bytes(16);
+    let estimate = e.migration_bytes("a").unwrap();
+    assert_eq!(estimate, 64 * bpb, "the scheduled frontier straddles into block 64");
+    assert_eq!(held(&e, "a").unwrap().context_tokens, frontiers(&e, "a").1);
+    let src = e.request_worker("a").unwrap();
+    let dst = agg_other(&e, src);
+    e.begin_migration("a", dst, 1).unwrap();
+    let (bytes, delta_bytes) = finish_async_migration(&mut e, outs, src, dst);
+    assert_eq!(bytes, 63 * bpb + delta_bytes, "phase 1 moved the 63 retired blocks");
+    assert_eq!(delta_bytes % bpb, 0);
+    assert!(delta_bytes >= bpb, "the delta carries block 64 at least");
 }
 
 /// Convergence §2(b): a P = 1 prefill's hand-off is emitted at the retirement of its last

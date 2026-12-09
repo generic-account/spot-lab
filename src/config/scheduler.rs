@@ -188,15 +188,20 @@ impl SchedulerConfig {
         self.async_stop.or(self.pipeline.async_stop).unwrap_or_default()
     }
 
-    /// Field-level checks of the single-stage async knobs. Which engines may
+    /// Field-level checks of the single-stage async knobs, on the config as
+    /// written (call it before [`Self::normalize_async`]). Which engines may
     /// use them (width, role, features) is the caller's to check.
     pub fn validate_async(&self) -> Result<(), String> {
         if self.async_stop.is_some() && self.async_scheduling != Some(true) {
             return Err("[scheduler] async_stop needs async_scheduling = true".into());
         }
-        if self.async_scheduling.is_some() && self.pipeline.runner.is_some() {
-            return Err("[scheduler] async_scheduling and [scheduler.pipeline] runner are exclusive: \
-                        configured PP roles set the runner, single-stage engines async_scheduling"
+        // Any spelling of `async_scheduling` (even `false`) names a single-stage engine:
+        // `[scheduler.pipeline]` (runner, async_stop, ...) is for configured PP roles. Checked on
+        // the raw config, before [`Self::normalize_async`] drops an explicit `false`.
+        if self.async_scheduling.is_some() && !self.pipeline.is_unset() {
+            return Err("[scheduler] async_scheduling and [scheduler.pipeline] are exclusive: \
+                        configured PP roles set the pipeline runner, single-stage engines \
+                        async_scheduling"
                 .into());
         }
         if self.async_scheduling == Some(true) && self.overlap_schedule {

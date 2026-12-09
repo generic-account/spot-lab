@@ -767,7 +767,9 @@ impl Topology {
         }
         spec.scheduler.validate_async()?;
         if spec.scheduler.async_scheduling == Some(true) {
-            // ttft-async-scheduling.md §6: the first cut covers plain aggregated engines.
+            // ttft-async-scheduling.md §6: the first cut covers plain aggregated engines
+            // (P/D pools are refused in `from_disagg_per_pool_with_pp`, speculation in
+            // `enable_speculative_on`).
             if spec.pp.is_some() {
                 return Err("async_scheduling is for single-stage engines; PP pools set \
                             [scheduler.pipeline] runner"
@@ -775,6 +777,9 @@ impl Topology {
             }
             if spec.cluster.parallel.dp_attention {
                 return Err("async_scheduling is not modelled with DP-attention".into());
+            }
+            if !spec.cluster.memory.is_empty() {
+                return Err("async_scheduling is not modelled with KV memory tiers".into());
             }
         }
         let cluster = &spec.cluster;
@@ -834,6 +839,16 @@ impl Topology {
         decode_scheduler: SchedulerConfig,
         [prefill_pp, decode_pp]: [Option<u32>; 2],
     ) -> Result<Self, String> {
+        // ttft-async-scheduling.md §6: single-stage async scheduling is modelled for
+        // aggregated engines only (hand-off and connector semantics under async are not).
+        for (role, s) in [("prefill", &prefill_scheduler), ("decode", &decode_scheduler)] {
+            s.validate_async().map_err(|e| format!("{role} pool: {e}"))?;
+            if s.async_scheduling == Some(true) {
+                return Err(format!(
+                    "{role} pool: async_scheduling is not modelled on P/D (disaggregated) pools"
+                ));
+            }
+        }
         if prefill_scheduler.block_size != decode_scheduler.block_size {
             return Err(format!(
                 "prefill and decode block_size differ ({} vs {})",
@@ -1653,7 +1668,12 @@ impl Engine {
         // Decision 3 (convergence §2(b)): vLLM rejects speculative decoding with the async V2
         // runner at any P, and with pipeline parallelism (P > 1).
         if p.spec.scheduler.runner() == crate::config::PpRunner::AsyncV2 {
-            return Err(format!("pool {pool}: speculative decoding is not supported with runner = \"async_v2\""));
+            let knob = if p.spec.scheduler.async_scheduling == Some(true) {
+                "async_scheduling = true"
+            } else {
+                "runner = \"async_v2\""
+            };
+            return Err(format!("pool {pool}: speculative decoding is not supported with {knob}"));
         }
         if p.spec.pp_timing.is_some() {
             return Err(format!("pool {pool}: speculative decoding is not supported with pipeline parallelism (P > 1)"));
@@ -1855,6 +1875,11 @@ impl Engine {
     /// The pool arrivals enter: the aggregated pool, or the prefill pool.
     pub fn entry_pool(&self) -> PoolId {
         self.topology.entry_pool()
+    }
+
+    /// The scheduler config pool `pool` was built with (`None` for no such pool).
+    pub fn pool_scheduler(&self, pool: PoolId) -> Option<&SchedulerConfig> {
+        self.topology.pools.get(pool).map(|p| &p.spec.scheduler)
     }
 
     /// The decode pool of a disaggregated topology.

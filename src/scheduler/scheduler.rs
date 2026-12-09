@@ -679,8 +679,9 @@ impl Scheduler {
     //   resubmission after a lost worker), which the pass path prefills one
     //   row short and then decodes. Kept for P = 1 golden stability.
 
-    /// Whether this scheduler runs the async V2 runner (config
-    /// `pipeline.runner = "async_v2"`, any P).
+    /// Whether this scheduler runs the async V2 runner: configured PP
+    /// `pipeline.runner = "async_v2"` (any P), or single-stage
+    /// `async_scheduling = true` (resolved by `SchedulerConfig::runner`).
     pub(crate) fn is_async_v2(&self) -> bool {
         self.config.runner() == PpRunner::AsyncV2
     }
