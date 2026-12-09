@@ -211,6 +211,51 @@ def vllm_batch_defaults(ctx: Context, gpu: str, *, max_model_len: int, dp_attent
     return {"max_num_seqs": seqs, "max_num_batched_tokens": tokens, "batch_tier": tier, "vllm_version": ver}
 
 
+# [timing].kv_sizing: KV pool per replica. "vllm_0.32" (default) follows vLLM's startup sizing
+# (tools/kv_sizing.py, docs/design/ttft-kv-sizing.md); "aisim" keeps the coverage tuple's
+# aisim.capacity.estimate_num_gpu_blocks figure (plans made before Dec 2026).
+DEFAULT_KV_SIZING = "vllm_0.32"
+
+
+def _vllm_kv_tokens(rc: RoleChoice, ctx: Context, t: InstanceType, model: ILModel,
+                    label: Optional[str]) -> Optional[int]:
+    """Full-context KV tokens per replica by vLLM's formula, or None where it does not apply
+    (sizing "aisim", MLA / state / compressed KV, no vocab_size in the registry entry, or a GPU
+    with no device total): the caller then uses the coverage figure."""
+    from tools import kv_sizing as K
+
+    name = ctx.timing.get("kv_sizing", DEFAULT_KV_SIZING)
+    if name == "aisim":
+        return None
+    if name not in K.PROFILES:
+        raise ValueError(f"[timing].kv_sizing {name!r}: 'aisim' or one of {sorted(K.PROFILES)}")
+    prof = K.PROFILES[name]
+    entry = ctx.model_entry
+    vocab = entry.get("vocab_size") or (entry.get("pp") or {}).get("vocab_size")
+    if model.has_non_attention_kv or model.mla_kv_bytes_per_stored_token is not None or not vocab:
+        return None
+    try:
+        total = K.device_total_gib(t.gpu, t.hbm_gib_per_gpu)
+    except KeyError:
+        return None
+    tp = max(rc.tp, 1)
+    seqs_t = ctx.timing.get("max_num_seqs", VLLM_DEFAULT)
+    if seqs_t == VLLM_DEFAULT:
+        try:
+            seqs = vllm_batch_defaults(ctx, t.gpu, max_model_len=model.max_seq_len, dp_attention=False,
+                                       ep=rc.ep, tp=rc.tp)["max_num_seqs"]
+        except KeyError:
+            seqs = 1024  # vLLM's >= 70 GiB OpenAI-server default
+    else:
+        seqs = int(seqs_t)
+    w = K.weights_bytes_per_rank(label, tp, model.load_bytes_per_rank(tp), prof)
+    budget = K.available_kv_bytes(total_gib=total, weights_bytes=w, max_num_seqs=seqs, vocab=int(vocab), prof=prof)
+    big = 10 * model.max_seq_len
+    full = model.kv_bytes_per_rank(big + 1, tp) - model.kv_bytes_per_rank(big, tp)
+    window = model.kv_bytes_per_rank(big, tp) - big * full
+    return K.kv_tokens(budget, full, window)
+
+
 def _il_hardware(t: InstanceType, ctx: Context, der: dict, reasons: List[str]) -> None:
     """IL hardware. "auto": spotlab-run derives it (GPU spec must exist). Explicit hardware: the
     IL hardware's gpus_per_node must equal the instance's GPUs."""
@@ -355,10 +400,18 @@ def check_shape(rc: RoleChoice, ctx: Context) -> RoleResult:
     elif cov is not None and cov.kv_tokens_per_replica is not None:
         if cov.fits is False:
             reasons.append("hbm_fit:weights")
-        der["kv_tokens_per_replica"] = int(cov.kv_tokens_per_replica)
-        der["fit_source"] = "coverage"
-        if cov.kv_tokens_per_replica < max_unit:
-            reasons.append(f"hbm_fit:kv_one_max_unit:{cov.kv_tokens_per_replica}<{max_unit}")
+        kv_tok = _vllm_kv_tokens(rc, ctx, t, model, label)
+        if kv_tok is None:
+            kv_tok = int(cov.kv_tokens_per_replica)
+            der["fit_source"] = "coverage"
+        else:
+            der["fit_source"] = f"coverage+{ctx.timing.get('kv_sizing', DEFAULT_KV_SIZING)}"
+            der["kv_tokens_aisim"] = int(cov.kv_tokens_per_replica)
+            if kv_tok <= 0 and "hbm_fit:weights" not in reasons:
+                reasons.append("hbm_fit:weights")
+        der["kv_tokens_per_replica"] = kv_tok
+        if kv_tok < max_unit:
+            reasons.append(f"hbm_fit:kv_one_max_unit:{kv_tok}<{max_unit}")
     else:
         tp = max(rc.tp, 1)
         # K/V projections are replicated with the KV heads (vLLM), not sharded.

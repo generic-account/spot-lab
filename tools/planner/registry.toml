@@ -19,6 +19,9 @@
 #                    layout inputs the IL TOML lacks (embedding on stage 0, lm_head on the last
 #                    stage). A model without it is rejected for PP widths > 1
 #                    (pp_layout_inputs_missing). Same for every variant of the model.
+#   vocab_size     = HF vocab_size, for vLLM's KV sizing (tools/kv_sizing.py: the profile's
+#                    dummy sampler run); `pp.vocab_size` is used when present. A model with
+#                    neither keeps the coverage tuple's (AISim) KV figure.
 
 [models."llama-3.1-8b"]
 coverage_label = "llama3.1-8b"
@@ -79,6 +82,7 @@ il_toml = "catalog/models/gpt-oss-120b.toml"
 precision = { mxfp4 = "checkpoint", bf16 = "checkpoint" }
 family = "moe"
 lifecycle_key = "gpt_oss_120b_mxfp4_tp4"
+vocab_size = 201088   # HF config
 
 [models."kimi-k2.5"]
 coverage_label = "kimi-k2.5"

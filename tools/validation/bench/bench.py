@@ -66,6 +66,10 @@ GPUS = {
     "l40s": ("l40s", 48, {1: "g6e.xlarge", 4: "g6e.12xlarge", 8: "g6e.48xlarge"}),
     "rtx_pro_6000_server": ("rtx-pro-6000", 96, {1: "g7e.2xlarge", 2: "g7e.12xlarge", 4: "g7e.24xlarge"}),
 }
+# HF vocab_size per model: the dummy sampler run of vLLM's memory profile (tools/kv_sizing.py).
+VOCAB = {"llama3.1-8b": 128256, "llama3.1-70b": 128256, "gpt-oss-120b": 201088, "qwen3-32b": 151936}
+# Model key of tools/kv_sizing.LOADED_WEIGHT_GIB (logged "Model loading took") per bench model.
+WEIGHT_KEY = {"gpt-oss-120b": "gpt-oss-120b"}
 # Pinned DSV4 tuple from the consistency runs (SUMMARY.md): reuse spec and capacity.
 DSV4_FIXED = {("h100_sxm", 8): (DSV4_DIR / "dsv4flash_h100_vllm_tp8_kv256.bin", 28418)}
 
@@ -101,7 +105,51 @@ def tuple_key(p: dict) -> str:
 
 
 def prepare_tuple(p: dict) -> dict:
-    """Compile (cached) and size KV for one (model, quant, GPU, TP)."""
+    """Compile (cached) and size KV for one (model, quant, GPU, TP) point."""
+    from tools import kv_sizing as K
+
+    info = aisim_tuple(p)
+    if (p["model"] in VOCAB and p["gpu"] in K.DEVICE_TOTAL_GIB
+            and p.get("kv_sizing", DEFAULT_KV_SIZING) != "aisim"):
+        info = dict(info, **vllm_kv(p, info))
+    return info
+
+
+# Published runs predate vLLM v0.21 (util 0.90, CUDA graphs captured after the KV pool); a point
+# may name another tools/kv_sizing.PROFILES key, or "aisim" for AISim's estimate_num_gpu_blocks.
+# GPUs without a known device total (L40S, RTX PRO 6000: no vLLM log calibrates them) keep AISim's.
+DEFAULT_KV_SIZING = "vllm_pre_0.21"
+
+
+def vllm_kv(p: dict, info: dict) -> dict:
+    """vLLM's KV pool for the point (tools/kv_sizing.py; docs/design/ttft-kv-sizing.md), in the
+    bench's block size: weights as loaded (logged, else AISim's per-rank weight bytes, which
+    carry the GEMM precision), the profile reserve at the point's max_num_seqs, and the IL
+    model's full-attention bytes per token (sliding windows are held per sequence, as the IL
+    KV manager does)."""
+    from tools import kv_sizing as K
+    from tools.planner.catalog import load_il_model
+
+    _, il_toml, block, _ = MODELS[p["model"]]
+    prof = K.PROFILES[p.get("kv_sizing", DEFAULT_KV_SIZING)]
+    tp = p["tp"]
+    _, seqs = sched_defaults(p)
+    total = K.device_total_gib(p["gpu"], GPUS[p["gpu"]][1])
+    w = K.weights_bytes_per_rank(WEIGHT_KEY.get(p["model"]), tp, float(info["weights_bytes"]), prof)
+    budget = K.available_kv_bytes(total_gib=total, weights_bytes=w, max_num_seqs=seqs, vocab=VOCAB[p["model"]],
+                                  prof=prof)
+    m = load_il_model(il_toml)
+    big = 10 * m.max_seq_len
+    full = m.kv_bytes_per_rank(big + 1, tp) - m.kv_bytes_per_rank(big, tp)
+    window = m.kv_bytes_per_rank(big, tp) - big * full
+    tokens = K.kv_tokens(budget, full, window)
+    return {"kv_blocks": tokens // block, "kv_tokens": tokens, "kv_sizing": prof.name,
+            "kv_budget_gib_per_rank": round(budget / K.GIB, 3), "weights_gib_per_rank": round(w / K.GIB, 3),
+            "aisim_kv_blocks": info["kv_blocks"], "aisim_kv_tokens": info["kv_tokens"]}
+
+
+def aisim_tuple(p: dict) -> dict:
+    """Compile (cached) the AISim spec and AISim's own KV estimate for one (model, quant, GPU, TP)."""
     hf, _, block, moe = MODELS[p["model"]]
     key = tuple_key(p)
     SPECS.mkdir(parents=True, exist_ok=True)

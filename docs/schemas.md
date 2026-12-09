@@ -527,6 +527,8 @@ max_num_seqs = 256
 chunk_size = 2048
 kv_block_size = 16
 kv_blocks = 0                        # explicit KV capacity in blocks; 0 = derive (never in validation)
+kv_sizing = "vllm_0.32"              # derived KV: vLLM's startup formula (tools/kv_sizing.py, design/ttft-kv-sizing.md);
+                                     # "vllm_pre_0.21" | "aisim" (coverage tuple's estimate_num_gpu_blocks, pre-Dec-9 plans)
 mixed_prefill = true
 prefix_caching = true
 silicon_frac_min = 0.0               # sensitivity filter only; extrapolation is labeled, not rejected
