@@ -210,8 +210,9 @@ def test_calibration_reused_only_for_its_serving_config(experiment):
 
 def test_serving_digest_is_host_portable(experiment, tmp_path):
     """The same serving config resolved under two checkouts (absolute [engine] paths differ)
-    digests the same: existing paths enter by content, synthetic ones by file name. Editing the
-    model TOML, switching the systems pin or a KV-capacity change changes it."""
+    digests the same: existing files enter by content, synthetic ones and the systems pin by
+    name. Editing the model TOML, renaming the systems pin or a KV-capacity change changes it;
+    the systems content (burst stages a subset) does not."""
     import copy
     import shutil
 
@@ -235,14 +236,35 @@ def test_serving_digest_is_host_portable(experiment, tmp_path):
         cfg["engine"]["prefill"] = {"spec": str(r / "timing/0123.bin"), "kv_blocks": 7}
         return r, cfg
 
-    (_, a), (rb, b) = checkout("a"), checkout("b")
+    (ra, a), (rb, b) = checkout("a"), checkout("b")
     assert a["engine"]["model"] != b["engine"]["model"]
     assert serving_digest(a) == serving_digest(b)
     (rb / "systems/h100/gpu.yaml").write_text("bw: 2\n")
+    (rb / "systems/extra.yaml").write_text("")
+    assert serving_digest(a) == serving_digest(b)
+    (rb / "systems").rename(rb / "systems-other-pin")
+    b["engine"]["systems"] = str(rb / "systems-other-pin")
     assert serving_digest(a) != serving_digest(b)
-    (rb / "systems/h100/gpu.yaml").write_text("bw: 1\n")
-    (rb / "model.toml").write_text((rb / "model.toml").read_text() + "\n# edited\n")
-    assert serving_digest(a) != serving_digest(b)
+    b["engine"]["systems"] = str(rb / "systems")
+    assert serving_digest(a) == serving_digest(b)
+    # The local <sha>.bin alias is a symlink to the spec: same content, same digest.
+    (rb / "timing").rename(rb / "timing-link-target")
+    (rb / "timing").mkdir()
+    (rb / "timing/0123.bin").symlink_to(rb / "timing-link-target/0123.bin")
+    assert serving_digest(a) == serving_digest(b)
+    # Not a regular file (here a directory): by name, like a path that does not exist.
+    (rb / "timing/0123.bin").unlink()
+    (rb / "timing/0123.bin").mkdir()
+    d = copy.deepcopy(b)
+    for e in (d["engine"], d["engine"]["prefill"]):
+        e["spec"] = "/nowhere/0123.bin"
+    assert serving_digest(b) == serving_digest(d) != serving_digest(a)
+    # An edited model TOML (here in a, whose spec is a regular file) changes it.
+    (ra / "model.toml").write_text((ra / "model.toml").read_text() + "\n# edited\n")
+    assert serving_digest(a) != serving_digest(checkout("c")[1])
     c = copy.deepcopy(a)
     c["engine"]["prefill"]["kv_blocks"] = 8
     assert serving_digest(c) != serving_digest(a)
+    rel = copy.deepcopy(a)
+    rel["engine"]["model"] = "model.toml"  # relative: resolved against the planner root
+    assert serving_digest(rel, ra) == serving_digest(a)

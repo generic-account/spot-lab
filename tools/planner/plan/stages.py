@@ -107,7 +107,7 @@ def _check_calibration(spec: dict, opts: Options, calibration: dict) -> Tuple[Op
         return rate, ["calibration.json has no serving_digest (made before Dec 2026): reused unchecked"]
     try:
         cands = enumerate_candidates(spec, build_context(spec, opts))
-        have = serving_digest(reference_run_config(spec, opts, cands, rate))
+        have = serving_digest(reference_run_config(spec, opts, cands, rate), opts.root)
     except PlanError:
         have = None
     if have != want:

@@ -43,31 +43,42 @@ def binary_run_fn(bin_path: Path, work: Path, cwd: Optional[Path] = None) -> Cal
     return run
 
 
-# [engine] path keys -> content kind (tools/planner/ids.content_id). `hardware` only when a TOML.
-_ENGINE_PATHS = {"model": "file", "spec": "file", "systems": "dir", "hardware": "file", "hardware_file": "file"}
+# [engine] path keys hashed by file content (tools/planner/ids.content_id). `hardware` only when
+# a TOML. `systems` enters by its directory name instead: that name is already the AISim data pin
+# (e.g. local-1532e7b8a25266a9-7874681bc00f), and burst workers stage only a subset of the
+# directory, so its content would differ between a local and a staged copy of the same pin.
+_ENGINE_FILES = ("model", "spec", "hardware", "hardware_file")
 
 
-def _portable(k: str, v):
-    """A path value as its content ID when it exists here, else its file name (synthetic paths);
-    any other value unchanged."""
-    if not isinstance(v, str) or k not in _ENGINE_PATHS or (k == "hardware" and not v.endswith(".toml")):
+def _portable(k: str, v, root: Optional[Path]):
+    """A path value as its content ID when it is a regular file here, else its file name
+    (synthetic paths, the systems pin); any other value unchanged. Relative paths resolve against
+    ``root`` (the planner root, as `plan.resolve` does)."""
+    if not isinstance(v, str) or k not in _ENGINE_FILES + ("systems",) or (k == "hardware" and not v.endswith(".toml")):
         return v
     p = Path(v)
-    return content_id(p, _ENGINE_PATHS[k]) if p.exists() else p.name
+    if k == "systems":
+        return p.name
+    if not p.is_absolute() and root is not None:
+        p = Path(root) / p
+    try:
+        return content_id(p, "file")
+    except (OSError, ValueError):
+        return p.name
 
 
-def serving_digest(cfg: dict) -> str:
+def serving_digest(cfg: dict, root: Optional[Path] = None) -> str:
     """Digest of a run config's serving side: [engine] (KV capacity, scheduler, routers),
     [candidate], [roles] and [placement]. A calibration is valid only for the reference
-    candidate's serving config it was measured on. Host-portable: the [engine] file paths
-    (IL model TOML, AISim spec, systems root, hardware TOML) enter by content, so a
+    candidate's serving config it was measured on. Host-portable: the [engine] model, AISim
+    spec and hardware TOML enter by content and the systems root by its pin name, so a
     calibration made in one checkout or on a burst worker is reused in another, and an edited
     model TOML or another systems pin invalidates it."""
 
     def portable(eng):
         if not isinstance(eng, dict):
             return eng
-        return {k: portable(_portable(k, v)) for k, v in eng.items()}
+        return {k: portable(_portable(k, v, root)) for k, v in eng.items()}
 
     part = {k: cfg.get(k) for k in ("engine", "candidate", "roles", "placement")}
     part["engine"] = portable(part["engine"])
@@ -118,7 +129,7 @@ def calibrate(spec_path: Path, opts: P.Options, run_fn: Callable[[dict, int], di
         if sat:
             out = {"schema": "spotlab.calibration.v1", "reference_candidate": ref, "utilization": u, "X_ref_tok_s": X,
                    "E_tok_per_session": E, "lambda_s": u * X / E, "iterations": iters,
-                   "serving_digest": serving_digest(cfg)}
+                   "serving_digest": serving_digest(cfg, opts.root)}
             routers = router_overrides(spec)
             if routers:
                 out["router_overrides"] = routers
