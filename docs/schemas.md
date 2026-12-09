@@ -650,6 +650,8 @@ artifacts = { requests = "none", flows = "none" }   # "none" | "sample:<frac>" |
 cpu_hours = 40
 sec_per_sim_hour = "measured"
 reduction_rules = [{ fix = "pd_ratio", value = "1:1" }, { keep_first = "instance_types", n = 2 }]   # structured; applied in order; declared before failure results
+                                     # A reduction re-plan records the plan.jsonl lines it drops in <plan>/reduced.jsonl:
+                                     # their finished runs stay in the plan-scoped ledger (analysis.ledger).
 
 [robustness]
 headline_cells = []                  # list of axis-value selectors; see rules below

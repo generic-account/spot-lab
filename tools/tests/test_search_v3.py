@@ -1086,25 +1086,57 @@ def test_ledger_rejoins_meta_and_drops_sizing_rows(tmp_path):
     assert L.find_plan_dir(runs, L.read_index(runs)) == plan
 
 
-def test_ledger_with_named_plan_drops_other_plans_runs(tmp_path):
+def test_ledger_is_scoped_to_its_plan(tmp_path):
     """A runs dir shared by two plans of the same candidate/cell/rep (e.g. another KV capacity,
-    so other planner keys): a named plan scopes the ledger to its own keys, and the other plan's
-    run dirs are not picked up as unindexed runs either. Without a named plan nothing changes."""
-    plan = tmp_path / "plan"
-    plan.mkdir()
+    so other planner keys): the ledger keeps only its plan's keys (named, or the one plan found
+    from the index), and the other plan's run dirs are not picked up as unindexed runs either.
+    Index entries of several existing plans and no named plan raise; a named plan without
+    plan.jsonl raises."""
     meta = {"mode": "failure_free", "candidate_key": "c1", "cell": "main", "rep": 0}
-    (plan / "plan.jsonl").write_text(json.dumps({"planner_key": "new", "meta": meta}) + "\n")
+    plans = {}
+    for name, key in (("plan", "new"), ("plan_old", "old")):
+        plans[key] = tmp_path / name
+        plans[key].mkdir()
+        (plans[key] / "plan.jsonl").write_text(json.dumps({"planner_key": key, "meta": meta}) + "\n")
     runs = tmp_path / "runs"
     for k in ("new", "old"):
         (runs / k).mkdir(parents=True)
         (runs / k / "manifest.json").write_text(json.dumps({"run_id": k}))
-    (runs / "index.jsonl").write_text("".join(
-        json.dumps({"planner_key": k, "status": "ok", "dir": k, "run_id": k, "meta": meta, "plan_dir": str(plan)}) + "\n"
-        for k in ("old", "new")))
-    named = [(e and e["planner_key"], d.name) for e, d in L._discover_runs(runs, plan)]
-    assert named == [("new", "new")]
-    found = sorted((e and e["planner_key"], d.name) for e, d in L._discover_runs(runs, None))
-    assert found == [("new", "new"), ("old", "old")]
+
+    def index(plan_of):
+        (runs / "index.jsonl").write_text("".join(
+            json.dumps({"planner_key": k, "status": "ok", "dir": k, "run_id": k, "meta": meta,
+                        "plan_dir": str(plan_of[k])}) + "\n" for k in ("old", "new")))
+
+    def keys(plan_dir):
+        return [(e and e["planner_key"], d.name) for e, d in L._discover_runs(runs, plan_dir)]
+
+    index({"old": plans["new"], "new": plans["new"]})  # re-planned in place: one plan recorded
+    assert keys(plans["new"]) == [("new", "new")]
+    assert keys(None) == [("new", "new")]
+    index({"old": tmp_path / "worker/plan", "new": plans["new"]})  # a burst worker's path: not here
+    assert keys(None) == [("new", "new")]
+    index(plans)  # two plans recorded
+    with pytest.raises(L.MultiplePlansError, match="--plan"):
+        keys(None)
+    assert keys(plans["old"]) == [("old", "old")]
+    with pytest.raises(FileNotFoundError, match="plan.jsonl"):
+        keys(tmp_path / "missing")
+    # reduced.jsonl (runs a budget reduction removed) stays the plan's
+    (plans["new"] / "reduced.jsonl").write_text(json.dumps({"planner_key": "old", "meta": meta}) + "\n")
+    assert sorted(keys(plans["new"])) == [("new", "new"), ("old", "old")]
+
+
+def test_ledger_cli_takes_plan(tmp_path, monkeypatch):
+    from analysis.__main__ import main as analysis_main
+
+    seen = []
+    monkeypatch.setattr(L, "build", lambda runs, plan_dir=None: seen.append(plan_dir) or pd.DataFrame())
+    monkeypatch.setattr(L, "write", lambda df, path: None)
+    analysis_main(["ledger", str(tmp_path), "--plan", str(tmp_path / "a")])
+    analysis_main(["ledger", str(tmp_path), "--plan", str(tmp_path / "a"), "--plan", str(tmp_path / "b")])
+    analysis_main(["ledger", str(tmp_path)])
+    assert seen == [tmp_path / "a", [tmp_path / "a", tmp_path / "b"], None]
 
 
 # ----------------------------------------------------------------- §3.12 reporting

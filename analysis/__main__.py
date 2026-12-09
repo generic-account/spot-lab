@@ -66,14 +66,14 @@ def report(runs: Path, slo: str, q_min: float, resamples: int, plan_dir: Path = 
     from . import coverage as COV
 
     lp = runs / "ledger.parquet"
-    df = L.build(runs, plan_dir=plan_dir)
+    pdir = plan_dir or L.find_plan_dir(runs, L.read_index(runs))
+    df = L.build(runs, plan_dir=pdir)
     check_timing_model(df)
     L.write(df, lp)
     if len(df) and "meta_cell" not in df.columns:
         raise SystemExit(f"{runs}: no planner metadata (index.jsonl meta); the legacy CSV report needs a planner "
                          "runs dir. Use the Markdown report instead: python -m analysis report <runs> --out <dir>")
     df = E.with_spot_free(df)  # all-on-demand candidates: failure-free rows stand in (no failure runs)
-    pdir = plan_dir or L.find_plan_dir(runs, L.read_index(runs))
     plan = COV.PlanIndex.load(pdir)
     qm = COV.resolve_q_min(pdir, q_min)
     q_min = qm.value
@@ -274,6 +274,7 @@ def main(argv=None) -> int:
     p = sub.add_parser("ledger")
     p.add_argument("runs", type=Path)
     p.add_argument("--out", type=Path)
+    p.add_argument("--plan", type=Path, action="append", default=[], help="plan dir (repeatable); default: auto")
     rp = sub.add_parser("report", help="legacy CSV report (no --out) or Markdown report (--out)")
     fp = sub.add_parser("figures", help="F1–F7 as PDF + PNG + provenance JSON")
     sub.add_parser("outputs", help="run outputs v1: index | compact (python -m analysis outputs -h)")
@@ -303,7 +304,8 @@ def main(argv=None) -> int:
     if a.cmd == "figures" and a.figure_set == "explore" and a.only:
         ap.error("--only selects F1–F7 and requires --set report")
     if a.cmd == "ledger":
-        return L.main([str(a.runs)] + (["--out", str(a.out)] if a.out else []))
+        return L.main([str(a.runs)] + (["--out", str(a.out)] if a.out else [])
+                      + [x for pl in a.plan for x in ("--plan", str(pl))])
     if a.cmd == "figures" or a.out is not None:
         from . import mdreport
 

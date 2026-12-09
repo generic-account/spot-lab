@@ -90,8 +90,9 @@ def load(paths: Sequence[Path], plan_dir: Optional[Path] = None) -> tuple:
                             "plan_dir": str(local_plan) if local_plan else None})
         elif p.is_dir():
             rd = resolve_runs_dir(p)
-            df = L.build(rd, plan_dir=plan_dir)
             local_plan = plan_dir or find_plan_dir(p) or L.find_plan_dir(rd, L.read_index(rd))
+            # The rows are scoped to the plan they are reported against.
+            df = L.build(rd, plan_dir=local_plan if local_plan and (Path(local_plan) / "plan.jsonl").is_file() else None)
             sources.append({"path": str(rd), "kind": "runs_dir", "n_rows": len(df),
                             "plan_dir": str(local_plan) if local_plan else None})
         else:

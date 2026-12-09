@@ -350,15 +350,27 @@ def check_timing_model(df: pd.DataFrame) -> None:
                                         f"({g['timing_model'].value_counts().to_dict()})")
 
 
+class MultiplePlansError(ValueError):
+    pass
+
+
 def find_plan_dir(runs_dir: Path, entries: List[dict]) -> Optional[Path]:
-    """The main plan of a runs dir: the runner records ``plan_dir`` in each index entry; else
-    the conventional sibling ``<runs>/../plan``."""
-    for e in reversed(entries):
-        p = e.get("plan_dir")
-        if p and (Path(p) / "plan.jsonl").exists():
-            return Path(p)
+    """The one plan of a runs dir: the runner records ``plan_dir`` in each index entry (only
+    those that exist here count: a burst worker's paths do not); else the conventional sibling
+    ``<runs>/../plan``. Entries recorded by several plans raise MultiplePlansError (name one, as
+    `merge-runs --plan` does)."""
+    recorded = sorted({Path(e["plan_dir"]).resolve() for e in entries
+                       if e.get("plan_dir") and (Path(e["plan_dir"]) / "plan.jsonl").is_file()})
+    if len(recorded) > 1:
+        raise MultiplePlansError(f"{runs_dir}: index entries of several plans ({', '.join(map(str, recorded))}); "
+                                 "pass --plan")
+    if recorded:
+        return recorded[0]
     p = Path(runs_dir).parent / "plan"
     return p if (p / "plan.jsonl").exists() else None
+
+
+REDUCED = "reduced.jsonl"
 
 
 def plan_meta(plan_dir) -> Optional[dict]:
@@ -377,10 +389,14 @@ def plan_meta(plan_dir) -> Optional[dict]:
     if plan_dir is None or not (Path(plan_dir) / "plan.jsonl").exists():
         return None
     out = {}
-    for l in (Path(plan_dir) / "plan.jsonl").read_text().splitlines():
-        if l.strip():
-            d = json.loads(l)
-            out[d["planner_key"]] = d.get("meta") or {}
+    # reduced.jsonl: runs a budget reduction removed from plan.jsonl (tools/planner/plan/stages.py);
+    # their finished runs (e.g. failure-free) stay this plan's.
+    for name in ("plan.jsonl", REDUCED):
+        f = Path(plan_dir) / name
+        for l in (f.read_text().splitlines() if f.exists() else []):
+            if l.strip():
+                d = json.loads(l)
+                out.setdefault(d["planner_key"], d.get("meta") or {})
     return out
 
 
@@ -389,8 +405,8 @@ def rejoin_meta(entries: List[dict], meta: Optional[dict], *, strict: bool = Fal
     executing index entry (a sizing probe that coincides with a main failure-free run gets the
     main run's meta). Sizing probes not in the main plan are dropped: an N_min − 1 probe must not
     become a candidate (e.g. pass the relaxed SLO and become c_A). Without a main plan, sizing
-    rows are dropped and other entries keep their own meta. ``strict`` (a plan was named): every
-    entry outside the plan is dropped. A shared runs dir may hold another plan's runs of the same
+    rows are dropped and other entries keep their own meta. ``strict`` (`_discover_runs`, whenever
+    a plan is known): every entry outside the plan is dropped. A shared runs dir may hold another plan's runs of the same
     candidate, cell and rep under another serving config (e.g. KV capacity), which must not pool
     with this plan's."""
     out = []
@@ -410,11 +426,17 @@ def _discover_runs(runs_dir: Path, plan_dir, *, require_summary: bool = False):
     Outputs only uses unindexed directories with a summary and deduplicates resolved paths.
     """
     entries = read_index(runs_dir)
-    meta = plan_meta(plan_dir if plan_dir is not None else find_plan_dir(runs_dir, entries))
+    if plan_dir is None:
+        plan_dir = find_plan_dir(runs_dir, entries)
+    else:
+        for d in (plan_dir if isinstance(plan_dir, (list, tuple)) else [plan_dir]):
+            if not (Path(d) / "plan.jsonl").is_file():
+                raise FileNotFoundError(f"plan dir {d}: no plan.jsonl")
+    meta = plan_meta(plan_dir)
     # Entries dropped by rejoin_meta (sizing probes, other plans' runs) must stay excluded from
     # the unindexed scan.
     seen = {(runs_dir / e["dir"]).resolve() for e in entries if e.get("dir")}
-    for e in rejoin_meta(entries, meta, strict=plan_dir is not None):
+    for e in rejoin_meta(entries, meta, strict=True):
         yield e, (runs_dir / e["dir"] if e.get("dir") else None)
     for d in run_dirs(runs_dir):
         resolved = d.resolve()
@@ -426,8 +448,9 @@ def _discover_runs(runs_dir: Path, plan_dir, *, require_summary: bool = False):
 
 def build(runs_dir: Path, plan_dir=None, *, rebill: bool = True) -> pd.DataFrame:
     """Ledger rows of a runs dir. ``plan_dir``: the main plan whose meta the rows carry, or a list
-    of plan dirs whose meta is merged; named, it also scopes the indexed rows to its planner keys
-    (default: found from the index, `find_plan_dir`, unscoped). ``rebill``: add the failure-free re-billed rows of
+    of plan dirs whose meta is merged (default: the one plan found from the index, `find_plan_dir`).
+    Indexed rows are scoped to the plan's planner keys (plan.jsonl and reduced.jsonl): a runs dir
+    shared with another plan (e.g. the same candidate under another KV capacity) never pools. ``rebill``: add the failure-free re-billed rows of
     ff_rebill siblings (analysis.ff_rebill)."""
     rows = []
     for e, d in _discover_runs(Path(runs_dir), plan_dir):
@@ -465,8 +488,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Build ledger.parquet from a runs/<experiment> directory")
     ap.add_argument("runs_dir", type=Path)
     ap.add_argument("--out", type=Path, default=None, help="default: <runs_dir>/ledger.parquet")
+    ap.add_argument("--plan", type=Path, action="append", default=[],
+                    help="plan dir the rows are scoped to (repeatable: base + extension plans); default: auto")
     a = ap.parse_args(list(argv) if argv is not None else None)
-    df = build(a.runs_dir)
+    df = build(a.runs_dir, plan_dir=(a.plan[0] if len(a.plan) == 1 else a.plan) or None)
     out = a.out or a.runs_dir / "ledger.parquet"
     write(df, out)
     print(f"{len(df)} rows -> {out}")

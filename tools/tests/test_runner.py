@@ -103,6 +103,17 @@ def test_budget_reduction_infeasible_skip_errors_and_resume(tmp_path, fake_bin):
     assert len(errors) == 4 and all(e["meta"]["rep"] == 3 for e in errors)  # 2 cands × 2 cells; panics are errors
     assert (tmp_path / "runs/failed" / errors[0]["planner_key"] / "status.json").exists()
     assert res["budget"]["fits"]
+    # The reduction dropped candidates whose failure-free runs had finished: reduced.jsonl keeps
+    # them this plan's, so the (plan-scoped) ledger still has every finished run.
+    from analysis import ledger as L
+
+    reduced = [json.loads(l) for l in (tmp_path / "plan/reduced.jsonl").read_text().splitlines()]
+    assert reduced and all(l["planner_key"] not in {p["planner_key"] for p in R.load_plan(tmp_path / "plan")}
+                           for l in reduced)
+    reduced_ff = {l["planner_key"] for l in reduced if l["mode"] == "failure_free"}
+    assert reduced_ff and reduced_ff <= {k for k, e in idx.items() if e["status"] == "ok"}
+    led = L.build(tmp_path / "runs", rebill=False)
+    assert set(led["planner_key"]) == set(idx)
     ok = [e for e in idx.values() if e["status"] == "ok"]
     for e in ok:
         assert (tmp_path / "runs" / e["run_id"] / "manifest.json").exists() and "warning" not in e
